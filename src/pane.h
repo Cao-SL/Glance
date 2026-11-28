@@ -1,0 +1,107 @@
+// Pane: a custom-drawn child window rendered with Direct2D in DIPs.
+#pragma once
+#include "gfx.h"
+
+enum Mod : unsigned { MOD_CTRL_ = 1, MOD_SHIFT_ = 2, MOD_ALT_ = 4 };
+unsigned CurrentMods();
+
+class Pane {
+ public:
+  HWND hwnd = nullptr;
+  float dpi = 96.f;
+
+  virtual ~Pane();
+  bool Create(HWND parent, DWORD style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, DWORD exStyle = 0);
+  void Invalidate() {
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  void Move(int x, int y, int w, int h);  // pixels, in parent coordinates
+  void Show(bool on);
+  bool Visible() const { return hwnd && IsWindowVisible(hwnd); }
+  void Focus() { SetFocus(hwnd); }
+  bool HasFocus() const { return GetFocus() == hwnd; }
+  float W() const { return wpx_ * 96.f / dpi; }
+  float H() const { return hpx_ * 96.f / dpi; }
+  int Px(float dip) const { return (int)(dip * dpi / 96.f + 0.5f); }
+  float Dip(int px) const { return px * 96.f / dpi; }
+  void Capture(bool on);
+  bool Captured() const { return GetCapture() == hwnd; }
+
+ protected:
+  int wpx_ = 0, hpx_ = 0;
+  bool hot_ = false;  // mouse inside
+
+  virtual void Paint(Canvas& c) {}
+  virtual void Resized() {}
+  virtual void MouseMove(float x, float y, unsigned mods) {}
+  virtual void MouseDown(float x, float y, int button, unsigned mods, bool dbl) {}  // button: 0 L, 1 R, 2 M
+  virtual void MouseUp(float x, float y, int button, unsigned mods) {}
+  virtual void MouseLeave() {}
+  virtual void Wheel(float notches, bool horizontal, unsigned mods) {}
+  virtual bool KeyDown(UINT vk, unsigned mods) { return false; }
+  virtual void Char(wchar_t ch) {}
+  virtual void FocusChanged(bool focused) {}
+  virtual HCURSOR CursorAt(float x, float y) { return LoadCursor(nullptr, IDC_ARROW); }
+  virtual LRESULT Message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) {
+    handled = false;
+    return 0;
+  }
+  virtual void Timer(UINT_PTR id) {}
+
+ private:
+  ComPtr<ID2D1HwndRenderTarget> rt_;
+  bool skipChar_ = false;
+  void Render();
+  LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l);
+};
+
+// Overlay-style vertical scrollbar drawn inside a pane (positions in DIPs).
+struct ScrollBar {
+  double pos = 0, page = 0, total = 0;
+  float x = 0, y = 0, h = 0, w = 10;  // track geometry, set during layout/paint
+  bool dragging = false, hot = false;
+  float dragY = 0;
+  double dragPos = 0;
+
+  double Max() const { return std::max(0.0, total - page); }
+  bool Visible() const { return total > page + 0.5; }
+  void Clamp() { pos = std::clamp(pos, 0.0, Max()); }
+  void SetTrack(float tx, float ty, float th) { x = tx, y = ty, h = th; }
+  void Thumb(float& ty, float& th) const;
+  void Paint(Canvas& c) const;
+  bool Hit(float px, float py) const { return Visible() && px >= x && px < x + w && py >= y && py < y + h; }
+  // Returns true if the scrollbar consumed the event.
+  bool Down(float px, float py);
+  bool Move(float px, float py);  // while dragging; true if pos changed
+  void Up() { dragging = false; }
+};
+
+// Native EDIT control themed by its parent Pane.
+class TextInput {
+ public:
+  HWND hwnd = nullptr;
+  std::function<void()> onChange;
+  std::function<bool(UINT vk, unsigned mods)> onKey;  // return true to swallow
+  std::function<void(bool)> onFocus;
+
+  ~TextInput();
+  void Create(HWND parent, bool multiline = false, const wchar_t* cue = nullptr);
+  wstring Text() const;
+  void SetText(const wstring& s);
+  void SelectAll();
+  void Focus();
+  void Move(int x, int y, int w, int h);
+  void Show(bool on);
+  void ApplyFont(float dpi);
+  static TextInput* From(HWND h);
+
+ private:
+  bool multiline_ = false;
+  static LRESULT CALLBACK SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref);
+};
+
+HFONT UiHFont(float dpi, int sizeDip = 13);
+HBRUSH InputBrush();
+void ResetThemeBrushes();
+void ApplyDarkScrollbars(HWND h);

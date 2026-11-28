@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.25)
+project(Glance VERSION 0.2.0 LANGUAGES C CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+# Static CRT: a single self-contained exe, no VC++ redistributable needed.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+
+add_compile_options(/utf-8 /MP $<$<CONFIG:Release>:/Zi>)
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+
+set(TP ${CMAKE_SOURCE_DIR}/third_party)
+
+# ---- Scintilla (editing component) ----
+file(GLOB SCI_SRC ${TP}/scintilla/src/*.cxx)
+add_library(scintilla STATIC ${SCI_SRC}
+  ${TP}/scintilla/win32/HanjaDic.cxx ${TP}/scintilla/win32/ListBox.cxx ${TP}/scintilla/win32/PlatWin.cxx
+  ${TP}/scintilla/win32/ScintillaWin.cxx ${TP}/scintilla/win32/SurfaceD2D.cxx ${TP}/scintilla/win32/SurfaceGDI.cxx)
+target_include_directories(scintilla PUBLIC ${TP}/scintilla/include PRIVATE ${TP}/scintilla/src)
+target_compile_options(scintilla PRIVATE /W0)
+
+# ---- Lexilla (lexers for 100+ languages) ----
+file(GLOB LEX_SRC ${TP}/lexilla/lexlib/*.cxx ${TP}/lexilla/lexers/*.cxx)
+add_library(lexilla STATIC ${LEX_SRC} ${TP}/lexilla/src/Lexilla.cxx)
+target_include_directories(lexilla PUBLIC ${TP}/lexilla/include ${TP}/lexilla/lexlib)
+target_link_libraries(lexilla PUBLIC scintilla)
+target_compile_definitions(lexilla PUBLIC LEXILLA_NO_EXPORT)
+target_compile_options(lexilla PRIVATE /W0)
+
+# ---- md4c (Markdown parser) ----
+add_library(md4c STATIC ${TP}/md4c/md4c.c)
+target_include_directories(md4c PUBLIC ${TP}/md4c)
+target_compile_options(md4c PRIVATE /W0)
+
+# ---- libvterm (terminal emulation) ----
+file(GLOB VTERM_SRC ${TP}/libvterm/src/*.c)
+add_library(vterm STATIC ${VTERM_SRC})
+target_include_directories(vterm PUBLIC ${TP}/libvterm/include PRIVATE ${TP}/libvterm/src)
+target_compile_definitions(vterm PRIVATE INLINE=inline)
+target_compile_options(vterm PRIVATE /W0 /std:c11)
+
+# ---- Glance ----
+file(GLOB_RECURSE APP_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
+add_executable(glance WIN32 ${APP_SRC} ${CMAKE_SOURCE_DIR}/res/glance.rc)
+target_include_directories(glance PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(glance PRIVATE /W3 /wd4244 /wd4267 /wd4996)
+target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
+  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp)
+target_link_options(glance PRIVATE /MANIFEST:NO)
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(glance PRIVATE /O2)
+  # PDB is written next to the exe (not shipped); crash.log stacks are symbolized from it when present.
+  target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()

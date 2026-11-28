@@ -1,0 +1,84 @@
+// Workbench chrome: activity bar, status bar, sashes, tooltip helper.
+#pragma once
+#include "pane.h"
+
+class Sash : public Pane {
+ public:
+  bool vertical = true;  // vertical bar = drags horizontally
+  D2D1_COLOR_F bg{};
+  bool drawLine = true;
+  std::function<void(float delta)> onDrag;  // DIP delta from drag start
+  std::function<void()> onStart, onEnd, onDoubleClick;
+
+ protected:
+  void Paint(Canvas& c) override;
+  void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseMove(float x, float y, unsigned mods) override;
+  void MouseUp(float x, float y, int b, unsigned mods) override;
+  void MouseLeave() override { Invalidate(); }
+  HCURSOR CursorAt(float, float) override { return LoadCursor(nullptr, vertical ? IDC_SIZEWE : IDC_SIZENS); }
+
+ private:
+  bool drag_ = false;
+  POINT start_{};
+};
+
+class ActivityBar : public Pane {
+ public:
+  int selected = 0;
+  bool sidebarVisible = true;
+  int scmBadge = 0;
+  std::function<void(int)> onSelect;
+  std::function<void(float x, float y)> onMenu;  // DIPs, screen-relative handled by owner
+
+ protected:
+  void Paint(Canvas& c) override;
+  void MouseMove(float x, float y, unsigned mods) override;
+  void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseLeave() override {
+    hover_ = -1;
+    Invalidate();
+  }
+
+ private:
+  int hover_ = -1;
+  int HitItem(float x, float y);
+};
+
+struct StatusItem {
+  wstring text;
+  wchar_t icon = 0;
+  wstring tip;
+  bool right = false;
+  std::function<void()> onClick;
+  D2D1_COLOR_F* color = nullptr;  // optional text color override
+  float x = 0, w = 0;             // computed
+};
+
+class StatusBar : public Pane {
+ public:
+  std::vector<StatusItem> left, right;
+  wstring message;
+  int messageLevel = 0;
+  uint64_t messageUntil = 0;
+  bool noFolder = false;
+  void SetMessage(const wstring& m, int level, int ms = 6000);
+
+ protected:
+  void Paint(Canvas& c) override;
+  void MouseMove(float x, float y, unsigned mods) override;
+  void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseLeave() override {
+    hover_ = nullptr;
+    Invalidate();
+  }
+  void Timer(UINT_PTR id) override;
+
+ private:
+  StatusItem* hover_ = nullptr;
+  StatusItem* Hit(float x);
+};
+
+// Shows a small tooltip window near the cursor (shared, one at a time).
+void ShowTip(HWND owner, const wstring& text);
+void HideTip();

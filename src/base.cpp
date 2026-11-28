@@ -1,0 +1,266 @@
+#include "base.h"
+
+#include <cstdarg>
+#include <shlwapi.h>
+
+HINSTANCE g_hInst;
+HWND g_mainHwnd;
+
+// ---------------------------------------------------------------- RunOnUI
+static HWND s_uiTarget;
+static std::mutex s_uiMutex;
+static std::vector<std::function<void()>> s_uiQueue;
+static bool s_uiPosted;
+
+void InitRunOnUI(HWND target) { s_uiTarget = target; }
+
+void RunOnUI(std::function<void()> fn) {
+  bool post = false;
+  {
+    std::lock_guard lock(s_uiMutex);
+    s_uiQueue.push_back(std::move(fn));
+    if (!s_uiPosted) s_uiPosted = post = true;
+  }
+  if (post) PostMessageW(s_uiTarget, WM_APP_RUN, 0, 0);
+}
+
+// Called by the main window on WM_APP_RUN.
+void DrainUIQueue() {
+  std::vector<std::function<void()>> q;
+  {
+    std::lock_guard lock(s_uiMutex);
+    q.swap(s_uiQueue);
+    s_uiPosted = false;
+  }
+  for (auto& f : q) f();
+}
+
+uint64_t NowMs() { return GetTickCount64(); }
+
+// ---------------------------------------------------------------- strings
+wstring Widen(std::string_view s, UINT cp) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), nullptr, 0);
+  wstring w(n, 0);
+  MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), w.data(), n);
+  return w;
+}
+
+string Narrow(std::wstring_view s, UINT cp) {
+  if (s.empty()) return {};
+  int n = WideCharToMultiByte(cp, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+  string r(n, 0);
+  WideCharToMultiByte(cp, 0, s.data(), (int)s.size(), r.data(), n, nullptr, nullptr);
+  return r;
+}
+
+wstring Lower(wstring s) {
+  if (!s.empty()) CharLowerBuffW(s.data(), (DWORD)s.size());
+  return s;
+}
+
+bool IEq(std::wstring_view a, std::wstring_view b) {
+  return a.size() == b.size() &&
+         CompareStringOrdinal(a.data(), (int)a.size(), b.data(), (int)b.size(), TRUE) == CSTR_EQUAL;
+}
+
+bool IStarts(std::wstring_view s, std::wstring_view p) { return s.size() >= p.size() && IEq(s.substr(0, p.size()), p); }
+
+wstring Trim(const wstring& s) {
+  size_t a = s.find_first_not_of(L" \t\r\n");
+  if (a == wstring::npos) return {};
+  size_t b = s.find_last_not_of(L" \t\r\n");
+  return s.substr(a, b - a + 1);
+}
+
+std::vector<wstring> Split(const wstring& s, wchar_t sep) {
+  std::vector<wstring> r;
+  size_t start = 0;
+  for (;;) {
+    size_t p = s.find(sep, start);
+    r.push_back(s.substr(start, p == wstring::npos ? wstring::npos : p - start));
+    if (p == wstring::npos) break;
+    start = p + 1;
+  }
+  return r;
+}
+
+wstring Format(const wchar_t* fmt, ...) {
+  wchar_t buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  _vsnwprintf_s(buf, _TRUNCATE, fmt, ap);
+  va_end(ap);
+  return buf;
+}
+
+wstring FormatSize(uint64_t b) {
+  if (b < 1024) return Format(L"%llu B", b);
+  if (b < 1024 * 1024) return Format(L"%.1f KB", b / 1024.0);
+  if (b < 1024ull * 1024 * 1024) return Format(L"%.1f MB", b / 1048576.0);
+  return Format(L"%.2f GB", b / 1073741824.0);
+}
+
+wstring FormatCount(uint64_t n) {
+  wstring s = std::to_wstring(n);
+  for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, 1, L',');
+  return s;
+}
+
+// ---------------------------------------------------------------- paths
+wstring NormPath(wstring p) {
+  std::replace(p.begin(), p.end(), L'/', L'\\');
+  while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+  if (p.size() == 2 && p[1] == L':') p += L'\\';
+  return p;
+}
+
+wstring PathName(const wstring& p) {
+  size_t i = p.find_last_of(L"\\/");
+  return i == wstring::npos ? p : p.substr(i + 1);
+}
+
+wstring PathParent(const wstring& p) {
+  size_t i = p.find_last_of(L"\\/");
+  if (i == wstring::npos) return {};
+  if (i == 2 && p[1] == L':') return p.substr(0, 3);
+  return p.substr(0, i);
+}
+
+wstring PathExt(const wstring& p) {
+  wstring n = PathName(p);
+  size_t i = n.rfind(L'.');
+  if (i == wstring::npos || i == 0) return {};
+  return Lower(n.substr(i + 1));
+}
+
+wstring PathJoin(const wstring& a, const wstring& b) {
+  if (a.empty()) return b;
+  wstring r = a;
+  if (r.back() != L'\\' && r.back() != L'/') r += L'\\';
+  r += b;
+  return NormPath(r);
+}
+
+bool PathUnder(const wstring& p, const wstring& root) {
+  if (root.empty() || p.size() < root.size()) return false;
+  if (!IEq(std::wstring_view(p).substr(0, root.size()), root)) return false;
+  return p.size() == root.size() || p[root.size()] == L'\\' || root.back() == L'\\';
+}
+
+wstring PathRel(const wstring& p, const wstring& root) {
+  if (!PathUnder(p, root)) return p;
+  size_t n = root.size();
+  if (p.size() > n && p[n] == L'\\') n++;
+  return p.substr(std::min(n, p.size()));
+}
+
+bool IsDir(const wstring& p) {
+  DWORD a = GetFileAttributesW(p.c_str());
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool IsFile(const wstring& p) {
+  DWORD a = GetFileAttributesW(p.c_str());
+  return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+wstring FullPath(const wstring& p) {
+  wchar_t buf[MAX_PATH * 4];
+  DWORD n = GetFullPathNameW(p.c_str(), (DWORD)std::size(buf), buf, nullptr);
+  return n ? NormPath(wstring(buf, n)) : NormPath(p);
+}
+
+wstring ExeDir() {
+  wchar_t buf[MAX_PATH * 2];
+  GetModuleFileNameW(nullptr, buf, (DWORD)std::size(buf));
+  return PathParent(buf);
+}
+
+// ---------------------------------------------------------------- fuzzy
+int FuzzyScore(std::wstring_view pat, std::wstring_view text, std::vector<int>* pos) {
+  if (pat.empty()) return 0;
+  if (pos) pos->clear();
+  int score = 0, ti = 0, prev = -2, streak = 0;
+  for (size_t pi = 0; pi < pat.size(); pi++) {
+    wchar_t pc = (wchar_t)(uintptr_t)CharLowerW((LPWSTR)(uintptr_t)pat[pi]);
+    if (pc == L' ') continue;
+    bool found = false;
+    for (; ti < (int)text.size(); ti++) {
+      wchar_t tc = (wchar_t)(uintptr_t)CharLowerW((LPWSTR)(uintptr_t)text[ti]);
+      if ((pc == L'/' || pc == L'\\') && (tc == L'/' || tc == L'\\')) tc = pc;
+      if (tc != pc) continue;
+      int s = 1;
+      if (ti == prev + 1) s += 4 + streak++;
+      else streak = 0;
+      wchar_t before = ti ? text[ti - 1] : L'\\';
+      if (before == L'\\' || before == L'/' || before == L'_' || before == L'-' || before == L'.' || before == L' ') s += 6;
+      else if (iswlower(before) && iswupper(text[ti])) s += 5;
+      if (text[ti] == pat[pi]) s += 1;  // exact case
+      score += s;
+      if (pos) pos->push_back(ti);
+      prev = ti++;
+      found = true;
+      break;
+    }
+    if (!found) return -1;
+  }
+  // Prefer matches in the file name part and shorter strings.
+  size_t slash = text.find_last_of(L"\\/");
+  size_t nameStart = slash == std::wstring_view::npos ? 0 : slash + 1;
+  if (pos && !pos->empty() && (size_t)pos->front() >= nameStart) score += 10;
+  score -= (int)text.size() / 8;
+  return std::max(score, 1);
+}
+
+// ---------------------------------------------------------------- shell helpers
+bool SetClipboardText(HWND owner, const wstring& text) {
+  if (!OpenClipboard(owner)) return false;
+  EmptyClipboard();
+  HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+  bool ok = false;
+  if (h) {
+    memcpy(GlobalLock(h), text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(h);
+    ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+    if (!ok) GlobalFree(h);
+  }
+  CloseClipboard();
+  return ok;
+}
+
+wstring GetClipboardText(HWND owner) {
+  wstring r;
+  if (!OpenClipboard(owner)) return r;
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+    if (auto* p = (const wchar_t*)GlobalLock(h)) {
+      r = p;
+      GlobalUnlock(h);
+    }
+  }
+  CloseClipboard();
+  return r;
+}
+
+void OpenUrl(const wstring& url) {
+  if (IStarts(url, L"http://") || IStarts(url, L"https://") || IStarts(url, L"mailto:"))
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void RevealInExplorer(const wstring& path) {
+  if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str())) {
+    SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    ILFree(pidl);
+  }
+}
+
+bool MoveToRecycleBin(const wstring& path) {
+  wstring from = path;
+  from.push_back(0);  // double-null terminated
+  SHFILEOPSTRUCTW op{};
+  op.hwnd = g_mainHwnd;
+  op.wFunc = FO_DELETE;
+  op.pFrom = from.c_str();
+  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+  return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
