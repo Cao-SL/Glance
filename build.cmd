@@ -6,11 +6,21 @@ set CONFIG=%1
 if "%CONFIG%"=="" set CONFIG=Release
 set "PATH=E:\DevTools\cmake\bin;E:\DevTools\ninja;%PATH%"
 
-if not defined VCToolsInstallDir (
-  for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-  call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+if defined VCToolsInstallDir goto :build
+set "VCVARS="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+  for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
 )
+rem fallback: newest Visual Studio found under Program Files
+if not defined VCVARS for /d %%v in ("%ProgramFiles%\Microsoft Visual Studio\*") do for /d %%e in ("%%v\*") do if exist "%%e\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%e\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS (
+  echo Visual Studio with the C++ x64 tools was not found.
+  exit /b 1
+)
+call "%VCVARS%" >nul || exit /b 1
 
+:build
 set BUILD_DIR=%~dp0build\%CONFIG%
 cmake -S "%~dp0." -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% >nul || exit /b 1
 cmake --build "%BUILD_DIR%" || exit /b 1
