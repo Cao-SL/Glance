@@ -5,7 +5,9 @@
 class Sash : public Pane {
  public:
   bool vertical = true;  // vertical bar = drags horizontally
-  D2D1_COLOR_F bg{};
+  // colors of the two neighbours (left/top, right/bottom): the sash paints like the seam between them
+  const D2D1_COLOR_F* bgA = &g_theme.editorBg;
+  const D2D1_COLOR_F* bgB = &g_theme.editorBg;
   bool drawLine = true;
   std::function<void(float delta)> onDrag;  // DIP delta from drag start
   std::function<void()> onStart, onEnd, onDoubleClick;

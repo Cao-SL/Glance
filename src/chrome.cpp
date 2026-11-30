@@ -2,13 +2,17 @@
 
 // ---------------------------------------------------------------- Sash
 void Sash::Paint(Canvas& c) {
-  c.Fill(0, 0, W(), H(), bg);
-  if (hot_ || drag_) {
-    if (vertical) c.Fill(W() / 2 - 2, 0, 4, H(), g_theme.focusBorder);
-    else c.Fill(0, H() / 2 - 2, W(), 4, g_theme.focusBorder);
-  } else if (drawLine) {
-    if (vertical) c.Fill(std::floor(W() / 2), 0, 1, H(), g_theme.border);
-    else c.Fill(0, std::floor(H() / 2), W(), 1, g_theme.border);
+  // No hover/drag highlight: the sash looks like the seam between its neighbours; only the cursor changes.
+  if (vertical) {
+    float m = std::floor(W() / 2);
+    c.Fill(0, 0, m, H(), *bgA);
+    c.Fill(m, 0, W() - m, H(), *bgB);
+    if (drawLine) c.Fill(m, 0, 1, H(), g_theme.border);
+  } else {
+    float m = std::floor(H() / 2);
+    c.Fill(0, 0, W(), m, *bgA);
+    c.Fill(0, m, W(), H() - m, *bgB);
+    if (drawLine) c.Fill(0, m, W(), 1, g_theme.border);
   }
 }
 

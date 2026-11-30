@@ -273,8 +273,27 @@ void TextInput::Create(HWND parent, bool multiline, const wchar_t* cue) {
   hwnd = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, parent, nullptr, g_hInst, nullptr);
   SetWindowSubclass(hwnd, &TextInput::SubProc, 1, (DWORD_PTR)this);
   ApplyFont((float)GetDpiForWindow(hwnd));
-  if (cue) SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
+  if (cue) SetCue(cue);
   if (multiline) ApplyDarkScrollbars(hwnd);
+}
+
+void TextInput::SetCue(const wstring& cue) {
+  if (cue == cue_) return;
+  cue_ = cue;
+  // single-line EDIT controls draw cue banners natively; multiline ones don't, so SubProc paints it
+  if (!multiline_) SendMessageW(hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)cue_.c_str());
+  InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+void TextInput::PaintCue(HDC dc) {
+  if (!multiline_ || cue_.empty() || GetWindowTextLengthW(hwnd) > 0) return;
+  RECT rc{};
+  SendMessageW(hwnd, EM_GETRECT, 0, (LPARAM)&rc);
+  HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0));
+  SetTextColor(dc, CR(g_theme.fgMuted));
+  SetBkMode(dc, TRANSPARENT);
+  DrawTextW(dc, cue_.c_str(), (int)cue_.size(), &rc, DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+  SelectObject(dc, old);
 }
 
 void TextInput::ApplyFont(float dpi) {
@@ -330,6 +349,16 @@ LRESULT CALLBACK TextInput::SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
         return 0;
       }
       break;
+    }
+    case WM_PAINT:
+    case WM_PRINTCLIENT: {
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      if (m == WM_PRINTCLIENT) self->PaintCue((HDC)w);
+      else if (HDC dc = GetDC(h)) {
+        self->PaintCue(dc);
+        ReleaseDC(h, dc);
+      }
+      return r;
     }
     case WM_CHAR:
       if (w == 0x7F) return 0;  // Ctrl+Backspace box character

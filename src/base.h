@@ -16,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <optional>

@@ -5,6 +5,7 @@
 #include "chrome.h"
 #include "workbench.h"
 #include "files.h"
+#include "settings.h"
 
 // ================================================================ git state
 namespace git {
@@ -304,11 +305,27 @@ D2D1_COLOR_F DecoColor(wchar_t l) {
 // ================================================================ ScmView
 static const wchar_t* kGroupNames[3] = {L"合并冲突", L"暂存的更改", L"更改"};
 
+// Decoration letter of a change as shown in `group`.
+static wchar_t ChangeLetter(int group, const git::Change& ch) {
+  wchar_t l = group == 0 ? L'C' : group == 1 ? ch.x : (ch.x == L'?' ? L'U' : ch.y);
+  return l == L'T' ? L'M' : l;
+}
+
+// Directory tree of one group's changes (tree view mode).
+struct ScmView::TreeNode {
+  wstring name;
+  std::map<wstring, std::unique_ptr<TreeNode>> dirs;  // key: lower-case name (sorted)
+  std::vector<std::pair<wstring, int>> files;         // (lower-case name, change index)
+  wchar_t best = 0;                                   // highest-priority decoration below
+  int count = 0;
+};
+
 ScmView::ScmView() = default;
 ScmView::~ScmView() = default;
 
 bool ScmView::CreateView(HWND parent) {
   if (!Create(parent)) return false;
+  tree_ = settings::GetBool(L"scm", L"tree", true);
   msg_ = std::make_unique<TextInput>();
   msg_->Create(hwnd, true, L"消息 (Ctrl+Enter 提交)");
   msg_->onKey = [this](UINT vk, unsigned mods) {
@@ -335,13 +352,18 @@ void ScmView::Resized() {
   bool show = state_ && state_->repo;
   msg_->Show(show);
   msg_->ApplyFont(dpi);
-  msg_->Move(Px(12), Px(InputTop() + 4),Px(W() - 24), Px(inputH_ - 8));
+  msg_->Move(Px(12), Px(InputTop() + 4), Px(W() - 24), Px(inputH_ - 8));
 }
 
-std::vector<const git::Change*> ScmView::GroupChanges(int group) const {
+void ScmView::UpdateCue() {
+  if (!msg_) return;
+  msg_->SetCue(Multi() && state_->repo ? L"消息 (Ctrl+Enter 在“" + git::RepoName(*state_) + L"”提交)"
+                                       : wstring(L"消息 (Ctrl+Enter 提交)"));
+}
+
+std::vector<const git::Change*> ScmView::GroupChanges(const git::State& s, int group) {
   std::vector<const git::Change*> v;
-  if (!state_) return v;
-  for (auto& c : state_->changes) {
+  for (auto& c : s.changes) {
     if (c.x == L'!') continue;
     bool in = group == 0 ? c.Conflict() : group == 1 ? (!c.Conflict() && c.Staged()) : (!c.Conflict() && c.Unstaged());
     if (in) v.push_back(&c);
@@ -349,24 +371,150 @@ std::vector<const git::Change*> ScmView::GroupChanges(int group) const {
   return v;
 }
 
+std::vector<const git::Change*> ScmView::GroupChanges(int group) const {
+  if (!state_) return {};
+  return GroupChanges(*state_, group);
+}
+
+std::vector<const git::Change*> ScmView::ItemsOf(const Row& r) const {
+  const git::State& s = RS(r);
+  switch (r.kind) {
+    case kChange: return {&s.changes[r.change]};
+    case kGroup: return GroupChanges(s, r.group);
+    case kFolder: {
+      wstring dir = PathJoin(s.top, r.folder);
+      std::vector<const git::Change*> v;
+      for (auto* c : GroupChanges(s, r.group))
+        if (PathUnder(c->path, dir)) v.push_back(c);
+      return v;
+    }
+    default: return {};
+  }
+}
+
+wstring ScmView::Key(const Row& r) const {
+  wstring top = Lower(RS(r).top);
+  switch (r.kind) {
+    case kRepo: return L"r|" + top;
+    case kGroup: return L"g" + std::to_wstring(r.group) + L"|" + top;
+    case kFolder: return L"f" + std::to_wstring(r.group) + L"|" + top + L"|" + Lower(r.folder);
+    default: return L"";
+  }
+}
+
+void ScmView::Toggle(int row) {
+  if (row < 0 || row >= (int)rows_.size() || !Collapsible(rows_[row])) return;
+  wstring k = Key(rows_[row]);
+  if (!collapsed_.erase(k)) collapsed_.insert(k);
+  BuildRows();
+  float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
+  scroll_ = std::clamp(scroll_, 0.f, maxS);
+  if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
+  Invalidate();
+}
+
+void ScmView::EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth) {
+  for (auto& [k, d0] : n.dirs) {
+    const TreeNode* d = d0.get();
+    Row r;
+    r.kind = kFolder, r.repo = repo, r.group = group, r.depth = depth;
+    r.label = d->name;
+    r.folder = prefix + d->name;
+    while (d->files.empty() && d->dirs.size() == 1) {  // compact single-child chains, as VS Code does
+      d = d->dirs.begin()->second.get();
+      r.label += L"/" + d->name;
+      r.folder += L"\\" + d->name;
+    }
+    r.letter = d->best, r.count = d->count;
+    rows_.push_back(r);
+    if (!IsCollapsed(r)) EmitTree(repo, group, *d, r.folder + L"\\", depth + 1);
+  }
+  auto files = n.files;
+  std::sort(files.begin(), files.end());
+  const git::State& s = *repos_[repo];
+  for (auto& [name, idx] : files) {
+    Row r;
+    r.kind = kChange, r.repo = repo, r.group = group, r.depth = depth, r.change = idx;
+    r.letter = ChangeLetter(group, s.changes[idx]);
+    rows_.push_back(r);
+  }
+}
+
 void ScmView::BuildRows() {
   rows_.clear();
+  repos_.clear();
   if (!state_ || !state_->repo) return;
-  for (int g = 0; g < 3; g++) {
-    auto ch = GroupChanges(g);
-    if (ch.empty() && g != 2) continue;
-    if (ch.empty() && g == 2 && !rows_.empty()) continue;
-    Row h;
-    h.kind = 0, h.group = g, h.count = (int)ch.size();
-    rows_.push_back(h);
-    if (collapsed_[g]) continue;
-    for (auto* c : ch) {
-      Row r;
-      r.kind = 1, r.group = g;
-      r.change = (int)(c - state_->changes.data());
-      rows_.push_back(r);
+  bool multi = Multi();
+  if (multi) repos_ = git::Repos();
+  else repos_.push_back(state_);
+  for (int ri = 0; ri < (int)repos_.size(); ri++) {
+    const git::State& s = *repos_[ri];
+    int base = 0;
+    if (multi) {
+      Row h;
+      h.kind = kRepo, h.repo = ri;
+      for (auto& c : s.changes) h.count += c.x != L'!';
+      rows_.push_back(h);
+      if (IsCollapsed(h)) continue;
+      base = 1;
+    }
+    bool any = false;
+    for (int g = 0; g < 3; g++) {
+      auto ch = GroupChanges(s, g);
+      // single repository: always show the "changes" group (with "no changes"); several: only non-empty groups
+      if (ch.empty() && (multi || g != 2 || any)) continue;
+      any = true;
+      Row h;
+      h.kind = kGroup, h.repo = ri, h.group = g, h.depth = base, h.count = (int)ch.size();
+      rows_.push_back(h);
+      if (IsCollapsed(h)) continue;
+      if (!tree_) {
+        for (auto* c : ch) {
+          Row r;
+          r.kind = kChange, r.repo = ri, r.group = g, r.depth = base + 1;
+          r.change = (int)(c - s.changes.data());
+          r.letter = ChangeLetter(g, *c);
+          rows_.push_back(r);
+        }
+        continue;
+      }
+      TreeNode root;
+      for (auto* c : ch) {
+        int idx = (int)(c - s.changes.data());
+        wchar_t l = ChangeLetter(g, *c);
+        wchar_t dl = l == L'D' ? L'M' : l;
+        auto parts = Split(PathRel(c->path, s.top), L'\\');
+        if (parts.empty()) continue;
+        TreeNode* n = &root;
+        for (size_t i = 0; i + 1 < parts.size(); i++) {
+          auto& d = n->dirs[Lower(parts[i])];
+          if (!d) {
+            d = std::make_unique<TreeNode>();
+            d->name = parts[i];
+          }
+          n = d.get();
+          n->count++;
+          if (git::Priority(dl) > git::Priority(n->best)) n->best = dl;
+        }
+        n->files.push_back({Lower(parts.back()), idx});
+      }
+      EmitTree(ri, g, root, L"", base + 1);
     }
   }
+}
+
+void ScmView::SelectRepo(int repo) {
+  if (repo < 0 || repo >= (int)repos_.size()) return;
+  if (git::Select(repos_[repo]->top) && git::onChanged) git::onChanged();  // -> Update()
+}
+
+void ScmView::SetTreeMode(bool tree) {
+  tree_ = tree;
+  settings::SetBool(L"scm", L"tree", tree);
+  BuildRows();
+  sel_ = -1;
+  scroll_ = 0;
+  Invalidate();
 }
 
 void ScmView::Update() {
@@ -375,18 +523,23 @@ void ScmView::Update() {
   if (msg_ && prev && !IEq(prev->top, state_->top)) {  // switched repository: keep a draft message per repo
     if (prev->repo) drafts_[Lower(prev->top)] = msg_->Text();
     msg_->SetText(drafts_[Lower(state_->top)]);
-    sel_ = -1;
-    scroll_ = 0;
   }
+  UpdateCue();
   BuildRows();
   if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
+  float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
+  scroll_ = std::clamp(scroll_, 0.f, maxS);
   Resized();
   Invalidate();
 }
 
 void ScmView::RowActions(const Row& r, std::vector<wchar_t>& icons) const {
   icons.clear();
-  if (r.kind == 0) {
+  if (r.kind == kRepo) {
+    icons = {ic::Ellipsis};
+    return;
+  }
+  if (r.kind == kGroup || r.kind == kFolder) {
     if (r.group == 1) icons = {ic::Remove};
     else if (r.group == 2 && r.count) icons = {ic::Discard, ic::Add};
     else if (r.group == 0 && r.count) icons = {ic::Add};
@@ -397,20 +550,23 @@ void ScmView::RowActions(const Row& r, std::vector<wchar_t>& icons) const {
   else icons = {ic::GoToFile, ic::Add};
 }
 
+static const wchar_t kHeaderIcons[4] = {0, ic::Check, ic::Refresh, ic::Ellipsis};  // [0]: tree/list toggle
+constexpr wchar_t kListTree = 0xEB86;
+
 void ScmView::Paint(Canvas& c) {
   const Theme& t = g_theme;
   c.Fill(0, 0, W(), H(), t.sideBg);
-  c.Text(L"源代码管理", 20, 0, W() - 100, 35, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+  c.Text(L"源代码管理", 20, 0, W() - 120, 35, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
   if (g_wb->root.empty()) {
     c.Text(L"打开文件夹以使用 Git 功能。", 20, 44, W() - 40, 40, t.fg, gfx::Fmt(gfx::Role::UI));
     return;
   }
-  // header actions: commit, refresh, more
-  const wchar_t hdr[3] = {ic::Check, ic::Refresh, ic::Ellipsis};
-  for (int i = 0; i < 3; i++) {
-    float x = W() - 28 - (2 - i) * 24;
+  // header actions: view as tree/list, commit, refresh, more
+  for (int i = 0; i < 4; i++) {
+    float x = W() - 28 - (3 - i) * 24;
     if (hoverHeader_ == i) c.FillRound(x - 1, 6, 22, 22, 4, t.hover);
-    c.Icon(hdr[i], x + 10, 17, t.fg);
+    wchar_t g = i == 0 ? (tree_ ? ic::ListFlat : kListTree) : kHeaderIcons[i];
+    c.Icon(g, x + 10, 17, t.fg);
   }
   if (!state_ || !state_->repo) {
     c.Text(L"当前文件夹不是 Git 仓库。", 20, 44, W() - 40, 24, t.fg, gfx::Fmt(gfx::Role::UI));
@@ -418,17 +574,6 @@ void ScmView::Paint(Canvas& c) {
     c.FillRound(20, by, W() - 40, 28, 2, hover_ == -100 ? t.buttonHover : t.buttonBg);
     c.Text(L"初始化仓库", 20, by, W() - 40, 28, t.buttonFg, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
     return;
-  }
-  // repository selector (only with several repositories)
-  if (Multi()) {
-    c.FillRound(8, 37, W() - 16, 24, 3, hover_ == -102 ? t.hover : t.inputBg);
-    c.Icon(ic::Repo, 20, 49, t.fg, gfx::Role::IconSmall);
-    wstring name = git::RepoName(*state_);
-    float nw = std::min(gfx::TextWidth(name, gfx::Fmt(gfx::Role::UIBold)) + 2, W() - 32 - 30);
-    c.Text(name, 32, 37, nw, 24, t.fg, gfx::Fmt(gfx::Role::UIBold));
-    if (32 + nw + 8 < W() - 34)
-      c.Text(state_->branch, 32 + nw + 6, 37, W() - 34 - (32 + nw + 6), 24, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
-    c.Icon(ic::ChevronDown, W() - 22, 49, t.fgMuted, gfx::Role::IconSmall);
   }
   // input frame
   float iy = InputTop();
@@ -451,36 +596,59 @@ void ScmView::Paint(Canvas& c) {
     float y = top + i * rh - scroll_;
     if (y + rh < top || y > H()) continue;
     const Row& r = rows_[i];
+    const git::State& s = RS(r);
     bool hov = i == hover_, sel = i == sel_;
+    bool showActions = hov || (sel && HasFocus());
     if (sel) c.Fill(0, y, W(), rh, HasFocus() ? t.selected : t.selectedInactive);
     else if (hov) c.Fill(0, y, W(), rh, t.hover);
-    if (r.kind == 0) {
-      c.Icon(collapsed_[r.group] ? ic::ChevronRight : ic::ChevronDown, 14, y + rh / 2, t.fg, gfx::Role::IconSmall);
-      c.Text(kGroupNames[r.group], 24, y, W() - 100, rh, t.fg, gfx::Fmt(gfx::Role::UIBold));
-      wstring n = std::to_wstring(r.count);
-      float bw = std::max(18.f, gfx::TextWidth(n, gfx::Fmt(gfx::Role::UISmall)) + 10);
-      if (!hov) {
-        c.FillRound(W() - 16 - bw, y + 3, bw, rh - 6, (rh - 6) / 2, t.badgeBg);
-        c.Text(n, W() - 16 - bw, y + 3, bw, rh - 6, t.badgeFg, gfx::Fmt(gfx::Role::UISmall), DWRITE_TEXT_ALIGNMENT_CENTER);
-      }
+    float x0 = 8 + r.depth * 12.f;
+    float right = W() - 14 - (showActions ? 0 : 0);  // text limit; actions/badges sit right of it
+    if (Collapsible(r))
+      c.Icon(IsCollapsed(r) ? ic::ChevronRight : ic::ChevronDown, x0 + 6, y + rh / 2, t.fg, gfx::Role::IconSmall);
+    if (r.kind == kRepo) {
+      bool cur = IEq(s.top, state_->top);
+      c.Icon(ic::Repo, x0 + 22, y + rh / 2, cur ? t.accent : t.fgMuted, gfx::Role::IconSmall);
+      wstring name = git::RepoName(s);
+      auto* f = gfx::Fmt(cur ? gfx::Role::UIBold : gfx::Role::UI);
+      float nx = x0 + 32, limit = W() - 50;
+      float nw = std::min(gfx::TextWidth(name, f) + 2, std::max(0.f, limit - nx));
+      c.Text(name, nx, y, nw, rh, t.fg, f);
+      wstring br = s.branch;
+      if (s.ahead) br += L" ↑" + std::to_wstring(s.ahead);
+      if (s.behind) br += L" ↓" + std::to_wstring(s.behind);
+      if (nx + nw + 8 < limit) c.Text(br, nx + nw + 6, y, limit - (nx + nw + 6), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+    } else if (r.kind == kGroup || r.kind == kFolder) {
+      const wchar_t* text = r.kind == kGroup ? kGroupNames[r.group] : r.label.c_str();
+      c.Text(text, x0 + 16, y, std::max(0.f, W() - x0 - 16 - 60), rh, t.fg,
+             gfx::Fmt(r.kind == kGroup ? gfx::Role::UIBold : gfx::Role::UI));
     } else {
-      const git::Change& ch = state_->changes[r.change];
-      wchar_t letter = r.group == 0 ? L'C' : r.group == 1 ? ch.x : (ch.x == L'?' ? L'U' : ch.y);
-      if (letter == L'T') letter = L'M';
-      D2D1_COLOR_F col = git::DecoColor(letter);
+      const git::Change& ch = s.changes[r.change];
+      D2D1_COLOR_F col = git::DecoColor(r.letter);
       wstring name = PathName(ch.path);
-      wstring dir = PathRel(PathParent(ch.path), state_->top);
-      c.Icon(ic::File, 36, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
-      float nx = 48;
+      c.Icon(ic::File, x0 + 16, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
+      float nx = x0 + 28;
       float nw = gfx::TextWidth(name, gfx::Fmt(gfx::Role::UI));
-      bool del = letter == L'D';
-      c.Text(name, nx, y, W() - nx - 30, rh, del ? t.gitDeleted : col, gfx::Fmt(gfx::Role::UI));
-      if (del) c.Line(nx, y + rh / 2, nx + std::min(nw, W() - nx - 30), y + rh / 2, t.gitDeleted);
+      bool del = r.letter == L'D';
+      c.Text(name, nx, y, std::max(0.f, right - nx - 16), rh, del ? t.gitDeleted : col, gfx::Fmt(gfx::Role::UI));
+      if (del) c.Line(nx, y + rh / 2, nx + std::min(nw, right - nx - 16), y + rh / 2, t.gitDeleted);
+      wstring dir = tree_ ? wstring() : PathRel(PathParent(ch.path), s.top);
       if (!dir.empty() && nx + nw + 8 < W() - 30)
         c.Text(dir, nx + nw + 6, y, W() - (nx + nw + 6) - 30, rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
-      if (!hov) c.Text(wstring(1, letter), W() - 26, y, 16, rh, col, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    if (hov || (sel && HasFocus())) {
+    // right side: badge / decoration, replaced by the actions on hover
+    if (!showActions) {
+      if ((r.kind == kGroup || r.kind == kRepo) && (r.count || r.kind == kGroup)) {
+        wstring n = std::to_wstring(r.count);
+        float bw = std::max(18.f, gfx::TextWidth(n, gfx::Fmt(gfx::Role::UISmall)) + 10);
+        c.FillRound(W() - 16 - bw, y + 3, bw, rh - 6, (rh - 6) / 2, t.badgeBg);
+        c.Text(n, W() - 16 - bw, y + 3, bw, rh - 6, t.badgeFg, gfx::Fmt(gfx::Role::UISmall), DWRITE_TEXT_ALIGNMENT_CENTER);
+      } else if (r.kind == kFolder && r.letter) {
+        c.FillRound(W() - 21, y + rh / 2 - 3, 6, 6, 3, git::DecoColor(r.letter));
+      } else if (r.kind == kChange) {
+        c.Text(wstring(1, r.letter), W() - 26, y, 16, rh, git::DecoColor(r.letter), gfx::Fmt(gfx::Role::UI),
+               DWRITE_TEXT_ALIGNMENT_CENTER);
+      }
+    } else {
       RowActions(r, icons);
       for (int a = 0; a < (int)icons.size(); a++) {
         float ax = W() - 14 - (icons.size() - a) * 22;
@@ -490,7 +658,7 @@ void ScmView::Paint(Canvas& c) {
     }
   }
   c.PopClip();
-  if (rows_.size() == 1 && rows_[0].count == 0)
+  if (rows_.size() == 1 && rows_[0].kind == kGroup && rows_[0].count == 0)
     c.Text(L"没有更改", 24, top + rh + 4, W() - 40, rh, t.fgMuted, gfx::Fmt(gfx::Role::UI));
   vbar_.total = rows_.size() * rh;
   vbar_.page = H() - top;
@@ -519,8 +687,8 @@ int ScmView::HitAction(int row, float x) const {
 
 int ScmView::HitHeaderAction(float x, float y) const {
   if (y < 4 || y > 30 || g_wb->root.empty()) return -1;
-  for (int i = 0; i < 3; i++) {
-    float ax = W() - 28 - (2 - i) * 24;
+  for (int i = 0; i < 4; i++) {
+    float ax = W() - 28 - (3 - i) * 24;
     if (x >= ax - 1 && x < ax + 21) return i;
   }
   return -1;
@@ -538,19 +706,22 @@ void ScmView::MouseMove(float x, float y, unsigned) {
   if (state_ && state_->repo) {
     float by = InputTop() + inputH_ + 8;
     if (y >= by && y < by + 28 && x >= 8 && x < W() - 8) h = -101;
-    if (Multi() && y >= 37 && y < 61 && x >= 8 && x < W() - 8) h = -102;
   } else if (!g_wb->root.empty() && y >= 76 && y < 104 && x >= 20 && x < W() - 20) h = -100;
   if (h != hover_ || a != hoverAction_ || hh != hoverHeader_) {
     hover_ = h, hoverAction_ = a, hoverHeader_ = hh;
     Invalidate();
-    static const wchar_t* tips[3] = {L"提交 (Ctrl+Enter)", L"刷新", L"更多操作..."};
-    if (hh >= 0) ShowTip(hwnd, tips[hh]);
-    else if (h == -102) ShowTip(hwnd, L"切换仓库");
-    else if (a >= 0 && h >= 0) {
+    if (hh >= 0) {
+      const wchar_t* tips[4] = {tree_ ? L"以列表形式查看" : L"以树形式查看", L"提交 (Ctrl+Enter)", L"刷新", L"更多操作..."};
+      ShowTip(hwnd, tips[hh]);
+    } else if (a >= 0 && h >= 0) {
       std::vector<wchar_t> icons;
       RowActions(rows_[h], icons);
       wchar_t g = icons[a];
-      ShowTip(hwnd, g == ic::GoToFile ? L"打开文件" : g == ic::Discard ? L"放弃更改" : g == ic::Add ? L"暂存更改" : L"取消暂存");
+      ShowTip(hwnd, g == ic::GoToFile ? L"打开文件"
+                    : g == ic::Discard ? L"放弃更改"
+                    : g == ic::Add     ? L"暂存更改"
+                    : g == ic::Ellipsis ? L"更多操作..."
+                                       : L"取消暂存");
     } else HideTip();
   }
 }
@@ -576,67 +747,74 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
   }
   Focus();
   int hh = HitHeaderAction(x, y);
-  if (hh == 0) return Commit();
-  if (hh == 1) {
+  if (hh == 0) return SetTreeMode(!tree_);
+  if (hh == 1) return Commit();
+  if (hh == 2) {
     git::Rescan();
     return git::Refresh(g_wb->root);
   }
-  if (hh == 2) return MoreMenu();
+  if (hh == 3) {
+    POINT p{(LONG)Px(W() - 20), (LONG)Px(30)};
+    ClientToScreen(hwnd, &p);
+    return MoreMenu(p, true);
+  }
   if (hover_ == -100) {
     git::Rescan();
     RunGit(L"init", L"正在初始化仓库...");
     return;
   }
-  if (hover_ == -102) return RepoMenu();
   if (hover_ == -101) return Commit();
   int r = HitRow(y);
   if (r < 0) return;
+  // acting on a row of another repository selects that repository first (input box, menus follow it)
+  if (Multi() && !IEq(RS(rows_[r]).top, state_->top)) {
+    SelectRepo(rows_[r].repo);
+    if (r >= (int)rows_.size()) return;
+  }
   sel_ = r;
   Invalidate();
   if (b == 1) return RowMenu(r);
   int a = HitAction(r, x);
   if (a >= 0) return DoAction(r, a);
-  if (rows_[r].kind == 0) {
-    collapsed_[rows_[r].group] = !collapsed_[rows_[r].group];
-    BuildRows();
-    Invalidate();
-    return;
-  }
+  if (Collapsible(rows_[r])) return Toggle(r);
   OpenRow(r, dbl);
 }
 
 void ScmView::OpenRow(int r, bool pin) {
   const Row& row = rows_[r];
-  if (row.kind != 1) return;
-  const git::Change& ch = state_->changes[row.change];
+  if (row.kind != kChange) return;
+  const git::Change& ch = RS(row).changes[row.change];
   if (row.group == 0 || (row.group == 2 && ch.x == L'?') || ch.y == L'D' && row.group == 2) {
     if (ch.y == L'D' || ch.x == L'D') g_wb->OpenDiff(ch.path, row.group == 1);
     else g_wb->OpenFile(ch.path, -1, -1, -1, pin);
     return;
   }
   g_wb->OpenDiff(ch.path, row.group == 1);
-  if (!pin) return;
 }
 
 void ScmView::DoAction(int r, int a) {
-  const Row& row = rows_[r];
+  const Row row = rows_[r];  // copy: the action may rebuild rows_
   std::vector<wchar_t> icons;
   RowActions(row, icons);
   if (a < 0 || a >= (int)icons.size()) return;
   wchar_t g = icons[a];
-  std::vector<const git::Change*> items;
-  if (row.kind == 0) items = GroupChanges(row.group);
-  else items.push_back(&state_->changes[row.change]);
+  if (g == ic::Ellipsis) {
+    POINT p;
+    GetCursorPos(&p);
+    return MoreMenu(p, false);
+  }
+  auto items = ItemsOf(row);
   if (items.empty()) return;
   if (g == ic::GoToFile) {
     g_wb->OpenFile(items[0]->path);
     return;
   }
   if (g == ic::Discard) return Discard(items);
+  const wstring& top = RS(row).top;
   wstring paths;
   for (auto* c : items) {
-    paths += L" " + QuoteArg(PathRel(c->path, state_->top));
-    if (!c->orig.empty() && g == ic::Remove) paths += L" " + QuoteArg(PathRel(c->orig, state_->top));
+    paths += L" " + QuoteArg(PathRel(c->path, top));
+    if (!c->orig.empty() && g == ic::Remove) paths += L" " + QuoteArg(PathRel(c->orig, top));
   }
   if (g == ic::Add) RunGit(L"add -A --" + paths, L"");
   else if (g == ic::Remove) RunGit(L"reset -q --" + paths, L"");
@@ -830,17 +1008,23 @@ void ScmView::ShowLog() {
 }
 
 void ScmView::RowMenu(int r) {
-  const Row& row = rows_[r];
+  const Row row = rows_[r];
+  if (row.kind == kRepo) {
+    POINT p;
+    GetCursorPos(&p);
+    return MoreMenu(p, false);
+  }
+  bool file = row.kind == kChange;
   HMENU m = CreatePopupMenu();
-  if (row.kind == 1) {
+  if (file) {
     AppendMenuW(m, MF_STRING, 1, L"打开更改");
     AppendMenuW(m, MF_STRING, 2, L"打开文件");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   }
-  if (row.group == 1) AppendMenuW(m, MF_STRING, 3, row.kind ? L"取消暂存" : L"全部取消暂存");
-  else AppendMenuW(m, MF_STRING, 4, row.kind ? L"暂存更改" : L"全部暂存");
-  if (row.group == 2) AppendMenuW(m, MF_STRING, 5, row.kind ? L"放弃更改" : L"全部放弃");
-  if (row.kind == 1) {
+  if (row.group == 1) AppendMenuW(m, MF_STRING, 3, file ? L"取消暂存" : L"全部取消暂存");
+  else AppendMenuW(m, MF_STRING, 4, file ? L"暂存更改" : L"全部暂存");
+  if (row.group == 2) AppendMenuW(m, MF_STRING, 5, file ? L"放弃更改" : L"全部放弃");
+  if (file || row.kind == kFolder) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 6, L"复制路径");
     AppendMenuW(m, MF_STRING, 7, L"在文件资源管理器中显示");
@@ -855,19 +1039,19 @@ void ScmView::RowMenu(int r) {
     for (int i = 0; i < (int)icons.size(); i++)
       if (icons[i] == g) DoAction(r, i);
   };
-  const git::Change* ch = row.kind == 1 ? &state_->changes[row.change] : nullptr;
+  wstring path = file ? RS(row).changes[row.change].path : row.kind == kFolder ? PathJoin(RS(row).top, row.folder) : L"";
   switch (cmd) {
     case 1: OpenRow(r, true); break;
-    case 2: if (ch) g_wb->OpenFile(ch->path); break;
+    case 2: g_wb->OpenFile(path); break;
     case 3: act(ic::Remove); break;
     case 4: act(ic::Add); break;
     case 5: act(ic::Discard); break;
-    case 6: if (ch) SetClipboardText(hwnd, ch->path); break;
-    case 7: if (ch) RevealInExplorer(ch->path); break;
+    case 6: SetClipboardText(hwnd, path); break;
+    case 7: RevealInExplorer(path); break;
   }
 }
 
-void ScmView::MoreMenu() {
+void ScmView::MoreMenu(POINT at, bool fromHeader) {
   HMENU m = CreatePopupMenu();
   bool repo = state_ && state_->repo;
   UINT f = repo ? 0 : MF_GRAYED;
@@ -882,9 +1066,13 @@ void ScmView::MoreMenu() {
   AppendMenuW(m, MF_STRING | f, 7, L"取消暂存所有更改");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | f, 8, L"在终端中打开仓库");
-  POINT p{(LONG)Px(W() - 20), (LONG)Px(30)};
-  ClientToScreen(hwnd, &p);
-  int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN, p.x, p.y, 0, hwnd, nullptr);
+  if (fromHeader) {
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (tree_ ? 0 : MF_CHECKED), 9, L"以列表形式查看");
+    AppendMenuW(m, MF_STRING | (tree_ ? MF_CHECKED : 0), 10, L"以树形式查看");
+  }
+  int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | (fromHeader ? TPM_RIGHTALIGN : 0), at.x, at.y, 0, hwnd,
+                           nullptr);
   DestroyMenu(m);
   switch (cmd) {
     case 1: Pull(); break;
@@ -895,26 +1083,9 @@ void ScmView::MoreMenu() {
     case 6: StageAll(true); break;
     case 7: StageAll(false); break;
     case 8: g_wb->RunInTerminal(repo ? L"git -C " + QuoteArg(state_->top) + L" status" : wstring(L"git status")); break;
+    case 9: SetTreeMode(false); break;
+    case 10: SetTreeMode(true); break;
   }
-}
-
-void ScmView::RepoMenu() {
-  auto repos = git::Repos();  // copy: a refresh may land while the menu is open
-  HMENU m = CreatePopupMenu();
-  for (int i = 0; i < (int)repos.size(); i++) {
-    int n = 0;
-    for (auto& c : repos[i]->changes)
-      if (c.x != L'!') n++;
-    wstring label = git::RepoName(*repos[i]) + L"  (" + repos[i]->branch + L")";
-    if (n) label += L"\t" + std::to_wstring(n);
-    AppendMenuW(m, MF_STRING | (IEq(repos[i]->top, state_->top) ? MF_CHECKED : 0), i + 1, label.c_str());
-  }
-  POINT p{(LONG)Px(8), (LONG)Px(62)};
-  ClientToScreen(hwnd, &p);
-  int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
-  DestroyMenu(m);
-  if (cmd < 1 || cmd > (int)repos.size()) return;
-  if (git::Select(repos[cmd - 1]->top) && git::onChanged) git::onChanged();
 }
 
 bool ScmView::KeyDown(UINT vk, unsigned mods) {
@@ -922,16 +1093,23 @@ bool ScmView::KeyDown(UINT vk, unsigned mods) {
   switch (vk) {
     case VK_UP: sel_ = std::max(0, sel_ - 1); break;
     case VK_DOWN: sel_ = std::min((int)rows_.size() - 1, sel_ + 1); break;
+    case VK_LEFT:
+    case VK_RIGHT:
+      if (sel_ >= 0 && Collapsible(rows_[sel_]) && IsCollapsed(rows_[sel_]) == (vk == VK_RIGHT)) Toggle(sel_);
+      break;
     case VK_RETURN:
     case VK_SPACE:
       if (sel_ >= 0) {
-        if (rows_[sel_].kind == 0) {
-          collapsed_[rows_[sel_].group] = !collapsed_[rows_[sel_].group];
-          BuildRows();
-        } else OpenRow(sel_, vk == VK_RETURN);
+        if (Collapsible(rows_[sel_])) Toggle(sel_);
+        else OpenRow(sel_, vk == VK_RETURN);
       }
       break;
     default: return false;
+  }
+  if (sel_ >= 0 && sel_ < (int)rows_.size() && Multi() && !IEq(RS(rows_[sel_]).top, state_->top)) {
+    int keep = sel_;
+    SelectRepo(rows_[sel_].repo);
+    sel_ = std::min(keep, (int)rows_.size() - 1);
   }
   float top = ListTop(), y = sel_ * RowH();
   if (y < scroll_) scroll_ = y;

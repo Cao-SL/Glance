@@ -87,6 +87,7 @@ class TextInput {
 
   ~TextInput();
   void Create(HWND parent, bool multiline = false, const wchar_t* cue = nullptr);
+  void SetCue(const wstring& cue);  // placeholder shown while empty
   wstring Text() const;
   void SetText(const wstring& s);
   void SelectAll();
@@ -98,6 +99,8 @@ class TextInput {
 
  private:
   bool multiline_ = false;
+  wstring cue_;
+  void PaintCue(HDC dc);
   static LRESULT CALLBACK SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref);
 };
 

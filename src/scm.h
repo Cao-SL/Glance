@@ -61,6 +61,7 @@ class ScmView : public Pane {
   void ShowLog();
   void StageAll(bool stage);
   void Discard(const std::vector<const git::Change*>& items);
+  void SetTreeMode(bool tree);
 
  protected:
   void Paint(Canvas& c) override;
@@ -72,16 +73,25 @@ class ScmView : public Pane {
   bool KeyDown(UINT vk, unsigned mods) override;
 
  private:
+  enum Kind { kGroup, kChange, kFolder, kRepo };
   struct Row {
-    int kind = 0;  // 0 group header, 1 change
-    int group = 0;  // 0 conflicts, 1 staged, 2 changes
-    int change = -1;
+    Kind kind = kGroup;
+    int repo = 0;    // index into repos_
+    int group = 0;   // 0 conflicts, 1 staged, 2 changes
+    int change = -1; // index into the repository's changes (kChange)
     int count = 0;
+    int depth = 0;
+    wchar_t letter = 0;  // decoration (kChange, kFolder)
+    wstring folder;      // kFolder: path relative to the repository root
+    wstring label;       // kFolder: display name (compacted chains like "src/assets")
   };
-  std::shared_ptr<const git::State> state_;
+  struct TreeNode;
+  git::StatePtr state_;               // the selected repository (input box, commit, menus act on it)
+  std::vector<git::StatePtr> repos_;  // repositories shown in the list
   std::unique_ptr<TextInput> msg_;
   std::vector<Row> rows_;
-  bool collapsed_[3] = {false, false, false};
+  std::unordered_set<wstring> collapsed_;  // keys from Key()
+  bool tree_ = false;
   int hover_ = -1, hoverAction_ = -1, sel_ = -1;
   float scroll_ = 0;
   ScrollBar vbar_;
@@ -92,11 +102,18 @@ class ScmView : public Pane {
   std::unordered_map<wstring, wstring> drafts_;  // commit message per repository (lower-case top)
 
   bool Multi() const { return git::Repos().size() > 1; }
-  float InputTop() const { return Multi() ? 35.f + 30 : 35.f; }
+  float InputTop() const { return 35.f; }
   float ListTop() const { return InputTop() + inputH_ + 46; }
-  void RepoMenu();
   float RowH() const { return 22; }
+  const git::State& RS(const Row& r) const { return *repos_[r.repo]; }
+  wstring Key(const Row& r) const;
+  bool Collapsible(const Row& r) const { return r.kind != kChange; }
+  bool IsCollapsed(const Row& r) const { return collapsed_.count(Key(r)) > 0; }
+  void Toggle(int row);
   void BuildRows();
+  void EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth);
+  void SelectRepo(int repo);
+  void UpdateCue();
   int HitRow(float y) const;
   int HitAction(int row, float x) const;
   int HitHeaderAction(float x, float y) const;
@@ -104,7 +121,9 @@ class ScmView : public Pane {
   void DoAction(int row, int action);
   void OpenRow(int row, bool pin);
   void RowMenu(int row);
-  void MoreMenu();
+  void MoreMenu(POINT at, bool fromHeader);
   void RunGit(const wstring& args, const wstring& progress, std::function<void(bool)> then = nullptr);
+  static std::vector<const git::Change*> GroupChanges(const git::State& s, int group);
   std::vector<const git::Change*> GroupChanges(int group) const;
+  std::vector<const git::Change*> ItemsOf(const Row& r) const;
 };

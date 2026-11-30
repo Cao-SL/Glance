@@ -167,6 +167,7 @@ void Workbench::CreateChildren() {
   sideSash_ = std::make_unique<Sash>();
   sideSash_->vertical = true;
   sideSash_->drawLine = false;
+  sideSash_->bgA = &g_theme.sideBg;
   sideSash_->Create(hwnd);
   {
     float start = 0;
@@ -208,6 +209,7 @@ void Workbench::CreateChildren() {
   panelSash_ = std::make_unique<Sash>();
   panelSash_->vertical = false;
   panelSash_->drawLine = false;
+  panelSash_->bgB = &g_theme.panelBg;
   panelSash_->Create(hwnd);
   {
     static float s_h = 0;
@@ -1577,6 +1579,8 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"git.log", L"Git: 查看提交历史", L"", [this] { scm->ShowLog(); }, repo);
   cmds::Add(L"git.stageAll", L"Git: 暂存所有更改", L"", [this] { scm->StageAll(true); }, repo);
   cmds::Add(L"git.unstageAll", L"Git: 取消暂存所有更改", L"", [this] { scm->StageAll(false); }, repo);
+  cmds::Add(L"scm.viewAsTree", L"源代码管理: 以树形式查看", L"", [this] { scm->SetTreeMode(true); });
+  cmds::Add(L"scm.viewAsList", L"源代码管理: 以列表形式查看", L"", [this] { scm->SetTreeMode(false); });
   cmds::Add(L"git.refresh", L"Git: 刷新", L"", [this] {
     git::Rescan();
     git::Refresh(root);
