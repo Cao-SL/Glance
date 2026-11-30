@@ -70,12 +70,30 @@ void QuickPick::AddRecentCommand(const wstring& id) {
   if (recentCmds_.size() > 10) recentCmds_.pop_back();
 }
 
-void QuickPick::Open(const wstring& text) {
-  custom_ = false;
+void QuickPick::OpenInput(const wstring& prompt, const wstring& initial, std::function<void(const wstring&)> onAccept) {
+  custom_ = true;
+  inputMode_ = true;
+  prompt_ = prompt;
+  onInput_ = std::move(onAccept);
   source_.clear();
   open_ = true;
   input_->ApplyFont(dpi);
-  SendMessageW(input_->hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)L"按名称搜索文件 (追加 : 转到行, 以 > 开头执行命令)");
+  SendMessageW(input_->hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)prompt.c_str());
+  input_->SetText(initial);
+  Filter();
+  Reposition();
+  input_->Focus();
+  SendMessageW(input_->hwnd, EM_SETSEL, 0, -1);
+}
+
+void QuickPick::Open(const wstring& text) {
+  custom_ = false;
+  inputMode_ = false;
+  source_.clear();
+  open_ = true;
+  input_->ApplyFont(dpi);
+  SendMessageW(input_->hwnd, EM_SETCUEBANNER, TRUE,
+               (LPARAM)L"按名称搜索文件 (追加 : 转到行, > 执行命令, @ 文档符号, # 工作区符号)");
   input_->SetText(text);
   Filter();
   Reposition();
@@ -84,6 +102,7 @@ void QuickPick::Open(const wstring& text) {
 
 void QuickPick::OpenList(const wstring& placeholder, std::vector<PickItem> items, int selected) {
   custom_ = true;
+  inputMode_ = false;
   source_ = std::move(items);
   open_ = true;
   input_->ApplyFont(dpi);
@@ -130,7 +149,18 @@ void QuickPick::Filter() {
   wstring q = input_->Text();
   items_.clear();
   sel_ = top_ = 0;
-  if (custom_) {
+  if (inputMode_) {
+    PickItem it;
+    it.label = prompt_;
+    it.desc = L"Enter 确认  ·  Esc 取消";
+    it.icon = ic::Edit;
+    auto fn = onInput_;
+    wstring text = q;
+    it.accept = [fn, text] {
+      if (fn) fn(text);
+    };
+    items_.push_back(std::move(it));
+  } else if (custom_) {
     for (auto& it : source_) {
       if (q.empty()) {
         items_.push_back(it);
@@ -180,6 +210,96 @@ void QuickPick::Filter() {
       if (a.score != b.score) return a.score > b.score;
       return cq.empty() && a.label < b.label;
     });
+  } else if (!q.empty() && q[0] == L'@') {
+    // symbols of the current document
+    wstring sq = Trim(q.substr(1));
+    EditorGroup* g = g_wb->ActiveGroup();
+    const sym::DocSymbols* ds = g ? g->Symbols() : nullptr;
+    DocPtr cur = g ? g->CurrentPtr() : nullptr;
+    if (ds) {
+      for (auto& s : ds->syms) {
+        if (s.local) continue;
+        PickItem it;
+        it.label = Widen(s.name);
+        it.desc = Widen(s.container);
+        it.detail = sym::KindName(s.kind);
+        it.icon = sym::KindIcon(s.kind);
+        if (!sq.empty()) {
+          it.score = FuzzyScore(sq, it.label, &it.hl);
+          if (it.score < 0) continue;
+        }
+        sym::Location loc{L"", s};
+        it.accept = [loc, cur] { g_wb->GoToLocation(loc, cur); };
+        items_.push_back(std::move(it));
+      }
+      if (!sq.empty())
+        std::stable_sort(items_.begin(), items_.end(), [](auto& a, auto& b) { return a.score > b.score; });
+    }
+    if (items_.empty()) {
+      PickItem it;
+      it.label = ds ? L"没有匹配的符号" : L"当前编辑器不支持符号 (或文件过大)";
+      items_.push_back(std::move(it));
+    }
+  } else if (!q.empty() && q[0] == L'#') {
+    // workspace symbols
+    wstring sq = Trim(q.substr(1));
+    const wstring& root = g_wb->root;
+    if (sq.empty()) {
+      PickItem it;
+      it.label = root.empty() ? L"打开文件夹后可搜索工作区符号" : sym::Building() ? L"正在建立符号索引..." : Format(L"键入以搜索 %s 个符号", FormatCount((uint64_t)sym::SymbolCount()).c_str());
+      items_.push_back(std::move(it));
+    } else {
+      struct Hit {
+        int score;
+        wstring path;
+        sym::Symbol s;
+      };
+      std::vector<Hit> hits;
+      string lowFirst;
+      for (wchar_t c : sq) if (c < 128) lowFirst += (char)towlower(c);
+      sym::ForEach([&](const wstring& path, const sym::Symbol& s) {
+        if (s.kind == sym::Kind::Field || s.kind == sym::Kind::Variable) {
+          if (sq.size() < 3) return true;  // keep short queries focused on types and functions
+        }
+        // cheap prefilter: every ASCII query char must appear in the name
+        size_t at = 0;
+        for (char c : lowFirst) {
+          size_t k = at;
+          while (k < s.name.size() && (char)tolower((unsigned char)s.name[k]) != c) k++;
+          if (k >= s.name.size()) return true;
+          at = k + 1;
+        }
+        int sc = FuzzyScore(sq, Widen(s.name));
+        if (sc < 0) return true;
+        if (sym::IsTypeKind(s.kind)) sc += 2;
+        else if (s.kind == sym::Kind::Function || s.kind == sym::Kind::Method) sc += 1;
+        hits.push_back({sc, path, s});
+        return hits.size() < 20000;
+      });
+      size_t keep = std::min<size_t>(hits.size(), 300);
+      std::partial_sort(hits.begin(), hits.begin() + keep, hits.end(), [](auto& a, auto& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.s.name.size() < b.s.name.size();
+      });
+      for (size_t k = 0; k < keep; k++) {
+        auto& h = hits[k];
+        PickItem it;
+        it.label = Widen(h.s.name);
+        FuzzyScore(sq, it.label, &it.hl);
+        wstring rel = root.empty() ? h.path : PathRel(h.path, root);
+        it.desc = (h.s.container.empty() ? L"" : Widen(h.s.container) + L"  ") + rel + Format(L":%d", h.s.line + 1);
+        it.detail = sym::KindName(h.s.kind);
+        it.icon = sym::KindIcon(h.s.kind);
+        sym::Location loc{h.path, h.s};
+        it.accept = [loc] { g_wb->GoToLocation(loc, nullptr); };
+        items_.push_back(std::move(it));
+      }
+      if (items_.empty()) {
+        PickItem it;
+        it.label = sym::Building() ? L"正在建立符号索引..." : L"没有匹配的符号";
+        items_.push_back(std::move(it));
+      }
+    }
   } else if (!q.empty() && q[0] == L':') {
     EditorGroup* g = g_wb->ActiveGroup();
     int line = 0, col = 0;
@@ -312,7 +432,7 @@ void QuickPick::Paint(Canvas& c) {
       c.Text(it.desc, right - dw, y, dw, kRowH, g_theme.fg, fs, DWRITE_TEXT_ALIGNMENT_CENTER);
       right -= dw + 6;
     }
-    float labelW = std::min(lw + 2, right - x);
+    float labelW = std::min(lw + (it.hl.empty() ? 2.f : 2.f + it.hl.size() * 1.5f), right - x);  // bold highlights are wider
     c.TextHighlighted(it.label, it.hl, x, y, labelW, kRowH, g_theme.fg, g_theme.matchFg, f);
     if (!rightDesc && !it.desc.empty() && right - (x + labelW + 8) > 20)
       c.Text(it.desc, x + labelW + 8, y, right - (x + labelW + 8), kRowH, g_theme.fgMuted, fs);

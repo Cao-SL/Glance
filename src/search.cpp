@@ -89,6 +89,17 @@ void SearchView::FocusInput(const wstring& seed) {
   query_->SelectAll();
 }
 
+void SearchView::SearchWord(const wstring& word) {
+  if (word.empty()) return;
+  query_->SetText(word);
+  opts_.matchCase = true;
+  opts_.word = true;
+  opts_.regex = false;
+  KillTimer(hwnd, TIMER_DEBOUNCE);
+  Start();
+  Invalidate();
+}
+
 void SearchView::Clear() {
   if (cancel_) *cancel_ = true;
   results_.clear();

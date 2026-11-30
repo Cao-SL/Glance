@@ -22,6 +22,7 @@ void LoadTheme(bool dark) {
     t.synString = 0xCE9178; t.synNumber = 0xB5CEA8; t.synPreproc = 0xC586C0; t.synOperator = 0xD4D4D4;
     t.synFunction = 0xDCDCAA; t.synVariable = 0x9CDCFE; t.synRegex = 0xD16969; t.synEscape = 0xD7BA7D;
     t.synTag = 0x569CD6; t.synAttr = 0x9CDCFE; t.synHeading = 0x569CD6; t.synLink = 0x4DAAFC; t.synError = 0xF44747;
+    t.synConstant = 0x4FC1FF;
     t.synProperty = 0x9CDCFE; t.synDiffAdd = 0x81B88B; t.synDiffDel = 0xE06C6C; t.synDiffHeader = 0x569CD6;
     t.edBg = 0x1F1F1F; t.edFg = 0xCCCCCC; t.edLineNo = 0x6E7681; t.edLineNoActive = 0xCCCCCC; t.edCaretLine = 0x282828;
     t.edSelection = 0x264F78; t.edSelectionInactive = 0x3A3D41; t.edWhitespace = 0x3B3B3B; t.edIndentGuide = 0x404040;
@@ -47,6 +48,7 @@ void LoadTheme(bool dark) {
     t.synString = 0xA31515; t.synNumber = 0x098658; t.synPreproc = 0xAF00DB; t.synOperator = 0x3B3B3B;
     t.synFunction = 0x795E26; t.synVariable = 0x001080; t.synRegex = 0x811F3F; t.synEscape = 0xEE0000;
     t.synTag = 0x800000; t.synAttr = 0xE50000; t.synHeading = 0x800000; t.synLink = 0x0451A5; t.synError = 0xCD3131;
+    t.synConstant = 0x0070C1;
     t.synProperty = 0x0451A5; t.synDiffAdd = 0x587C0C; t.synDiffDel = 0xAD0707; t.synDiffHeader = 0x0000FF;
     t.edBg = 0xFFFFFF; t.edFg = 0x3B3B3B; t.edLineNo = 0x6E7681; t.edLineNoActive = 0x171184; t.edCaretLine = 0xF3F3F3;
     t.edSelection = 0xADD6FF; t.edSelectionInactive = 0xE5EBF1; t.edWhitespace = 0xD3D3D3; t.edIndentGuide = 0xD3D3D3;

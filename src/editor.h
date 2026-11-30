@@ -8,6 +8,7 @@
 class HugeView;
 class MarkdownView;
 class FindBar;
+class ImageView;
 struct Lang;
 
 // Size thresholds
@@ -19,6 +20,7 @@ string DocText(Doc* d);              // UTF-8 contents of a Text/Diff doc
 bool LoadDoc(const DocPtr& d, wstring* err);  // fills sdoc (sync or background) or opens HugeDoc
 DocPtr MakeTextDoc(const wstring& title, const string& utf8, const Lang* lang, bool readOnly);
 void ReleaseDoc(Doc* d);
+bool Previewable(const Doc* d);      // Markdown or SVG text document
 
 class EditorGroup : public Pane {
  public:
@@ -33,6 +35,7 @@ class EditorGroup : public Pane {
   std::unique_ptr<HugeView> huge;
   std::unique_ptr<MarkdownView> md;
   std::unique_ptr<FindBar> find;
+  std::unique_ptr<ImageView> img;
 
   void ShowDoc(const DocPtr& d, bool focus, bool preview = false);
   void ActivateTab(int i, bool focus = true);
@@ -77,6 +80,25 @@ class EditorGroup : public Pane {
   wstring WordOrSelection() const;
   void RefreshPreviews(Doc* src);
   void SyncPreview(Doc* src, int line);
+  // more editing commands
+  void ToggleBlockComment();
+  void InsertLine(bool above);
+  void JumpToBracket();
+  void TrimTrailingWhitespace();
+  void JoinLines();
+  void TransformCase(int mode);  // 0 upper, 1 lower, 2 title
+  void SortLines(bool desc);
+  void ShiftLines(bool out);
+  void RenameSymbol();
+  void TriggerSuggest(bool manual);
+  void RefreshGitBase(Doc* d);  // re-read the index version of d (change markers)
+  void UpdateChangeMarkers();
+
+  // code intelligence (current document)
+  bool GoToDefinition();             // at the caret; false when nothing was found
+  wstring WordAtCaret() const;       // identifier under the caret
+  void RefreshSemantic();            // re-color the visible range soon
+  const sym::DocSymbols* Symbols();  // symbols of the current text document (nullptr if unsupported)
 
   struct Cursor {
     bool valid = false;
@@ -119,6 +141,21 @@ class EditorGroup : public Pane {
   bool dragMoved_ = false;
   int marginDigits_ = 0;
   bool wrap_ = false;
+  bool identStyles_[256] = {};
+  sptr_t linkStart_ = -1, linkEnd_ = -1;  // Ctrl+hover link range
+
+  const sym::DocSymbols* EnsureSyms(Doc* d);
+  void UpdateSemantic();
+  bool WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const;
+  std::vector<sym::Location> DefinitionsAt(sptr_t pos, sptr_t* ws = nullptr, sptr_t* we = nullptr);
+  bool GoToDefinitionAt(sptr_t pos);
+  bool OpenImportAt(sptr_t pos);
+  void SetLink(sptr_t a, sptr_t b);
+  void ShowDefinitionTip(sptr_t pos);
+  void ApplySaveFixes(Sci& s);
+  void SelectedLines(sptr_t& l1, sptr_t& l2);
+  void ReplaceLines(sptr_t l1, sptr_t l2, const std::vector<string>& lines);
+  static LRESULT CALLBACK SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
 
   float TabsH() const { return 35; }
   void Attach(Doc* d);

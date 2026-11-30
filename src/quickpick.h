@@ -18,6 +18,8 @@ class QuickPick : public Pane {
   bool CreatePick(HWND parent);
   void Open(const wstring& text);  // "" files, ">" commands, ":" go to line
   void OpenList(const wstring& placeholder, std::vector<PickItem> items, int selected = 0);
+  // single-line text prompt (e.g. rename): Enter calls onAccept with the text
+  void OpenInput(const wstring& prompt, const wstring& initial, std::function<void(const wstring&)> onAccept);
   void Close(bool refocus = true);
   bool IsOpen() const { return open_; }
   void Reposition();
@@ -34,6 +36,9 @@ class QuickPick : public Pane {
   std::unique_ptr<TextInput> input_;
   bool open_ = false;
   bool custom_ = false;
+  bool inputMode_ = false;
+  wstring prompt_;
+  std::function<void(const wstring&)> onInput_;
   std::vector<PickItem> source_, items_;
   int sel_ = 0, top_ = 0, hover_ = -1;
   std::vector<wstring> recentFiles_, recentCmds_;

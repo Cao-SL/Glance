@@ -425,6 +425,11 @@ void ApplyEditorTheme(const Sci& sci, int zoom) {
   el(SC_ELEMENT_CARET_LINE_BACK, t.edCaretLine);
   el(SC_ELEMENT_WHITE_SPACE, t.edWhitespace);
   el(SC_ELEMENT_FOLD_LINE, t.edIndentGuide);
+  // autocomplete list
+  el(SC_ELEMENT_LIST, t.dark ? 0xCCCCCC : 0x1F1F1F);
+  el(SC_ELEMENT_LIST_BACK, t.dark ? 0x252526 : 0xF8F8F8);
+  el(SC_ELEMENT_LIST_SELECTED, t.dark ? 0xFFFFFF : 0x000000);
+  el(SC_ELEMENT_LIST_SELECTED_BACK, t.dark ? 0x04395E : 0xC4DDF5);
   sci(SCI_SETCARETLINEFRAME, 0);
   sci(SCI_SETCARETLINEVISIBLEALWAYS, 1);
   sci(SCI_SETCARETLINELAYER, SC_LAYER_UNDER_TEXT);
@@ -459,6 +464,21 @@ void ApplyEditorTheme(const Sci& sci, int zoom) {
   sci(SCI_INDICSETALPHA, 10, 120);
   sci(SCI_INDICSETOUTLINEALPHA, 10, 255);
   sci(SCI_INDICSETUNDER, 10, 1);
+  // semantic colors 11 function, 12 type, 13 variable, 14 property, 15 constant (text color over the lexer style)
+  const uint32_t semFore[5] = {t.synFunction, t.synType, t.synVariable, t.synProperty, t.synConstant};
+  for (int k = 0; k < 5; k++) {
+    sci(SCI_INDICSETSTYLE, 11 + k, INDIC_TEXTFORE);
+    sci(SCI_INDICSETFORE, 11 + k, CR(semFore[k]));
+  }
+  // 16: Ctrl+hover link underline
+  sci(SCI_INDICSETSTYLE, 16, INDIC_PLAIN);
+  sci(SCI_INDICSETFORE, 16, CR(t.synLink));
+  sci(SCI_INDICSETHOVERSTYLE, 16, INDIC_PLAIN);
+  sci(SCI_INDICSETHOVERFORE, 16, CR(t.synLink));
+  // hover tooltips
+  sci(SCI_STYLESETFORE, STYLE_CALLTIP, CR(t.edFg));
+  sci(SCI_STYLESETBACK, STYLE_CALLTIP, CR(t.dark ? 0x252526 : 0xF3F3F3));
+  sci(SCI_CALLTIPUSESTYLE, 0);
   // change-margin markers 20/21/22 (git: added, modified, deleted)
   sci(SCI_MARKERDEFINE, 20, SC_MARK_LEFTRECT);
   sci(SCI_MARKERSETBACK, 20, CR(t.dark ? 0x2EA043 : 0x2EA043));
@@ -472,8 +492,9 @@ void ApplyEditorTheme(const Sci& sci, int zoom) {
   sci(SCI_MARKERSETBACK, 23, CR(t.dark ? 0x3B3A20 : 0xFFF3C4));
 }
 
-void ApplyLang(const Sci& sci, const Lang* lang, bool plain, int zoom) {
+void ApplyLang(const Sci& sci, const Lang* lang, bool plain, int zoom, bool* identStyles) {
   ApplyEditorTheme(sci, zoom);
+  if (identStyles) std::fill(identStyles, identStyles + 256, true);
   if (!lang || !lang->lexer || plain) {
     sci(SCI_SETILEXER, 0, 0);
     return;
@@ -492,8 +513,13 @@ void ApplyLang(const Sci& sci, const Lang* lang, bool plain, int zoom) {
       tags[0] = desc[0] = 0;
       if (sci(SCI_TAGSOFSTYLE, i, 0) < (sptr_t)sizeof(tags)) sci(SCI_TAGSOFSTYLE, i, (sptr_t)tags);
       if (sci(SCI_DESCRIPTIONOFSTYLE, i, 0) < (sptr_t)sizeof(desc)) sci(SCI_DESCRIPTIONOFSTYLE, i, (sptr_t)desc);
-      SetStyle(sci, i, Classify(tags, desc));
+      Syn syn = Classify(tags, desc);
+      SetStyle(sci, i, syn);
+      if (identStyles) identStyles[i] = syn == S_DEF;
     }
   }
-  for (auto& m : lang->map) SetStyle(sci, m.style, m.syn);
+  for (auto& m : lang->map) {
+    SetStyle(sci, m.style, m.syn);
+    if (identStyles && m.style >= 0 && m.style < 256 && m.syn != S_KEEP) identStyles[m.style] = m.syn == S_DEF;
+  }
 }

@@ -14,6 +14,7 @@
 #include "findbar.h"
 #include "fswatch.h"
 #include "hugedoc.h"
+#include "imageview.h"
 #include "languages.h"
 #include "proc.h"
 #include "quickpick.h"
@@ -243,8 +244,15 @@ void Workbench::CreateChildren() {
     activity->Invalidate();
     explorer->Invalidate();
     UpdateStatus();
+    // index may have changed (commit, stage, checkout): refresh editor change markers
+    if (!groups_.empty())
+      for (auto& d : docs_)
+        if (d->kind == DocKind::Text && !d->path.empty() && d->gitBaseState != 1) groups_[0]->RefreshGitBase(d.get());
   };
-  fileindex::onReady = [] {};
+  fileindex::onReady = [this] { sym::Rebuild(root); };
+  sym::onReady = [this] {
+    for (auto& g : groups_) g->RefreshSemantic();
+  };
 }
 
 float Workbench::Dip() const {
@@ -478,7 +486,7 @@ void Workbench::FocusActiveEditor() {
 // ---------------------------------------------------------------- documents
 DocPtr Workbench::FindDoc(const wstring& path) const {
   for (auto& d : docs_)
-    if ((d->kind == DocKind::Text || d->kind == DocKind::Huge) && !d->path.empty() && IEq(d->path, path)) return d;
+    if ((d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image) && !d->path.empty() && IEq(d->path, path)) return d;
   return nullptr;
 }
 
@@ -526,7 +534,13 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
     d->title = PathName(path);
     d->tip = path;
     wstring err;
-    if (!LoadDoc(d, &err)) {
+    if (IsImagePath(path)) {
+      d->kind = DocKind::Image;
+      d->readOnly = true;
+      d->lang = PlainLang();
+      d->size = FileSize(path);
+      d->mtime = FileTime(path);
+    } else if (!LoadDoc(d, &err)) {
       Notify(L"无法打开 " + path + L": " + err, 2);
       return nullptr;
     }
@@ -596,8 +610,9 @@ void Workbench::OpenPreview(DocPtr src, bool beside) {
     pv = std::make_shared<Doc>();
     pv->kind = DocKind::Preview;
     pv->source = src;
+    pv->svgPreview = IsSvgDoc(src.get());
     pv->title = L"预览 " + src->title;
-    pv->tip = L"Markdown 预览: " + src->DisplayPath();
+    pv->tip = (pv->svgPreview ? L"SVG 预览: " : L"Markdown 预览: ") + src->DisplayPath();
     pv->readOnly = true;
     pv->lang = src->lang;
     docs_.push_back(pv);
@@ -664,7 +679,7 @@ void Workbench::DocChanged(Doc* d) {
 
 void Workbench::ReloadIfChanged(Doc* d, bool force) {
   if (!d || d->path.empty() || d->loading) return;
-  if (d->kind != DocKind::Text && d->kind != DocKind::Huge) return;
+  if (d->kind != DocKind::Text && d->kind != DocKind::Huge && d->kind != DocKind::Image) return;
   uint64_t t = FileTime(d->path);
   if (t == 0) {
     if (!d->deleted) {
@@ -678,6 +693,13 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
     DocChanged(d);
   }
   if (t == d->mtime && !force) return;
+  if (d->kind == DocKind::Image) {
+    d->mtime = t;
+    d->size = FileSize(d->path);
+    for (auto& g : groups_)
+      if (g->img->Current() == d) g->img->Reload();
+    return;
+  }
   if (d->kind == DocKind::Huge) {
     if (!d->huge->Saving()) {
       d->mtime = t;
@@ -697,6 +719,93 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
 void Workbench::CheckFilesOnDisk() {
   std::vector<DocPtr> list = docs_;
   for (auto& d : list) ReloadIfChanged(d.get());
+}
+
+// ---------------------------------------------------------------- code navigation
+bool Workbench::CurrentNav(NavPos& p) const {
+  EditorGroup* g = ActiveGroup();
+  Doc* d = g ? g->Current() : nullptr;
+  if (!d || (d->kind != DocKind::Text && d->kind != DocKind::Huge)) return false;
+  auto c = g->GetCursor();
+  if (!c.valid) return false;
+  p.doc = Share(d);
+  p.path = d->path;
+  p.line = (int)c.line;
+  p.col = (int)c.col;
+  return true;
+}
+
+void Workbench::PushNav() {
+  NavPos p;
+  if (!CurrentNav(p)) return;
+  if (!navBack_.empty()) {
+    auto& b = navBack_.back();
+    if (b.doc.lock() == p.doc.lock() && b.line == p.line) navBack_.pop_back();
+  }
+  navBack_.push_back(std::move(p));
+  if (navBack_.size() > 100) navBack_.erase(navBack_.begin());
+  navFwd_.clear();
+}
+
+void Workbench::OpenNav(const NavPos& p) {
+  DocPtr d = p.doc.lock();
+  if (d && std::find(docs_.begin(), docs_.end(), d) != docs_.end()) {
+    EditorGroup* g = ActiveGroup();
+    g->ShowDoc(d, true);
+    g->GotoLine(p.line, -1, 0, true);
+    if (d->kind == DocKind::Text && g->GetCursor().valid) {
+      sptr_t pos = g->sci(SCI_FINDCOLUMN, p.line - 1, p.col - 1);
+      g->sci(SCI_SETSEL, pos, pos);
+    }
+  } else if (!p.path.empty()) {
+    OpenFile(p.path, p.line, -1);
+  }
+}
+
+void Workbench::NavGo(int dir) {
+  auto& from = dir < 0 ? navBack_ : navFwd_;
+  auto& to = dir < 0 ? navFwd_ : navBack_;
+  while (!from.empty()) {
+    NavPos p = std::move(from.back());
+    from.pop_back();
+    if (!p.doc.lock() && (p.path.empty() || !IsFile(p.path))) continue;
+    NavPos cur;
+    if (CurrentNav(cur)) to.push_back(std::move(cur));
+    OpenNav(p);
+    return;
+  }
+}
+
+void Workbench::GoToLocation(const sym::Location& l, const DocPtr& cur) {
+  PushNav();
+  int len = (int)Widen(l.s.name).size();
+  if (!l.s.name.empty() && l.s.name[0] == '~') len--;
+  EditorGroup* g = ActiveGroup();
+  if (l.path.empty() || (cur && !cur->path.empty() && IEq(l.path, cur->path))) {
+    if (cur && g->Current() != cur.get()) g->ShowDoc(cur, true);
+    g->GotoLine(l.s.line + 1, l.s.col16 + 1, len, true);
+    return;
+  }
+  if (!OpenFile(l.path, -1, -1, -1, true)) return;
+  ActiveGroup()->GotoLine(l.s.line + 1, l.s.col16 + 1, len, true);
+}
+
+void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur) {
+  std::vector<PickItem> items;
+  std::weak_ptr<Doc> wcur = cur;
+  for (auto& l : locs) {
+    PickItem it;
+    wstring name = Widen(l.s.name);
+    it.label = l.s.container.empty() ? name : Widen(l.s.container) + L"::" + name;
+    wstring file = l.path.empty() ? (cur ? cur->DisplayPath() : L"") : l.path;
+    if (!root.empty() && PathUnder(file, root)) file = PathRel(file, root);
+    it.desc = Format(L"%s:%d", file.c_str(), l.s.line + 1);
+    it.detail = wstring(sym::KindName(l.s.kind)) + (l.s.decl ? L" (声明)" : L"");
+    it.icon = sym::KindIcon(l.s.kind);
+    it.accept = [this, l, wcur] { GoToLocation(l, wcur.lock()); };
+    items.push_back(std::move(it));
+  }
+  quick->OpenList(Format(L"\"%s\" 的定义 (%d)", word.c_str(), (int)locs.size()), std::move(items));
 }
 
 void Workbench::OnFsChanged(const std::vector<wstring>& paths) {
@@ -796,6 +905,9 @@ void Workbench::CloseFolder() {
   explorer->SetRoot(L"");
   search->Clear();
   fileindex::Rebuild(L"");
+  sym::Rebuild(L"");
+  navBack_.clear();
+  navFwd_.clear();
   git::Refresh(L"");
   settings::Set(L"app", L"lastFolder", L"");
   Layout();
@@ -943,7 +1055,8 @@ void Workbench::UpdateTitle() {
   if (!root.empty()) t += PathName(root) + L" - ";
   t += L"Glance";
   SetWindowTextW(hwnd, t.c_str());
-  if (explorer) explorer->SetActiveFile(d && (d->kind == DocKind::Text || d->kind == DocKind::Huge) ? d->path : L"");
+  if (explorer)
+    explorer->SetActiveFile(d && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image) ? d->path : L"");
 }
 
 void Workbench::UpdateStatus() {
@@ -998,6 +1111,30 @@ void Workbench::UpdateStatus() {
       pos.tip = L"转到行/列";
       pos.onClick = [] { cmds::Run(L"workbench.gotoLine"); };
       R.push_back(pos);
+    }
+    if (g->img->Visible() && g->img->Current() == d) {
+      auto in = g->img->GetInfo();
+      if (in.ok) {
+        StatusItem dim;
+        dim.icon = ic::FileMedia;
+        dim.text = Format(L"%d × %d", in.w, in.h);
+        if (in.frames > 1) dim.text += Format(L" · %d 帧", in.frames);
+        dim.tip = in.format + (in.svg ? L" (CSS 像素)" : L"") + (in.frames > 1 ? L"，仅显示第一帧" : L"");
+        R.push_back(dim);
+      }
+      if (d->kind == DocKind::Image && d->size) {
+        StatusItem sz;
+        sz.text = FormatSize(d->size);
+        sz.tip = L"文件大小";
+        R.push_back(sz);
+      }
+      if (in.ok) {
+        StatusItem zm;
+        zm.text = Format(L"%d%%", (int)std::lround(in.zoom * 100)) + (in.fit ? L" (适应)" : L"");
+        zm.tip = L"缩放 (滚轮缩放，拖动平移，双击切换适应/100%)";
+        zm.onClick = [g] { g->img->ZoomMenu(); };
+        R.push_back(zm);
+      }
     }
     if (d->kind == DocKind::Huge && d->huge) {
       StatusItem hm;
@@ -1492,6 +1629,23 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.findPrev", L"查找上一个", L"Shift+F3", [G] { G()->FindNext(-1); }, hasDoc);
   cmds::Add(L"search.findInFiles", L"在文件中查找", L"Ctrl+Shift+F", [this] { ShowSideView(SideView::Search); }, nullptr, true);
 
+  // code navigation
+  auto codeDoc = [this] {
+    Doc* d = ActiveDoc();
+    return d && d->kind == DocKind::Text && d->sdoc && sym::Supported(d->lang);
+  };
+  cmds::Add(L"editor.goToDefinition", L"转到定义", L"F12", [G] { G()->GoToDefinition(); }, textDoc);
+  cmds::Add(L"editor.findReferences", L"查找所有引用", L"Shift+F12", [this, G] {
+    wstring w = G()->WordAtCaret();
+    if (w.empty()) return;
+    ShowSideView(SideView::Search, false, false);
+    search->SearchWord(w);
+  }, textDoc);
+  cmds::Add(L"workbench.gotoSymbol", L"转到编辑器中的符号...", L"Ctrl+Shift+O", [this] { quick->Open(L"@"); }, codeDoc);
+  cmds::Add(L"workbench.showAllSymbols", L"转到工作区中的符号...", L"Ctrl+T", [this] { quick->Open(L"#"); });
+  cmds::Add(L"workbench.navigateBack", L"返回", L"Alt+Left", [this] { NavGo(-1); });
+  cmds::Add(L"workbench.navigateForward", L"前进", L"Alt+Right", [this] { NavGo(1); });
+
   // editing
   cmds::Add(L"editor.toggleComment", L"切换行注释", L"Ctrl+/", [G] { G()->ToggleComment(); }, editable);
   cmds::Add(L"editor.copyLineDown", L"向下复制行", L"Shift+Alt+Down", [G] { G()->DuplicateLines(true); }, editable);
@@ -1508,6 +1662,23 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.unfold", L"展开", L"Ctrl+Shift+]", [G] { G()->Fold(false); }, textDoc);
   cmds::Add(L"editor.foldAll", L"全部折叠", L"Ctrl+K Ctrl+0", [G] { G()->FoldAll(true); }, textDoc);
   cmds::Add(L"editor.unfoldAll", L"全部展开", L"Ctrl+K Ctrl+J", [G] { G()->FoldAll(false); }, textDoc);
+  cmds::Add(L"editor.triggerSuggest", L"触发建议", L"Ctrl+Space", [G] { G()->TriggerSuggest(true); }, editable);
+  cmds::Add(L"editor.rename", L"重命名符号", L"F2", [G] { G()->RenameSymbol(); },
+            [editable, G] { return editable() && G()->EditorFocused(); });
+  cmds::Add(L"editor.changeAll", L"更改所有匹配项", L"Ctrl+F2", [G] { G()->SelectAllOccurrences(); }, editable);
+  cmds::Add(L"editor.blockComment", L"切换块注释", L"Shift+Alt+A", [G] { G()->ToggleBlockComment(); }, editable);
+  cmds::Add(L"editor.insertLineAfter", L"在下面插入行", L"Ctrl+Enter", [G] { G()->InsertLine(false); }, editable);
+  cmds::Add(L"editor.insertLineBefore", L"在上面插入行", L"Ctrl+Shift+Enter", [G] { G()->InsertLine(true); }, editable);
+  cmds::Add(L"editor.jumpToBracket", L"转到括号", L"Ctrl+Shift+\\", [G] { G()->JumpToBracket(); }, textDoc);
+  cmds::Add(L"editor.trimWhitespace", L"裁剪尾随空格", L"Ctrl+K Ctrl+X", [G] { G()->TrimTrailingWhitespace(); }, editable);
+  cmds::Add(L"editor.joinLines", L"合并行", L"", [G] { G()->JoinLines(); }, editable);
+  cmds::Add(L"editor.upperCase", L"转换为大写", L"", [G] { G()->TransformCase(0); }, editable);
+  cmds::Add(L"editor.lowerCase", L"转换为小写", L"", [G] { G()->TransformCase(1); }, editable);
+  cmds::Add(L"editor.titleCase", L"转换为词首字母大写", L"", [G] { G()->TransformCase(2); }, editable);
+  cmds::Add(L"editor.sortAsc", L"按升序排列行", L"", [G] { G()->SortLines(false); }, editable);
+  cmds::Add(L"editor.sortDesc", L"按降序排列行", L"", [G] { G()->SortLines(true); }, editable);
+  cmds::Add(L"editor.indentLines", L"行缩进", L"Ctrl+]", [G] { G()->ShiftLines(false); }, editable);
+  cmds::Add(L"editor.outdentLines", L"行减少缩进", L"Ctrl+[", [G] { G()->ShiftLines(true); }, editable);
   cmds::Add(L"editor.toggleWordWrap", L"切换自动换行", L"Alt+Z", [this] {
     bool on = !settings::GetBool(L"editor", L"wordWrap", false);
     for (auto& g : groups_) g->SetWrap(on);
@@ -1532,12 +1703,19 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"workbench.changeIndent", L"更改缩进", L"", [this] { IndentMenu(); }, editable);
 
   // markdown
-  auto isMd = [this] {
-    Doc* d = ActiveDoc();
-    return d && d->kind == DocKind::Text && d->lang && wcscmp(d->lang->id, L"markdown") == 0;
+  auto isMd = [this] { return Previewable(ActiveDoc()); };
+  cmds::Add(L"markdown.preview", L"Markdown/SVG: 打开预览", L"Ctrl+Shift+V", [this] { OpenPreview(Share(ActiveDoc()), false); }, isMd);
+  cmds::Add(L"markdown.previewSide", L"Markdown/SVG: 在侧边打开预览", L"Ctrl+K V", [this] { OpenPreview(Share(ActiveDoc()), true); }, isMd);
+
+  // image viewer
+  auto imgShown = [this] {
+    EditorGroup* g = ActiveGroup();
+    return g && g->Current() && g->img->Visible() && g->img->Current() == g->Current();
   };
-  cmds::Add(L"markdown.preview", L"Markdown: 打开预览", L"Ctrl+Shift+V", [this] { OpenPreview(Share(ActiveDoc()), false); }, isMd);
-  cmds::Add(L"markdown.previewSide", L"Markdown: 在侧边打开预览", L"Ctrl+K V", [this] { OpenPreview(Share(ActiveDoc()), true); }, isMd);
+  cmds::Add(L"image.zoomIn", L"图片: 放大", L"", [this] { ActiveGroup()->img->ApplyZoomKey(1); }, imgShown);
+  cmds::Add(L"image.zoomOut", L"图片: 缩小", L"", [this] { ActiveGroup()->img->ApplyZoomKey(-1); }, imgShown);
+  cmds::Add(L"image.zoomFit", L"图片: 适应窗口", L"", [this] { ActiveGroup()->img->ApplyZoomKey(0); }, imgShown);
+  cmds::Add(L"image.zoomActual", L"图片: 实际大小 (100%)", L"", [this] { ActiveGroup()->img->ApplyZoomKey(2); }, imgShown);
 
   // views
   cmds::Add(L"view.explorer", L"显示资源管理器", L"Ctrl+Shift+E", [this] { ShowSideView(SideView::Explorer); }, nullptr, true);
@@ -1708,6 +1886,7 @@ bool Workbench::HandleKey(MSG& m) {
     bool fkey = vk >= VK_F1 && vk <= VK_F24;
     if (!ctrl && !alt && !fkey) return false;
     if (ctrl && !shift && !alt && wcschr(L"ACVXZYDLH", (wchar_t)vk)) return false;
+    if (ctrl && !alt && (vk == VK_RETURN || vk == VK_SPACE)) return false;
     if (ctrl && (vk == VK_BACK || vk == VK_DELETE || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END)) return false;
     if (alt && !ctrl && (vk == VK_UP || vk == VK_DOWN || vk == 'C' || vk == 'W' || vk == 'R' || vk == 'Z')) return false;
   }
@@ -1860,7 +2039,11 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
       g->sci(SCI_REPLACESEL, 0, (sptr_t)u.c_str());
     } else out = L"error: no text editor";
   } else if (cmd == L"goto") {
-    if (EditorGroup* g = ActiveGroup()) g->GotoLine(_wtoi(arg.c_str()));
+    int line = 0, col = -1;
+    swscanf_s(arg.c_str(), L"%d:%d", &line, &col);
+    if (EditorGroup* g = ActiveGroup()) g->GotoLine(line, col);
+  } else if (cmd == L"quick") {
+    quick->Open(arg);
   } else if (cmd == L"search") {
     ShowSideView(SideView::Search);
     search->FocusInput(arg);

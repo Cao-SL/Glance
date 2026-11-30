@@ -1,10 +1,10 @@
 @echo off
 rem Build Glance. Usage: build.cmd [Release|Debug]   (default Release)
-rem Toolchain: MSVC from Visual Studio + CMake/Ninja from E:\DevTools (nothing installed on C:).
+rem Toolchain: MSVC from Visual Studio + CMake/Ninja from E:\DevTools or D:\DevTools (nothing installed on C:).
 setlocal
 set CONFIG=%1
 if "%CONFIG%"=="" set CONFIG=Release
-set "PATH=E:\DevTools\cmake\bin;E:\DevTools\ninja;%PATH%"
+set "PATH=E:\DevTools\cmake\bin;E:\DevTools\ninja;D:\DevTools\cmake\bin;D:\DevTools\ninja;%PATH%"
 
 if defined VCToolsInstallDir goto :build
 set "VCVARS="
@@ -14,6 +14,8 @@ if exist "%VSWHERE%" (
 )
 rem fallback: newest Visual Studio found under Program Files
 if not defined VCVARS for /d %%v in ("%ProgramFiles%\Microsoft Visual Studio\*") do for /d %%e in ("%%v\*") do if exist "%%e\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%e\VC\Auxiliary\Build\vcvars64.bat"
+rem fallback: Build Tools installed next to CMake/Ninja
+if not defined VCVARS for %%d in (E D) do if exist "%%d:\DevTools\VS2022BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%d:\DevTools\VS2022BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not defined VCVARS (
   echo Visual Studio with the C++ x64 tools was not found.
   exit /b 1

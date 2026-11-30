@@ -33,6 +33,7 @@ const Lang* LangById(const wstring& id);
 const Lang* PlainLang();
 const Lang* LangForPath(const wstring& path, std::string_view firstLine = {});
 // Installs lexer + styles on a Scintilla view for its current document.
-void ApplyLang(const Sci& sci, const Lang* lang, bool plain, int zoom);
+// identStyles (256 entries, optional) receives which styles are plain identifiers (semantic coloring candidates).
+void ApplyLang(const Sci& sci, const Lang* lang, bool plain, int zoom, bool* identStyles = nullptr);
 // Base editor look (fonts, colors, margins); call once per view and after theme changes.
 void ApplyEditorTheme(const Sci& sci, int zoom);

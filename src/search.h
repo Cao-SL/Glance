@@ -11,6 +11,7 @@ class SearchView : public Pane {
   void FocusInput(const wstring& seed = L"");
   void Clear();
   void Start();  // runs the current query
+  void SearchWord(const wstring& word);  // whole word, case sensitive (find references)
 
   struct Match {
     int line = 0;  // 1-based

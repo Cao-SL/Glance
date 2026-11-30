@@ -1,0 +1,82 @@
+// Image viewer: raster images decoded with WIC on a worker thread, SVG previews rendered with Direct2D;
+// fit / zoom at the cursor / pan, checkerboard behind transparency.
+#pragma once
+#include "doc.h"
+#include "pane.h"
+
+bool IsImagePath(const wstring& path);
+bool IsSvgDoc(const Doc* d);  // a text document with an .svg extension
+
+class ImageView : public Pane {
+ public:
+  ImageView();
+  ~ImageView();
+  void SetDoc(DocPtr d);  // DocKind::Image, or a Preview doc with svgPreview
+  Doc* Current() const { return doc_.get(); }
+  void Reload();  // re-read the file (Image) or the source text (SVG)
+  void ApplyZoomKey(int how);  // 1 in, -1 out, 0 fit, 2 actual size
+
+  struct Info {
+    bool loading = false, ok = false, svg = false;
+    int w = 0, h = 0, frames = 0;  // natural size (pixels; CSS px for SVG)
+    wstring format, error;
+    float zoom = 1;  // current scale (1 = 100%)
+    bool fit = true;
+  };
+  Info GetInfo() const;
+  void ZoomMenu();
+  std::function<void()> onState;  // info / zoom changed
+  std::function<void()> onFocus;
+
+ protected:
+  void Paint(Canvas& c) override;
+  void Resized() override;
+  void Wheel(float n, bool horizontal, unsigned mods) override;
+  void MouseMove(float x, float y, unsigned mods) override;
+  void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseUp(float x, float y, int b, unsigned mods) override;
+  bool KeyDown(UINT vk, unsigned mods) override;
+  HCURSOR CursorAt(float x, float y) override;
+  void FocusChanged(bool f) override;
+
+ public:
+  struct Pixels;  // decoded pixels (defined in imageview.cpp)
+
+ private:
+  DocPtr doc_;
+  std::shared_ptr<Pixels> px_;     // decoded raster image
+  std::shared_ptr<bool> alive_;    // guards worker callbacks
+  bool loading_ = false;
+  wstring error_;
+  // SVG
+  string svgText_;
+  float svgW_ = 0, svgH_ = 0;
+  bool svg_ = false;
+  // per render target resources
+  ID2D1RenderTarget* rtKey_ = nullptr;
+  ComPtr<ID2D1RenderTarget> rtRef_;
+  ComPtr<ID2D1Bitmap> bmp_;
+  ComPtr<ID2D1BitmapBrush> checker_;
+  bool checkerDark_ = false;
+  ComPtr<IUnknown> svgDoc_;  // ID2D1SvgDocument
+  bool svgFailed_ = false;
+  string svgGoodText_;  // last source that rendered, shown while the current one has errors
+  float svgGoodW_ = 0, svgGoodH_ = 0;
+  ComPtr<IUnknown> svgGoodDoc_;
+  // view
+  bool fit_ = true;
+  float zoom_ = 1, panX_ = 0, panY_ = 0;
+  bool dragging_ = false;
+  float dragX_ = 0, dragY_ = 0, dragPanX_ = 0, dragPanY_ = 0;
+
+  void Load();
+  void LoadSvg();
+  void ResetResources();
+  bool NaturalSize(float& w, float& h) const;  // in DIPs
+  float Scale() const;
+  void ImageRect(float& x, float& y, float& w, float& h) const;
+  void ClampPan();
+  void ZoomAt(float factor, float cx, float cy);
+  void SetZoom(float z, float cx, float cy);
+  void Changed();
+};

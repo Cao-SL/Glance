@@ -1,17 +1,35 @@
 #include "editor.h"
 
 #include <ILoader.h>
+#include <commctrl.h>
+#include <windowsx.h>
 
+#include "files.h"
 #include "chrome.h"
 #include "commands.h"
 #include "findbar.h"
 #include "hugeview.h"
+#include "imageview.h"
 #include "languages.h"
+#include "linediff.h"
 #include "markdown.h"
+#include "proc.h"
+#include "quickpick.h"
+#include "scm.h"
 #include "settings.h"
+#include "textio.h"
 #include "workbench.h"
 
-enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3 };
+enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3, TIMER_SEMANTIC = 4, TIMER_GITDIFF = 5 };
+constexpr int kIndSem = 11;   // 11..15 semantic colors
+constexpr int kIndLink = 16;  // Ctrl+hover underline
+constexpr sptr_t kSymsLimit = 4 << 20;  // above: no symbols / semantic colors
+
+// Markdown and SVG text documents can be shown in a preview tab.
+bool Previewable(const Doc* d) {
+  if (!d || d->kind != DocKind::Text || d->binary) return false;
+  return (d->lang && wcscmp(d->lang->id, L"markdown") == 0) || IsSvgDoc(d);
+}
 
 // ---------------------------------------------------------------- helper view & loading
 Sci& HelperSci() {
@@ -175,13 +193,20 @@ bool EditorGroup::CreateGroup(HWND parent) {
   if (!Create(parent)) return false;
   sci.Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   ConfigureSci();
+  SetWindowSubclass(sci.hwnd, &EditorGroup::SciSubclass, 1, (DWORD_PTR)this);
   huge = std::make_unique<HugeView>();
   huge->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   huge->onState = [this] { g_wb->UpdateStatus(); };
   huge->onFocus = [this] { g_wb->SetActiveGroup(this); };
   md = std::make_unique<MarkdownView>();
   md->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
-  find = std::make_unique<FindBar>();
+  img = std::make_unique<ImageView>();
+  img->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  img->onState = [this] {
+    if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
+  };
+  img->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  find =std::make_unique<FindBar>();
   find->CreateBar(hwnd);
   find->onFind = [this](int dir) { OnFind(dir); };
   find->onReplace = [this](bool all) { OnReplace(all); };
@@ -248,7 +273,24 @@ void EditorGroup::ConfigureSci() {
   sci(SCI_ASSIGNCMDKEY, SCK_END, SCI_LINEENDWRAP);
   sci(SCI_ASSIGNCMDKEY, SCK_HOME + (SCMOD_SHIFT << 16), SCI_VCHOMEWRAPEXTEND);
   sci(SCI_ASSIGNCMDKEY, SCK_END + (SCMOD_SHIFT << 16), SCI_LINEENDWRAPEXTEND);
+  // VS Code: copy / cut without a selection act on the whole line
+  sci(SCI_ASSIGNCMDKEY, 'C' + (SCMOD_CTRL << 16), SCI_COPYALLOWLINE);
+  sci(SCI_ASSIGNCMDKEY, 'X' + (SCMOD_CTRL << 16), SCI_CUTALLOWLINE);
+  sci(SCI_ASSIGNCMDKEY, SCK_INSERT + (SCMOD_CTRL << 16), SCI_COPYALLOWLINE);
+  // autocomplete popup
+  sci(SCI_AUTOCSETIGNORECASE, 1);
+  sci(SCI_AUTOCSETCASEINSENSITIVEBEHAVIOUR, SC_CASEINSENSITIVEBEHAVIOUR_IGNORECASE);
+  sci(SCI_AUTOCSETAUTOHIDE, 1);
+  sci(SCI_AUTOCSETMAXHEIGHT, 12);
+  sci(SCI_AUTOCSETMAXWIDTH, 60);
+  sci(SCI_AUTOCSETCANCELATSTART, 0);
+  sci(SCI_AUTOCSETDROPRESTOFWORD, 0);
+  sci(SCI_AUTOCSETCHOOSESINGLE, 0);
+  sci(SCI_AUTOCSETTYPESEPARATOR, '?');
+  sci(SCI_AUTOCSETOPTIONS, SC_AUTOCOMPLETE_FIXED_SIZE);
   sci(SCI_SETWHITESPACESIZE, 1);
+  sci(SCI_SETMOUSEDWELLTIME, 600);
+  sci(SCI_CALLTIPSETPOSITION, 1);  // above the text
   sci(SCI_SETVIEWWS, settings::GetBool(L"editor", L"renderWhitespace", false) ? SCWS_VISIBLEONLYININDENT : SCWS_INVISIBLE);
   ApplyDarkScrollbars(sci.hwnd);
   ApplyEditorTheme(sci, g_wb->editorZoom);
@@ -266,8 +308,19 @@ void EditorGroup::ApplyTheme() {
 }
 
 void EditorGroup::ApplyDocLang(Doc* d) {
-  ApplyLang(sci, d->kind == DocKind::Diff ? LangById(L"diff") : d->lang, d->plain, g_wb->editorZoom);
+  ApplyLang(sci, d->kind == DocKind::Diff ? LangById(L"diff") : d->lang, d->plain, g_wb->editorZoom, identStyles_);
   sci(SCI_SETCARETLINEVISIBLEALWAYS, 1);
+  // `$` is part of identifiers in some languages (double click, word highlight, go to definition)
+  static const char kWord[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+  const wchar_t* id = d->lang ? d->lang->id : L"";
+  bool dollar = !wcscmp(id, L"javascript") || !wcscmp(id, L"typescript") || !wcscmp(id, L"php") ||
+                !wcscmp(id, L"powershell") || !wcscmp(id, L"shellscript") || !wcscmp(id, L"perl");
+  sci.S(SCI_SETWORDCHARS, 0, dollar ? (string(kWord) + "$").c_str() : kWord);
+  for (int k = 0; k < 5; k++) {
+    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
+    sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
+  }
+  RefreshSemantic();
 }
 
 void EditorGroup::SetWrap(bool on) {
@@ -321,9 +374,10 @@ void EditorGroup::RestoreState(Doc* d) {
 }
 
 void EditorGroup::Attach(Doc* d) {
-  bool showSci = false, showHuge = false, showMd = false;
+  bool showSci = false, showHuge = false, showMd = false, showImg = false;
   if (d) {
     if (d->kind == DocKind::Huge) showHuge = true;
+    else if (d->kind == DocKind::Image || (d->kind == DocKind::Preview && d->svgPreview)) showImg = true;
     else if (d->kind == DocKind::Preview) showMd = true;
     else if (!d->binary && !d->loading && d->sdoc) showSci = true;
   }
@@ -336,6 +390,8 @@ void EditorGroup::Attach(Doc* d) {
       marginDigits_ = 0;
       UpdateMargin();
       RestoreState(d);
+      if (d->gitBaseState == 0) RefreshGitBase(d);
+      UpdateChangeMarkers();
     }
   } else if (attached_) {
     sci(SCI_SETDOCPOINTER, 0, 0);
@@ -350,9 +406,11 @@ void EditorGroup::Attach(Doc* d) {
     md->ApplyZoom(g_wb->editorZoom);
     if (md->Current() != d) md->SetDoc(g_wb->Share(d));
   }
+  if (showImg && img->Current() != d) img->SetDoc(g_wb->Share(d));
   ShowWindow(sci.hwnd, showSci ? SW_SHOWNA : SW_HIDE);
   huge->Show(showHuge);
   md->Show(showMd);
+  img->Show(showImg);
   if (find->IsOpen() && !(showSci || showHuge)) find->Close();
   LayoutContent();
   Invalidate();
@@ -442,6 +500,7 @@ bool EditorGroup::CloseTab(int i, bool ask) {
     attached_ = nullptr;
   }
   if (md->Current() == d.get()) md->SetDoc(nullptr);
+  if (img->Current() == d.get()) img->SetDoc(nullptr);
   if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
   if (tabs.empty()) {
     active = -1;
@@ -503,6 +562,7 @@ void EditorGroup::FocusEditor() {
     return;
   }
   if (d->kind == DocKind::Huge) huge->Focus();
+  else if (img->Current() == d && img->Visible()) img->Focus();
   else if (d->kind == DocKind::Preview) md->Focus();
   else if (attached_ == d) SetFocus(sci.hwnd);
   else SetFocus(hwnd);
@@ -510,7 +570,7 @@ void EditorGroup::FocusEditor() {
 
 bool EditorGroup::EditorFocused() const {
   HWND f = GetFocus();
-  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
+  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
 }
 
 // ---------------------------------------------------------------- layout & tabs
@@ -525,6 +585,7 @@ void EditorGroup::LayoutContent() {
   MoveWindow(sci.hwnd, 0, y, w, h, TRUE);
   huge->Move(0, y, w, h);
   md->Move(0, y, w, h);
+  img->Move(0, y, w, h);
   if (find->IsOpen()) {
     float fw = std::min(find->Width(), W() - 30);
     SetWindowPos(find->hwnd, HWND_TOP, Px(W() - fw - 18), y, Px(fw), Px(find->Height()), SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -537,6 +598,7 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   if (d->kind == DocKind::Preview) return col = Hex(0x519ABA), ic::OpenPreview;
   if (d->kind == DocKind::Diff) return col = Hex(0xE2C08D), ic::Diff;
   if (d->kind == DocKind::Huge) return col = Hex(0xCBCB41), ic::Database;
+  if (d->kind == DocKind::Image || e == L"svg") return col = Hex(0xA074C4), ic::FileMedia;
   if (e == L"md" || e == L"markdown") return col = Hex(0x519ABA), ic::Markdown;
   if (e == L"json" || e == L"jsonc") return col = Hex(0xCBCB41), ic::Json;
   if (e == L"cpp" || e == L"cc" || e == L"cxx" || e == L"c" || e == L"h" || e == L"hpp") return col = Hex(0x519ABA), ic::FileCode;
@@ -601,7 +663,7 @@ void EditorGroup::Paint(Canvas& c) {
   c.PopClip();
   // actions: split, preview (markdown), more
   Doc* cur = Current();
-  bool isMd = cur && cur->lang && wcscmp(cur->lang->id, L"markdown") == 0 && cur->kind == DocKind::Text;
+  bool isMd = Previewable(cur);
   float ax = W() - 26;
   auto action = [&](int id, wchar_t g) {
     if (hoverAction_ == id) c.FillRound(ax - 11, th / 2 - 11, 22, 22, 4, g_theme.hover);
@@ -652,7 +714,7 @@ int EditorGroup::HitAction(float x, float y) const {
   if (y >= TabsH() || x < W() - 70) return -1;
   int idx = (int)((W() - 13 - x) / 26);
   Doc* cur = Current();
-  bool isMd = cur && cur->lang && wcscmp(cur->lang->id, L"markdown") == 0 && cur->kind == DocKind::Text;
+  bool isMd = Previewable(cur);
   if (idx == 0) return 0;
   if (idx == 1 && isMd) return 1;
   return -1;
@@ -767,8 +829,7 @@ void EditorGroup::ShowTabMenu(int i) {
   AppendMenuW(m, MF_STRING | pathFlags, 7, L"在文件资源管理器中显示");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, 8, L"向右拆分");
-  if (d->lang && wcscmp(d->lang->id, L"markdown") == 0 && d->kind == DocKind::Text)
-    AppendMenuW(m, MF_STRING, 9, L"打开预览");
+  if (Previewable(d.get())) AppendMenuW(m, MF_STRING, 9, L"打开预览");
   if (i == previewTab) AppendMenuW(m, MF_STRING, 10, L"固定");
   POINT p;
   GetCursorPos(&p);
@@ -798,7 +859,15 @@ void EditorGroup::ShowEditorMenu() {
   bool hasSel = sci(SCI_GETSELECTIONEMPTY) == 0;
   bool ro = sci(SCI_GETREADONLY) != 0;
   HMENU m = CreatePopupMenu();
-  AppendMenuW(m, MF_STRING | (hasSel && !ro ? 0 : MF_GRAYED), 1, L"剪切\tCtrl+X");
+  bool code = d->kind == DocKind::Text && !d->plain;
+  if (code) {
+    AppendMenuW(m, MF_STRING, 10, L"转到定义\tF12");
+    AppendMenuW(m, MF_STRING, 11, L"查找所有引用\tShift+F12");
+    AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 12, L"重命名符号\tF2");
+    AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 13, L"更改所有匹配项\tCtrl+F2");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  }
+  AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 1, L"剪切\tCtrl+X");
   AppendMenuW(m, MF_STRING, 2, L"复制\tCtrl+C");
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 3, L"粘贴\tCtrl+V");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -817,7 +886,11 @@ void EditorGroup::ShowEditorMenu() {
   int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
   DestroyMenu(m);
   switch (cmd) {
-    case 1: sci(SCI_CUT); break;
+    case 1: sci(SCI_CUTALLOWLINE); break;
+    case 10: cmds::Run(L"editor.goToDefinition"); break;
+    case 11: cmds::Run(L"editor.findReferences"); break;
+    case 12: RenameSymbol(); break;
+    case 13: SelectAllOccurrences(); break;
     case 2: sci(SCI_COPYALLOWLINE); break;
     case 3: sci(SCI_PASTE); break;
     case 4: sci(SCI_SELECTALL); break;
@@ -876,6 +949,7 @@ void EditorGroup::OnNotify(void* p) {
       if (n->updated & SC_UPDATE_V_SCROLL) {
         if (find->IsOpen()) HighlightFindVisible();
         SetTimer(hwnd, TIMER_OCCUR, 120, nullptr);
+        SetTimer(hwnd, TIMER_SEMANTIC, 60, nullptr);
         if (d && d->lang && wcscmp(d->lang->id, L"markdown") == 0) {
           int line = (int)sci(SCI_DOCLINEFROMVISIBLE, sci(SCI_GETFIRSTVISIBLELINE));
           for (int g = 0; g < g_wb->GroupCount(); g++) g_wb->Group(g)->SyncPreview(d, line);
@@ -886,22 +960,40 @@ void EditorGroup::OnNotify(void* p) {
       if (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
         if (n->linesAdded) UpdateMargin();
         if (d) {
-          if (d->lang && wcscmp(d->lang->id, L"markdown") == 0)
+          d->version++;
+          SetTimer(hwnd, TIMER_SEMANTIC, 400, nullptr);
+          if (d->gitBaseState == 2) SetTimer(hwnd, TIMER_GITDIFF, 300, nullptr);
+          if (Previewable(d))
             for (int g = 0; g < g_wb->GroupCount(); g++) g_wb->Group(g)->RefreshPreviews(d);
           if (find->IsOpen()) SetTimer(hwnd, TIMER_FINDCOUNT, 300, nullptr);
         }
       }
       break;
-    case SCN_CHARADDED: OnCharAdded(n->ch); break;
+    case SCN_CHARADDED:
+      OnCharAdded(n->ch);
+      if (n->ch < 128 && (isalnum(n->ch) || n->ch == '_' || n->ch == '$') && !sci(SCI_AUTOCACTIVE) &&
+          sci(SCI_GETSELECTIONS) == 1)
+        TriggerSuggest(false);
+      break;
     case SCN_FOCUSIN: g_wb->SetActiveGroup(this); break;
     case SCN_ZOOM: UpdateMargin(true); break;
+    case SCN_DWELLSTART:
+      if (n->position >= 0 && GetForegroundWindow() == g_mainHwnd) ShowDefinitionTip(n->position);
+      break;
+    case SCN_DWELLEND: sci(SCI_CALLTIPCANCEL); break;
   }
 }
 
 void EditorGroup::Timer(UINT_PTR id) {
   KillTimer(hwnd, id);
   if (id == TIMER_OCCUR) HighlightOccurrences();
-  else if (id == TIMER_MDREFRESH) md->Refresh();
+  else if (id == TIMER_MDREFRESH) {
+    Doc* cur = Current();
+    if (cur && cur->svgPreview) img->Reload();
+    else md->Refresh();
+  }
+  else if (id == TIMER_SEMANTIC) UpdateSemantic();
+  else if (id == TIMER_GITDIFF) UpdateChangeMarkers();
   else if (id == TIMER_FINDCOUNT) {
     UpdateFindCount();
     HighlightFindVisible();
@@ -1232,6 +1324,336 @@ void EditorGroup::OnReplace(bool all) {
   OnFind(1);
 }
 
+// ---------------------------------------------------------------- code intelligence
+const sym::DocSymbols* EditorGroup::EnsureSyms(Doc* d) {
+  if (!d || d->kind != DocKind::Text || !d->sdoc || d->plain || !sym::Supported(d->lang)) return nullptr;
+  if (attached_ != d) return d->syms.get();
+  sptr_t len = sci(SCI_GETLENGTH);
+  if (len > kSymsLimit) return nullptr;
+  if (d->syms && d->symsVersion == d->version && d->symsLen == len && d->symsLang == d->lang) return d->syms.get();
+  const char* p = (const char*)sci(SCI_GETCHARACTERPOINTER);
+  auto ds = std::make_shared<sym::DocSymbols>();
+  ds->Build(d->lang, std::string_view(p, (size_t)len));
+  d->syms = std::move(ds);
+  d->symsVersion = d->version;
+  d->symsLen = len;
+  d->symsLang = d->lang;
+  return d->syms.get();
+}
+
+const sym::DocSymbols* EditorGroup::Symbols() { return EnsureSyms(Current()); }
+
+void EditorGroup::RefreshSemantic() {
+  if (hwnd) SetTimer(hwnd, TIMER_SEMANTIC, 30, nullptr);
+}
+
+void EditorGroup::UpdateSemantic() {
+  Doc* d = attached_;
+  if (!d || d != Current()) return;
+  const sym::DocSymbols* ds = EnsureSyms(d);
+  if (!ds) return;
+  sptr_t lines = sci(SCI_GETLINECOUNT);
+  sptr_t firstVis = sci(SCI_DOCLINEFROMVISIBLE, sci(SCI_GETFIRSTVISIBLELINE));
+  sptr_t l0 = std::max<sptr_t>(0, firstVis - 30);
+  sptr_t l1 = std::min<sptr_t>(lines - 1, firstVis + sci(SCI_LINESONSCREEN) + 30);
+  sptr_t from = sci(SCI_POSITIONFROMLINE, l0), to = sci(SCI_GETLINEENDPOSITION, l1);
+  if (to <= from) return;
+  sci(SCI_COLOURISE, from, to);
+  string styled((size_t)(to - from) * 2 + 2, 0);
+  Sci_TextRangeFull tr{{from, to}, styled.data()};
+  sci(SCI_GETSTYLEDTEXTFULL, 0, (sptr_t)&tr);
+  size_t n = (size_t)(to - from);
+  string text(n, 0);
+  std::vector<unsigned char> styles(n);
+  for (size_t i = 0; i < n; i++) {
+    text[i] = styled[i * 2];
+    styles[i] = (unsigned char)styled[i * 2 + 1];
+  }
+  std::vector<sym::SemSpan> spans;
+  sym::Semantic(d->lang, text, styles.data(), identStyles_, (int)from, 0, *ds, spans);
+  for (int k = 0; k < 5; k++) {
+    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
+    sci(SCI_INDICATORCLEARRANGE, from, to - from);
+  }
+  for (auto& s : spans) {
+    int k = (int)s.sem - 1;  // Function, Type, Variable, Property, Constant
+    if (k < 0 || k > 4) continue;
+    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
+    sci(SCI_INDICATORFILLRANGE, s.pos, s.len);
+  }
+}
+
+bool EditorGroup::WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const {
+  ws = sci(SCI_WORDSTARTPOSITION, pos, 1);
+  we = sci(SCI_WORDENDPOSITION, pos, 1);
+  if (we <= ws || we - ws > 200) return false;
+  int c = (int)sci(SCI_GETCHARAT, ws) & 0xFF;
+  if (c >= '0' && c <= '9') return false;
+  sptr_t p = ws;
+  while (p > 0) {
+    int b = (int)sci(SCI_GETCHARAT, p - 1);
+    if (b != ' ' && b != '\t') break;
+    p--;
+  }
+  int b1 = p > 0 ? (int)sci(SCI_GETCHARAT, p - 1) : 0, b2 = p > 1 ? (int)sci(SCI_GETCHARAT, p - 2) : 0;
+  member = (b1 == '.' && b2 != '.') || (b1 == '>' && b2 == '-');
+  return true;
+}
+
+std::vector<sym::Location> EditorGroup::DefinitionsAt(sptr_t pos, sptr_t* pws, sptr_t* pwe) {
+  Doc* d = attached_;
+  const sym::DocSymbols* ds = EnsureSyms(d);
+  if (!ds) return {};
+  sptr_t ws, we;
+  bool member;
+  if (!WordAt(pos, ws, we, member)) return {};
+  if (pws) *pws = ws;
+  if (pwe) *pwe = we;
+  return sym::FindDefinitions(d->lang, d->path, *ds, sci.Text(ws, we), (int)ws, member);
+}
+
+bool EditorGroup::GoToDefinition() {
+  if (!attached_ || attached_ != Current()) return false;
+  return GoToDefinitionAt(sci(SCI_GETCURRENTPOS));
+}
+
+wstring EditorGroup::WordAtCaret() const {
+  if (!attached_) return {};
+  sptr_t ws, we;
+  bool member;
+  if (!WordAt(sci(SCI_GETCURRENTPOS), ws, we, member)) return {};
+  return Widen(sci.Text(ws, we));
+}
+
+bool EditorGroup::GoToDefinitionAt(sptr_t pos) {
+  Doc* d = attached_;
+  if (!d) return false;
+  sptr_t ws = -1, we = -1;
+  auto locs = DefinitionsAt(pos, &ws, &we);
+  if (locs.empty()) {
+    if (OpenImportAt(pos)) return true;
+    if (we > ws) {
+      if (!sym::Supported(d->lang)) g_wb->Notify(L"此语言不支持转到定义");
+      else if (sym::Building()) g_wb->Notify(L"正在建立符号索引，请稍后再试");
+      else g_wb->Notify(L"未找到 \"" + Widen(sci.Text(ws, we)) + L"\" 的定义");
+    }
+    return false;
+  }
+  DocPtr cur = g_wb->Share(d);
+  if (locs.size() == 1) g_wb->GoToLocation(locs[0], cur);
+  else g_wb->PickLocation(locs, Widen(sci.Text(ws, we)), cur);
+  return true;
+}
+
+// #include "x.h", import ... from './x', require('x'), import a.b (Python), mod x; (Rust), source x (shell)
+bool EditorGroup::OpenImportAt(sptr_t pos) {
+  Doc* d = attached_;
+  if (!d) return false;
+  sptr_t line = sci(SCI_LINEFROMPOSITION, pos);
+  string L = sci.LineText(line);
+  int col = (int)(pos - sci(SCI_POSITIONFROMLINE, line));
+  string spec;
+  std::vector<string> exts{""};
+  const wchar_t* id = d->lang ? d->lang->id : L"";
+  // quoted spec around the caret
+  for (int a = std::min<int>(col, (int)L.size() - 1); a >= 0 && spec.empty(); a--) {
+    char q = L[a];
+    if (q != '"' && q != '\'' && q != '<' && q != '`') continue;
+    char close = q == '<' ? '>' : q;
+    size_t b = L.find(close, a + 1);
+    if (b == string::npos || (int)b < col) break;
+    if (q == '<' && L.find("include") == string::npos) break;
+    spec = L.substr(a + 1, b - a - 1);
+  }
+  string t = L;
+  size_t s0 = t.find_first_not_of(" \t");
+  t = s0 == string::npos ? "" : t.substr(s0);
+  if (spec.empty() && !wcscmp(id, L"python")) {
+    string mod;
+    if (t.rfind("import ", 0) == 0) mod = t.substr(7);
+    else if (t.rfind("from ", 0) == 0) mod = t.substr(5);
+    size_t e = mod.find_first_of(" ,;");
+    if (e != string::npos) mod.resize(e);
+    size_t lead = 0;
+    string prefix;
+    while (lead < mod.size() && mod[lead] == '.') prefix += lead++ ? "../" : "./";
+    mod = mod.substr(lead);
+    std::replace(mod.begin(), mod.end(), '.', '/');
+    if (!mod.empty() || !prefix.empty()) spec = prefix + mod;
+  }
+  if (spec.empty() && !wcscmp(id, L"rust") && (t.rfind("mod ", 0) == 0 || t.rfind("pub mod ", 0) == 0)) {
+    size_t a = t.find("mod ") + 4, e = t.find_first_of(" ;{", a);
+    spec = t.substr(a, e == string::npos ? string::npos : e - a);
+  }
+  if (spec.empty() || spec.size() > 400 || spec.find("://") != string::npos) return false;
+  if (!wcscmp(id, L"cpp") || !wcscmp(id, L"c")) exts = {"", ".h", ".hpp"};
+  else if (!wcscmp(id, L"javascript") || !wcscmp(id, L"typescript"))
+    exts = {"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".d.ts", "/index.ts", "/index.tsx", "/index.js"};
+  else if (!wcscmp(id, L"python")) exts = {".py", "/__init__.py", ".pyi", ""};
+  else if (!wcscmp(id, L"rust")) exts = {".rs", "/mod.rs"};
+  else if (!wcscmp(id, L"lua")) {
+    std::replace(spec.begin(), spec.end(), '.', '/');
+    exts = {".lua", "/init.lua", ""};
+  }
+  wstring ws = Widen(spec);
+  std::replace(ws.begin(), ws.end(), L'/', L'\\');
+  std::vector<wstring> bases;
+  if (!d->path.empty()) bases.push_back(PathParent(d->path));
+  if (!g_wb->root.empty()) {
+    bases.push_back(g_wb->root);
+    for (auto sub : {L"src", L"include", L"lib"}) bases.push_back(PathJoin(g_wb->root, sub));
+  }
+  auto tryOpen = [&](const wstring& p) {
+    if (!IsFile(p)) return false;
+    g_wb->PushNav();
+    g_wb->OpenFile(p);
+    return true;
+  };
+  for (auto& b : bases)
+    for (auto& e : exts)
+      if (tryOpen(NormPath(FullPath(PathJoin(b, ws + Widen(e)))))) return true;
+  // anywhere in the workspace: a file whose relative path ends with the spec
+  if (auto list = fileindex::Get(); list && !g_wb->root.empty()) {
+    wstring tail = ws;
+    while (tail.rfind(L".\\", 0) == 0) tail = tail.substr(2);
+    while (tail.rfind(L"..\\", 0) == 0) tail = tail.substr(3);
+    if (tail.empty()) return false;
+    for (auto& e : exts) {
+      wstring want = Lower(L"\\" + tail + Widen(e));
+      for (auto& rel : *list) {
+        wstring r = Lower(L"\\" + rel);
+        std::replace(r.begin(), r.end(), L'/', L'\\');
+        if (r.size() >= want.size() && r.compare(r.size() - want.size(), want.size(), want) == 0)
+          return tryOpen(PathJoin(g_wb->root, rel));
+      }
+    }
+  }
+  return false;
+}
+
+void EditorGroup::SetLink(sptr_t a, sptr_t b) {
+  if (a == linkStart_ && b == linkEnd_) return;
+  sci(SCI_SETINDICATORCURRENT, kIndLink);
+  if (linkStart_ >= 0) sci(SCI_INDICATORCLEARRANGE, linkStart_, linkEnd_ - linkStart_);
+  linkStart_ = a, linkEnd_ = b;
+  if (a >= 0 && b > a) sci(SCI_INDICATORFILLRANGE, a, b - a);
+  // update the cursor right away
+  POINT pt;
+  GetCursorPos(&pt);
+  if (WindowFromPoint(pt) == sci.hwnd) SendMessageW(sci.hwnd, WM_SETCURSOR, (WPARAM)sci.hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
+static string FileLine(const wstring& path, int line) {
+  if (DocPtr od = g_wb->FindDoc(path); od && od->kind == DocKind::Text && od->sdoc) {
+    Sci& h = HelperSci();
+    h(SCI_SETDOCPOINTER, 0, od->sdoc);
+    string s = h.LineText(line);
+    h(SCI_SETDOCPOINTER, 0, 0);
+    return s;
+  }
+  string data;
+  if (!ReadAll(path, data, 4u << 20)) return {};
+  size_t p = 0;
+  for (int i = 0; i < line && p != string::npos; i++) {
+    p = data.find('\n', p);
+    if (p != string::npos) p++;
+  }
+  if (p == string::npos || p >= data.size()) return {};
+  size_t e = data.find('\n', p);
+  string s = data.substr(p, e == string::npos ? string::npos : e - p);
+  if (p == 0 && s.size() >= 3 && (unsigned char)s[0] == 0xEF) s = s.substr(3);
+  return s;
+}
+
+void EditorGroup::ShowDefinitionTip(sptr_t pos) {
+  Doc* d = attached_;
+  if (!d || !sym::Supported(d->lang)) return;
+  int st = (int)sci(SCI_GETSTYLEINDEXAT, pos);
+  if (st < 0 || st > 255 || !identStyles_[st]) return;
+  sptr_t ws = -1, we = -1;
+  auto locs = DefinitionsAt(pos, &ws, &we);
+  if (locs.empty()) return;
+  const sym::Location& l = locs[0];
+  string code = l.path.empty() ? sci.LineText(l.s.line) : FileLine(l.path, l.s.line);
+  // a few lines when the declaration continues (unbalanced parentheses)
+  auto trim = [](string s) {
+    size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+    return a == string::npos ? string() : s.substr(a, b - a + 1);
+  };
+  code = trim(code);
+  if (code.size() > 160) code = code.substr(0, 157) + "...";
+  string head = Narrow(sym::KindName(l.s.kind));
+  if (!l.s.container.empty()) head += "  " + l.s.container;
+  string where;
+  if (!l.path.empty()) {
+    wstring rel = g_wb->root.empty() ? l.path : PathRel(l.path, g_wb->root);
+    where = "\n" + Narrow(rel) + ":" + std::to_string(l.s.line + 1);
+  } else if (l.s.pos != (int)ws) {
+    where = "\n第 " + std::to_string(l.s.line + 1) + " 行";
+  } else
+    return;  // hovering the definition itself
+  if (locs.size() > 1) where += "  (+" + std::to_string(locs.size() - 1) + ")";
+  string tip = head + "\n" + code + where;
+  sci.S(SCI_CALLTIPSHOW, ws, tip.c_str());
+}
+
+LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+  auto* self = (EditorGroup*)ref;
+  auto ctrlOnly = [] { return (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000); };
+  auto probe = [self](POINT pt) {
+    sptr_t pos = self->sci(SCI_POSITIONFROMPOINTCLOSE, pt.x, pt.y);
+    sptr_t ws, we;
+    bool member;
+    if (pos < 0 || !self->WordAt(pos, ws, we, member)) return self->SetLink(-1, -1);
+    if (ws == self->linkStart_) return;
+    int st = (int)self->sci(SCI_GETSTYLEINDEXAT, pos);
+    bool ident = st >= 0 && st < 256 && self->identStyles_[st];
+    if (ident && !self->DefinitionsAt(pos).empty()) self->SetLink(ws, we);
+    else self->SetLink(-1, -1);
+  };
+  switch (msg) {
+    case WM_MOUSEMOVE:
+      if ((wp & MK_CONTROL) && !(wp & (MK_LBUTTON | MK_SHIFT)) && ctrlOnly()) probe({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+      else if (self->linkStart_ >= 0) self->SetLink(-1, -1);
+      break;
+    case WM_KEYDOWN:
+      if (wp == VK_CONTROL && !(lp & (1 << 30))) {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(h, &pt);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (PtInRect(&rc, pt)) probe(pt);
+      } else if (wp != VK_CONTROL && self->linkStart_ >= 0)
+        self->SetLink(-1, -1);
+      break;
+    case WM_KEYUP:
+      if (wp == VK_CONTROL) self->SetLink(-1, -1);
+      break;
+    case WM_KILLFOCUS:
+    case WM_MOUSELEAVE:
+      self->SetLink(-1, -1);
+      break;
+    case WM_SETCURSOR:
+      if (self->linkStart_ >= 0 && LOWORD(lp) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+      }
+      break;
+    case WM_LBUTTONDOWN:
+      if ((wp & MK_CONTROL) && !(wp & MK_SHIFT) && ctrlOnly() && self->linkStart_ >= 0) {
+        sptr_t pos = self->linkStart_;
+        self->SetLink(-1, -1);
+        SetFocus(h);
+        self->GoToDefinitionAt(pos);
+        return 0;
+      }
+      break;
+    case WM_NCDESTROY: RemoveWindowSubclass(h, &EditorGroup::SciSubclass, 1); break;
+  }
+  return DefSubclassProc(h, msg, wp, lp);
+}
+
 // ---------------------------------------------------------------- editing helpers
 EditorGroup::Cursor EditorGroup::GetCursor() const {
   Cursor c;
@@ -1271,7 +1693,7 @@ void EditorGroup::GotoLine(int line, int col, int len, bool focus) {
     if (focus) huge->Focus();
     return;
   }
-  if (d->kind == DocKind::Preview) return;
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Image) return;
   if (attached_ != d) {  // still loading: apply once attached
     ViewState& s = states_[d];
     s.valid = true;
@@ -1311,7 +1733,7 @@ int EditorGroup::LineCount() const {
 
 bool EditorGroup::Save(Doc* d, bool saveAs) {
   if (!d) return false;
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->binary) return false;
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->binary) return false;
   wstring target = d->path;
   if (saveAs || target.empty()) {
     wchar_t buf[MAX_PATH * 2] = {};
@@ -1346,6 +1768,18 @@ bool EditorGroup::Save(Doc* d, bool saveAs) {
       g_wb->Notify(L"已保存 " + target);
     });
     return true;
+  }
+  if (d->kind == DocKind::Text && !d->readOnly && d->sdoc) {
+    EditorGroup* owner = nullptr;
+    for (int g = 0; g < g_wb->GroupCount() && !owner; g++)
+      if (g_wb->Group(g)->attached_ == d) owner = g_wb->Group(g);
+    if (owner) owner->ApplySaveFixes(owner->sci);
+    else {
+      Sci& h = HelperSci();
+      h(SCI_SETDOCPOINTER, 0, d->sdoc);
+      ApplySaveFixes(h);
+      h(SCI_SETDOCPOINTER, 0, 0);
+    }
   }
   string text = DocText(d);
   string bytes = FromUtf8(text, d->fmt);
@@ -1594,4 +2028,519 @@ void EditorGroup::ExpandSelectionLine() {
   if (a != b && sci(SCI_POSITIONFROMLINE, l2) == b) l2--;
   sptr_t e = l2 + 1 < sci(SCI_GETLINECOUNT) ? sci(SCI_POSITIONFROMLINE, l2 + 1) : sci(SCI_GETLENGTH);
   sci(SCI_SETSEL, sci(SCI_POSITIONFROMLINE, l1), e);
+}
+
+// ---------------------------------------------------------------- more editing commands
+static const char* EolOf(const Sci& s) {
+  int m = (int)s(SCI_GETEOLMODE);
+  return m == SC_EOL_CRLF ? "\r\n" : m == SC_EOL_CR ? "\r" : "\n";
+}
+
+void EditorGroup::SelectedLines(sptr_t& l1, sptr_t& l2) {
+  sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
+  l1 = sci(SCI_LINEFROMPOSITION, a), l2 = sci(SCI_LINEFROMPOSITION, b);
+  if (l2 > l1 && sci(SCI_POSITIONFROMLINE, l2) == b) l2--;
+}
+
+void EditorGroup::ReplaceLines(sptr_t l1, sptr_t l2, const std::vector<string>& lines) {
+  string text;
+  const char* eol = EolOf(sci);
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (i) text += eol;
+    text += lines[i];
+  }
+  sptr_t s = sci(SCI_POSITIONFROMLINE, l1), e = sci(SCI_GETLINEENDPOSITION, l2);
+  if (sci.Text(s, e) == text) return;
+  sci(SCI_SETTARGETRANGE, s, e);
+  sci(SCI_REPLACETARGET, text.size(), (sptr_t)text.c_str());
+  sci(SCI_SETSEL, s, s + (sptr_t)text.size());
+}
+
+void EditorGroup::ToggleBlockComment() {
+  Doc* d = attached_;
+  if (!d || d->readOnly || !d->lang) return;
+  if (!d->lang->blockStart) return ToggleComment();
+  string bs = d->lang->blockStart, be = d->lang->blockEnd;
+  sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
+  sci(SCI_BEGINUNDOACTION);
+  if (a == b) {
+    string ins = bs + "  " + be;
+    sci.S(SCI_INSERTTEXT, a, ins.c_str());
+    sci(SCI_GOTOPOS, a + (sptr_t)bs.size() + 1);
+  } else {
+    string t = sci.Text(a, b);
+    size_t i = t.find_first_not_of(" \t\r\n"), j = t.find_last_not_of(" \t\r\n");
+    string core = i == string::npos ? string() : t.substr(i, j - i + 1);
+    if (core.size() >= bs.size() + be.size() && core.rfind(bs, 0) == 0 &&
+        core.compare(core.size() - be.size(), be.size(), be) == 0) {
+      string inner = core.substr(bs.size(), core.size() - bs.size() - be.size());
+      if (!inner.empty() && inner[0] == ' ') inner.erase(0, 1);
+      if (!inner.empty() && inner.back() == ' ') inner.pop_back();
+      t = t.substr(0, i) + inner + t.substr(j + 1);
+    } else {
+      t = bs + " " + t + " " + be;
+    }
+    sci(SCI_SETTARGETRANGE, a, b);
+    sci(SCI_REPLACETARGET, t.size(), (sptr_t)t.c_str());
+    sci(SCI_SETSEL, a, a + (sptr_t)t.size());
+  }
+  sci(SCI_ENDUNDOACTION);
+}
+
+void EditorGroup::InsertLine(bool above) {
+  Doc* d = attached_;
+  if (!d || d->readOnly) return;
+  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
+  sci(SCI_BEGINUNDOACTION);
+  if (above) {
+    sptr_t indent = sci(SCI_GETLINEINDENTATION, line);
+    sci.S(SCI_INSERTTEXT, sci(SCI_POSITIONFROMLINE, line), EolOf(sci));
+    sci(SCI_SETLINEINDENTATION, line, indent);
+    sci(SCI_GOTOPOS, sci(SCI_GETLINEINDENTPOSITION, line));
+  } else {
+    sci(SCI_GOTOPOS, sci(SCI_GETLINEENDPOSITION, line));
+    sci(SCI_NEWLINE);  // SCN_CHARADDED applies the auto-indent
+  }
+  sci(SCI_ENDUNDOACTION);
+}
+
+void EditorGroup::JumpToBracket() {
+  if (!attached_) return;
+  auto isBrace = [](int c) { return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'; };
+  sptr_t pos = sci(SCI_GETCURRENTPOS);
+  sptr_t at = -1;
+  if (isBrace((int)sci(SCI_GETCHARAT, pos))) at = pos;
+  else if (pos > 0 && isBrace((int)sci(SCI_GETCHARAT, pos - 1))) at = pos - 1;
+  if (at < 0) {
+    // the innermost bracket that encloses the caret
+    for (sptr_t p = pos - 1; p >= 0 && p > pos - 200000; p--) {
+      int c = (int)sci(SCI_GETCHARAT, p);
+      if (c != '(' && c != '[' && c != '{') continue;
+      sptr_t m = sci(SCI_BRACEMATCH, p, 0);
+      if (m >= pos) {
+        at = p;
+        break;
+      }
+    }
+  }
+  if (at < 0) return;
+  sptr_t m = sci(SCI_BRACEMATCH, at, 0);
+  if (m < 0) return;
+  sci(SCI_GOTOPOS, m);
+  sci(SCI_SCROLLCARET);
+}
+
+static void TrimTrailing(const Sci& s) {
+  for (sptr_t l = s(SCI_GETLINECOUNT) - 1; l >= 0; l--) {
+    sptr_t a = s(SCI_POSITIONFROMLINE, l), e = s(SCI_GETLINEENDPOSITION, l), p = e;
+    while (p > a) {
+      int c = (int)s(SCI_GETCHARAT, p - 1);
+      if (c != ' ' && c != '\t') break;
+      p--;
+    }
+    if (p < e) s(SCI_DELETERANGE, p, e - p);
+  }
+}
+
+void EditorGroup::TrimTrailingWhitespace() {
+  if (!attached_ || attached_->readOnly) return;
+  sci(SCI_BEGINUNDOACTION);
+  TrimTrailing(sci);
+  sci(SCI_ENDUNDOACTION);
+}
+
+void EditorGroup::JoinLines() {
+  if (!attached_ || attached_->readOnly) return;
+  sptr_t l1, l2;
+  SelectedLines(l1, l2);
+  if (l2 == l1) l2 = l1 + 1;
+  if (l2 >= sci(SCI_GETLINECOUNT)) return;
+  string joined;
+  size_t firstLen = 0;
+  for (sptr_t l = l1; l <= l2; l++) {
+    string t = sci.LineText(l);
+    if (l > l1) {
+      size_t i = t.find_first_not_of(" \t");
+      t = i == string::npos ? string() : t.substr(i);
+    }
+    if (l < l2)
+      while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+    if (l == l1) firstLen = t.size();
+    if (t.empty()) continue;
+    if (!joined.empty()) joined += ' ';
+    joined += t;
+  }
+  sci(SCI_BEGINUNDOACTION);
+  sptr_t s = sci(SCI_POSITIONFROMLINE, l1), e = sci(SCI_GETLINEENDPOSITION, l2);
+  sci(SCI_SETTARGETRANGE, s, e);
+  sci(SCI_REPLACETARGET, joined.size(), (sptr_t)joined.c_str());
+  sci(SCI_GOTOPOS, s + (sptr_t)firstLen);
+  sci(SCI_ENDUNDOACTION);
+}
+
+void EditorGroup::TransformCase(int mode) {
+  if (!attached_ || attached_->readOnly) return;
+  if (sci(SCI_GETSELECTIONEMPTY)) {
+    sptr_t p = sci(SCI_GETCURRENTPOS);
+    sptr_t ws = sci(SCI_WORDSTARTPOSITION, p, 1), we = sci(SCI_WORDENDPOSITION, p, 1);
+    if (we <= ws) return;
+    sci(SCI_SETSEL, ws, we);
+  }
+  if (mode == 0) {
+    sci(SCI_UPPERCASE);
+    return;
+  }
+  if (mode == 1) {
+    sci(SCI_LOWERCASE);
+    return;
+  }
+  sci(SCI_BEGINUNDOACTION);
+  int n = (int)sci(SCI_GETSELECTIONS);
+  for (int i = 0; i < n; i++) {
+    sptr_t a = sci(SCI_GETSELECTIONNSTART, i), b = sci(SCI_GETSELECTIONNEND, i);
+    wstring w = Widen(sci.Text(a, b));
+    bool start = true;
+    for (auto& ch : w) {
+      if (iswalnum(ch) || ch == L'\'') {
+        ch = start ? towupper(ch) : towlower(ch);
+        start = false;
+      } else {
+        start = true;
+      }
+    }
+    string t = Narrow(w);
+    sci(SCI_SETTARGETRANGE, a, b);
+    sci(SCI_REPLACETARGET, t.size(), (sptr_t)t.c_str());
+  }
+  sci(SCI_ENDUNDOACTION);
+}
+
+void EditorGroup::SortLines(bool desc) {
+  if (!attached_ || attached_->readOnly) return;
+  sptr_t l1, l2;
+  SelectedLines(l1, l2);
+  if (l1 == l2) l1 = 0, l2 = sci(SCI_GETLINECOUNT) - 1;
+  if (l2 <= l1) return;
+  std::vector<string> lines;
+  for (sptr_t l = l1; l <= l2; l++) lines.push_back(sci.LineText(l));
+  std::stable_sort(lines.begin(), lines.end(), [desc](const string& a, const string& b) {
+    int c = _stricmp(a.c_str(), b.c_str());
+    if (c == 0) c = a.compare(b);
+    return desc ? c > 0 : c < 0;
+  });
+  ReplaceLines(l1, l2, lines);
+}
+
+void EditorGroup::ShiftLines(bool out) {
+  if (!attached_ || attached_->readOnly) return;
+  sptr_t l1, l2;
+  SelectedLines(l1, l2);
+  sptr_t w = sci(SCI_GETINDENT);
+  if (w <= 0) w = sci(SCI_GETTABWIDTH);
+  if (w <= 0) w = 4;
+  sci(SCI_BEGINUNDOACTION);
+  for (sptr_t l = l1; l <= l2; l++) {
+    sptr_t ind = sci(SCI_GETLINEINDENTATION, l);
+    if (out) sci(SCI_SETLINEINDENTATION, l, ind <= 0 ? 0 : ((ind - 1) / w) * w);
+    else if (sci(SCI_GETLINEENDPOSITION, l) > sci(SCI_POSITIONFROMLINE, l) || l1 == l2)
+      sci(SCI_SETLINEINDENTATION, l, (ind / w + 1) * w);
+  }
+  sci(SCI_ENDUNDOACTION);
+}
+
+// F2: renames the identifier under the caret in the current file. A parameter or local variable is renamed
+// within its scope; other names everywhere in the file, outside comments and strings.
+void EditorGroup::RenameSymbol() {
+  Doc* d = attached_;
+  if (!d || d->readOnly || d->kind != DocKind::Text) return;
+  sptr_t pos = sci(SCI_GETCURRENTPOS), ws, we;
+  bool member;
+  if (!WordAt(pos, ws, we, member) && !(pos > 0 && WordAt(pos - 1, ws, we, member))) {
+    g_wb->Notify(L"光标处没有可重命名的标识符", 1);
+    return;
+  }
+  string old = sci.Text(ws, we);
+  std::weak_ptr<Doc> wd = g_wb->Share(d);
+  auto apply = [this, wd, old, ws](const wstring& input) {
+    DocPtr dp = wd.lock();
+    if (!dp || attached_ != dp.get()) return;
+    string nw = Narrow(Trim(input));
+    if (nw.empty() || nw == old) return;
+    for (unsigned char c : nw)
+      if (!(isalnum(c) || c == '_' || c == '$' || c >= 0x80)) {
+        g_wb->Notify(L"\"" + Trim(input) + L"\" 不是有效的标识符", 1);
+        return;
+      }
+    sptr_t len = sci(SCI_GETLENGTH);
+    sptr_t from = 0, to = len;
+    bool local = false;
+    if (const sym::DocSymbols* syms = EnsureSyms(dp.get())) {
+      if (const sym::Symbol* s = syms->VisibleLocal(old, (int)ws)) {
+        from = s->pos;
+        to = s->scopeEnd < 0 ? len : std::min<sptr_t>(len, s->scopeEnd);
+        local = true;
+      }
+    }
+    sci(SCI_COLOURISE, 0, -1);
+    std::vector<sptr_t> hits;
+    sci(SCI_SETSEARCHFLAGS, SCFIND_MATCHCASE | SCFIND_WHOLEWORD);
+    for (sptr_t p = from; p < to;) {
+      sci(SCI_SETTARGETRANGE, p, to);
+      sptr_t f = sci(SCI_SEARCHINTARGET, old.size(), (sptr_t)old.c_str());
+      if (f < 0) break;
+      p = f + (sptr_t)old.size();
+      int st = (int)sci(SCI_GETSTYLEINDEXAT, f);
+      if (st < 0 || st >= 256 || !identStyles_[st]) continue;
+      if (local && f > 0) {  // obj.name is a different name
+        int pc = (int)sci(SCI_GETCHARAT, f - 1);
+        if (pc == '.' || (pc == '>' && f > 1 && sci(SCI_GETCHARAT, f - 2) == '-')) continue;
+      }
+      hits.push_back(f);
+    }
+    if (hits.empty()) return;
+    sci(SCI_BEGINUNDOACTION);
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+      sci(SCI_SETTARGETRANGE, *it, *it + (sptr_t)old.size());
+      sci(SCI_REPLACETARGET, nw.size(), (sptr_t)nw.c_str());
+    }
+    sci(SCI_ENDUNDOACTION);
+    SetFocus(sci.hwnd);
+    g_wb->Notify(Format(L"已将 %d 处 '%s' 重命名为 '%s'%s", (int)hits.size(), Widen(old).c_str(), Widen(nw).c_str(),
+                        local ? L" (局部变量)" : L""));
+  };
+  g_wb->quick->OpenInput(L"重命名 '" + Widen(old) + L"' — 当前文件，按 Enter 确认", Widen(old), apply);
+}
+
+// ---------------------------------------------------------------- save fixes (files.trimTrailingWhitespace etc.)
+void EditorGroup::ApplySaveFixes(Sci& s) {
+  bool trim = settings::GetBool(L"files", L"trimTrailingWhitespace", false);
+  bool finalNl = settings::GetBool(L"files", L"insertFinalNewline", false);
+  bool trimFinal = settings::GetBool(L"files", L"trimFinalNewlines", false);
+  if (!trim && !finalNl && !trimFinal) return;
+  s(SCI_BEGINUNDOACTION);
+  if (trim) TrimTrailing(s);
+  if (trimFinal) {
+    sptr_t len = s(SCI_GETLENGTH), e = len;
+    while (e > 0) {
+      int c = (int)s(SCI_GETCHARAT, e - 1);
+      if (c != '\n' && c != '\r') break;
+      e--;
+    }
+    // keep one line break
+    sptr_t keep = e;
+    if (keep < len) keep += (s(SCI_GETCHARAT, keep) == '\r' && keep + 1 < len && s(SCI_GETCHARAT, keep + 1) == '\n') ? 2 : 1;
+    if (keep < len) s(SCI_DELETERANGE, keep, len - keep);
+  }
+  if (finalNl) {
+    sptr_t len = s(SCI_GETLENGTH);
+    int c = len > 0 ? (int)s(SCI_GETCHARAT, len - 1) : 0;
+    if (len > 0 && c != '\n' && c != '\r') s.S(SCI_APPENDTEXT, strlen(EolOf(s)), EolOf(s));
+  }
+  s(SCI_ENDUNDOACTION);
+}
+
+// ---------------------------------------------------------------- autocomplete
+enum { kImgWord = 1, kImgKeyword, kImgFunction, kImgType, kImgVariable, kImgConstant, kImgModule };
+
+static void RegisterSuggestImages(const Sci& s, float dpi) {
+  int n = std::max(10, (int)std::lround(12 * dpi / 96));
+  s(SCI_RGBAIMAGESETWIDTH, n);
+  s(SCI_RGBAIMAGESETHEIGHT, n);
+  s(SCI_RGBAIMAGESETSCALE, 100);
+  struct Spec {
+    int id;
+    uint32_t rgb;
+    int shape;  // 0 square, 1 circle, 2 diamond, 3 outline square
+  } specs[] = {
+      {kImgWord, 0x9D9D9D, 3}, {kImgKeyword, 0x9D9D9D, 0},  {kImgFunction, 0xB180D7, 2}, {kImgType, 0xEE9D28, 0},
+      {kImgVariable, 0x75BEFF, 1}, {kImgConstant, 0x4FC1FF, 0}, {kImgModule, 0xBBBBBB, 3},
+  };
+  std::vector<uint8_t> px((size_t)n * n * 4);
+  for (auto& sp : specs) {
+    std::fill(px.begin(), px.end(), (uint8_t)0);
+    float c = (n - 1) / 2.f, r = n * 0.42f;
+    for (int y = 0; y < n; y++)
+      for (int x = 0; x < n; x++) {
+        float dx = x - c, dy = y - c;
+        float cov = 0;
+        if (sp.shape == 1) cov = std::clamp(r + 0.5f - std::sqrt(dx * dx + dy * dy), 0.f, 1.f);
+        else if (sp.shape == 2) cov = std::clamp(r + 0.5f - (std::fabs(dx) + std::fabs(dy)) * 0.8f, 0.f, 1.f);
+        else {
+          float m = std::max(std::fabs(dx), std::fabs(dy));
+          cov = std::clamp(r + 0.5f - m, 0.f, 1.f);
+          if (sp.shape == 3 && m < r - 1.2f) cov = 0;
+        }
+        uint8_t* p = &px[((size_t)y * n + x) * 4];
+        p[0] = (sp.rgb >> 16) & 255, p[1] = (sp.rgb >> 8) & 255, p[2] = sp.rgb & 255, p[3] = (uint8_t)(cov * 255);
+      }
+    s(SCI_REGISTERRGBAIMAGE, sp.id, (sptr_t)px.data());
+  }
+}
+
+static bool WordByte(unsigned char c, bool dollar) { return isalnum(c) || c == '_' || (dollar && c == '$'); }
+
+static int ImageFor(sym::Kind k) {
+  if (sym::IsTypeKind(k)) return kImgType;
+  if (k == sym::Kind::Function || k == sym::Kind::Method) return kImgFunction;
+  if (k == sym::Kind::Constant || k == sym::Kind::Macro) return kImgConstant;
+  if (k == sym::Kind::Namespace) return kImgModule;
+  return kImgVariable;
+}
+
+void EditorGroup::TriggerSuggest(bool manual) {
+  Doc* d = attached_;
+  if (!d || d->readOnly || d->kind != DocKind::Text || d->binary || sci(SCI_GETSELECTIONS) > 1) return;
+  if (!manual && !settings::GetBool(L"editor", L"quickSuggestions", true)) return;
+  sptr_t len = sci(SCI_GETLENGTH);
+  if (len > kSymsLimit) return;
+  sptr_t pos = sci(SCI_GETCURRENTPOS);
+  sptr_t ws = sci(SCI_WORDSTARTPOSITION, pos, 1), we = sci(SCI_WORDENDPOSITION, pos, 1);
+  int minChars = std::max(1, settings::GetInt(L"editor", L"suggestMinChars", 2));
+  if (!manual && pos - ws < minChars) return;
+  if (pos - ws > 0 && isdigit((int)sci(SCI_GETCHARAT, ws))) return;
+  if (!manual && pos > 0 && !d->plain && d->lang && d->lang->lexer) {  // not inside comments and strings
+    int st = (int)sci(SCI_GETSTYLEINDEXAT, pos - 1);
+    if (st < 0 || st >= 256 || !identStyles_[st]) return;
+  }
+  string prefix = sci.Text(ws, pos), whole = sci.Text(ws, we);
+  const wchar_t* lid = d->lang ? d->lang->id : L"";
+  bool dollar = !wcscmp(lid, L"javascript") || !wcscmp(lid, L"typescript") || !wcscmp(lid, L"php") ||
+                !wcscmp(lid, L"powershell") || !wcscmp(lid, L"shellscript") || !wcscmp(lid, L"perl");
+  // words of the document with their counts (cached per document version)
+  if (!d->words || d->wordsVersion != d->version) {
+    auto counts = std::make_shared<std::unordered_map<string, int>>();
+    const char* p = (const char*)sci(SCI_GETCHARACTERPOINTER);
+    for (sptr_t i = 0; i < len;) {
+      unsigned char c = (unsigned char)p[i];
+      if (!WordByte(c, dollar) || isdigit(c)) {
+        i++;
+        continue;
+      }
+      sptr_t s = i;
+      while (i < len && WordByte((unsigned char)p[i], dollar)) i++;
+      if (i - s >= 2 && i - s <= 80) (*counts)[string(p + s, i - s)]++;
+    }
+    d->words = counts;
+    d->wordsVersion = d->version;
+  }
+  auto lowerPrefix = [](const string& w, const string& pre) {
+    if (w.size() < pre.size()) return false;
+    for (size_t i = 0; i < pre.size(); i++)
+      if (tolower((unsigned char)w[i]) != tolower((unsigned char)pre[i])) return false;
+    return true;
+  };
+  struct Cand {
+    string text;
+    int img;
+    int rank;
+  };
+  std::unordered_map<string, Cand> cands;
+  auto add = [&](const string& w, int img, int rank) {
+    if (w.empty() || w == whole || !lowerPrefix(w, prefix)) return;
+    if (w.find_first_of(" ?\t") != string::npos) return;
+    auto it = cands.find(w);
+    if (it == cands.end()) cands.emplace(w, Cand{w, img, rank});
+    else if (rank > it->second.rank) it->second.img = img, it->second.rank = rank;
+  };
+  if (const sym::DocSymbols* syms = EnsureSyms(d)) {
+    for (auto& s : syms->syms) {
+      if (s.local && !(s.pos <= pos && (s.scopeEnd < 0 || pos < s.scopeEnd))) continue;
+      add(s.name, ImageFor(s.kind), s.local ? 40 : 30);
+    }
+  }
+  for (auto& [w, n] : *d->words) {
+    if (w == whole && n <= 1) continue;
+    add(w, kImgWord, 10 + std::min(n, 9));
+  }
+  if (d->lang && d->lang->kw[0]) {  // the first keyword list holds the language keywords
+    std::string_view all = d->lang->kw[0];
+    for (size_t s = 0; s < all.size();) {
+      size_t e = all.find(' ', s);
+      if (e == std::string_view::npos) e = all.size();
+      if (e > s) add(string(all.substr(s, e - s)), kImgKeyword, 20);
+      s = e + 1;
+    }
+  }
+  if (prefix.size() >= 2 && sym::Supported(d->lang)) {  // workspace symbols
+    int taken = 0;
+    sym::ForEach([&](const wstring&, const sym::Symbol& s) {
+      if (s.local || !lowerPrefix(s.name, prefix)) return true;
+      add(s.name, ImageFor(s.kind), 15);
+      return ++taken < 400;
+    });
+  }
+  if (cands.empty()) {
+    if (sci(SCI_AUTOCACTIVE)) sci(SCI_AUTOCCANCEL);
+    return;
+  }
+  std::vector<Cand> list;
+  list.reserve(cands.size());
+  for (auto& kv : cands) list.push_back(std::move(kv.second));
+  // exact-case prefix matches first, then rank, then shorter, then alphabetical
+  std::sort(list.begin(), list.end(), [&](const Cand& a, const Cand& b) {
+    bool ea = a.text.compare(0, prefix.size(), prefix) == 0, eb = b.text.compare(0, prefix.size(), prefix) == 0;
+    if (ea != eb) return ea;
+    if (a.rank != b.rank) return a.rank > b.rank;
+    auto ca = d->words->find(a.text), cb = d->words->find(b.text);
+    int na = ca == d->words->end() ? 0 : ca->second, nb = cb == d->words->end() ? 0 : cb->second;
+    if (na != nb) return na > nb;  // used more often in this file
+    if (a.text.size() != b.text.size()) return a.text.size() < b.text.size();
+    return a.text < b.text;
+  });
+  if (list.size() > 300) list.resize(300);
+  string items;
+  for (auto& c : list) {
+    if (!items.empty()) items += ' ';
+    items += c.text + "?" + std::to_string(c.img);
+  }
+  RegisterSuggestImages(sci, dpi);
+  sci(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM);
+  sci.S(SCI_AUTOCSHOW, pos - ws, items.c_str());
+}
+
+// ---------------------------------------------------------------- change markers (git quick diff)
+void EditorGroup::RefreshGitBase(Doc* d) {
+  if (!d || d->path.empty() || d->kind != DocKind::Text || d->binary || d->gitBaseState == 1) return;
+  auto refreshViews = [](Doc* doc) {
+    for (int g = 0; g < g_wb->GroupCount(); g++)
+      if (g_wb->Group(g)->attached_ == doc) g_wb->Group(g)->UpdateChangeMarkers();
+  };
+  auto st = git::RepoFor(d->path);
+  wchar_t deco = git::DecoFor(d->path);
+  if (!settings::GetBool(L"scm", L"diffDecorations", true) || !st->repo || deco == L'U' || deco == L'!') {
+    d->gitBaseState = 3;
+    d->gitBase.clear();
+    refreshViews(d);
+    return;
+  }
+  wstring rel = PathRel(d->path, st->top);
+  std::replace(rel.begin(), rel.end(), L'\\', L'/');
+  d->gitBaseState = 1;
+  std::weak_ptr<Doc> wd = g_wb->Share(d);
+  GitAsync(st->top, L"show " + QuoteArg(L":" + rel), [wd, refreshViews](ProcResult r) {
+    DocPtr dp = wd.lock();
+    if (!dp) return;
+    if (r.ok()) {
+      dp->gitBase = ToUtf8(r.out.data(), r.out.size(), dp->fmt);
+      dp->gitBaseState = 2;
+    } else {
+      dp->gitBase.clear();
+      dp->gitBaseState = 3;
+    }
+    refreshViews(dp.get());
+  });
+}
+
+void EditorGroup::UpdateChangeMarkers() {
+  Doc* d = attached_;
+  for (int m = 20; m <= 22; m++) sci(SCI_MARKERDELETEALL, m);
+  if (!d || d->gitBaseState != 2) return;
+  sptr_t len = sci(SCI_GETLENGTH);
+  if (len > kSymsLimit) return;
+  std::string_view cur((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len);
+  auto r = linediff::Diff(linediff::SplitLines(d->gitBase), linediff::SplitLines(cur), 1000);
+  for (size_t i = 0; i < r.lines.size(); i++)
+    if (r.lines[i] != linediff::Mark::None) sci(SCI_MARKERADD, i, r.lines[i] == linediff::Mark::Added ? 20 : 21);
+  sptr_t lines = sci(SCI_GETLINECOUNT);
+  for (int at : r.deletedAt) sci(SCI_MARKERADD, std::clamp<sptr_t>(at, 0, lines - 1), 22);
 }

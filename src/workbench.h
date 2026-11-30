@@ -60,6 +60,12 @@ class Workbench {
   void ReloadIfChanged(Doc* d, bool force = false);
   void CheckFilesOnDisk();
 
+  // code navigation
+  void GoToLocation(const sym::Location& l, const DocPtr& cur);  // l.path "" = cur
+  void PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur);
+  void PushNav();      // remember the current position (before a jump)
+  void NavGo(int dir); // -1 back, +1 forward
+
   // UI
   void ShowSideView(SideView v, bool toggle = false, bool focus = true);
   SideView CurrentSideView() const { return side_; }
@@ -113,6 +119,14 @@ class Workbench {
   std::unique_ptr<FsWatcher> watcher_;
   std::vector<wstring> closed_;  // recently closed file paths
   HWND lastFocus_ = nullptr;
+  struct NavPos {
+    std::weak_ptr<Doc> doc;
+    wstring path;
+    int line = 0, col = 0;
+  };
+  std::vector<NavPos> navBack_, navFwd_;
+  bool CurrentNav(NavPos& p) const;
+  void OpenNav(const NavPos& p);
   float Dip() const;  // client width in DIPs
   float EditorAreaW() const;
   void IndentMenu();

@@ -20,7 +20,7 @@ struct Theme {
   // syntax (RGB)
   uint32_t synFg, synComment, synKeyword, synControl, synType, synString, synNumber, synPreproc, synOperator,
       synFunction, synVariable, synRegex, synEscape, synTag, synAttr, synHeading, synLink, synError, synProperty,
-      synDiffAdd, synDiffDel, synDiffHeader;
+      synDiffAdd, synDiffDel, synDiffHeader, synConstant;
   // editor (RGB)
   uint32_t edBg, edFg, edLineNo, edLineNoActive, edCaretLine, edSelection, edSelectionInactive, edWhitespace,
       edIndentGuide, edFindMatch, edWordHighlight, edCaret, edAddedBg, edDeletedBg;
