@@ -73,15 +73,17 @@ class ScmView : public Pane {
   bool KeyDown(UINT vk, unsigned mods) override;
 
  private:
-  enum Kind { kGroup, kChange, kFolder, kRepo };
+  // kHistory: header of the history section; kCommit / kCommitFile / kMore: its rows
+  enum Kind { kGroup, kChange, kFolder, kRepo, kHistory, kCommit, kCommitFile, kMore };
   struct Row {
     Kind kind = kGroup;
     int repo = 0;    // index into repos_
-    int group = 0;   // 0 conflicts, 1 staged, 2 changes
-    int change = -1; // index into the repository's changes (kChange)
+    int group = 0;   // 0 conflicts, 1 staged, 2 changes, 3 history
+    int change = -1; // index into the repository's changes (kChange) or into log_ (kCommit, kCommitFile)
     int count = 0;
     int depth = 0;
-    wchar_t letter = 0;  // decoration (kChange, kFolder)
+    int file = -1;       // kCommitFile: index into the commit's files
+    wchar_t letter = 0;  // decoration (kChange, kFolder, kCommitFile)
     wstring folder;      // kFolder: path relative to the repository root
     wstring label;       // kFolder: display name (compacted chains like "src/assets")
   };
@@ -92,6 +94,25 @@ class ScmView : public Pane {
   std::vector<Row> rows_;
   std::unordered_set<wstring> collapsed_;  // keys from Key()
   bool tree_ = false;
+  struct LogFile {
+    wchar_t letter = L'M';  // A, M, D, R, C, T
+    wstring path, orig;  // relative to the repository root, backslash separated
+  };
+  struct LogCommit {
+    wstring hash, abbrev, date, author, refs, subject;
+    bool expanded = false, loading = false, loaded = false;
+    std::vector<LogFile> files;
+  };
+  // History of the selected repository, shown below the changes like VS Code's graph section.
+  std::vector<LogCommit> log_;
+  string logRaw_;  // last `git log` output, to skip rebuilding when nothing moved
+  int logLimit_ = 200;
+  bool logMore_ = false, logBusy_ = false, logAgain_ = false;
+  void LoadLog();
+  void ToggleCommit(int commit);
+  void OpenCommit(const LogCommit& c);
+  void OpenCommitFile(const LogCommit& c, const LogFile& f);
+  void HistoryMenu(int row);
   int hover_ = -1, hoverAction_ = -1, sel_ = -1;
   float scroll_ = 0;
   ScrollBar vbar_;
@@ -107,7 +128,10 @@ class ScmView : public Pane {
   float RowH() const { return 22; }
   const git::State& RS(const Row& r) const { return *repos_[r.repo]; }
   wstring Key(const Row& r) const;
-  bool Collapsible(const Row& r) const { return r.kind != kChange; }
+  bool Collapsible(const Row& r) const {
+    return r.kind == kGroup || r.kind == kFolder || r.kind == kRepo || r.kind == kHistory;
+  }
+  bool HistoryCollapsed() const { return collapsed_.count(L"h") > 0; }
   bool IsCollapsed(const Row& r) const { return collapsed_.count(Key(r)) > 0; }
   void Toggle(int row);
   void BuildRows();

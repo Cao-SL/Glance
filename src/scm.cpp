@@ -303,7 +303,7 @@ D2D1_COLOR_F DecoColor(wchar_t l) {
 }  // namespace git
 
 // ================================================================ ScmView
-static const wchar_t* kGroupNames[3] = {L"合并冲突", L"暂存的更改", L"更改"};
+static const wchar_t* kGroupNames[4] = {L"合并冲突", L"暂存的更改", L"更改", L"提交历史"};
 
 // Decoration letter of a change as shown in `group`.
 static wchar_t ChangeLetter(int group, const git::Change& ch) {
@@ -398,6 +398,7 @@ wstring ScmView::Key(const Row& r) const {
     case kRepo: return L"r|" + top;
     case kGroup: return L"g" + std::to_wstring(r.group) + L"|" + top;
     case kFolder: return L"f" + std::to_wstring(r.group) + L"|" + top + L"|" + Lower(r.folder);
+    case kHistory: return L"h";  // see HistoryCollapsed()
     default: return L"";
   }
 }
@@ -405,7 +406,9 @@ wstring ScmView::Key(const Row& r) const {
 void ScmView::Toggle(int row) {
   if (row < 0 || row >= (int)rows_.size() || !Collapsible(rows_[row])) return;
   wstring k = Key(rows_[row]);
+  bool history = rows_[row].kind == kHistory;
   if (!collapsed_.erase(k)) collapsed_.insert(k);
+  if (history) LoadLog();  // not kept up to date while collapsed
   BuildRows();
   float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
   scroll_ = std::clamp(scroll_, 0.f, maxS);
@@ -501,6 +504,183 @@ void ScmView::BuildRows() {
       EmitTree(ri, g, root, L"", base + 1);
     }
   }
+  // history of the selected repository: commits, each expandable to the files it changed
+  int cur = 0;
+  for (int ri = 0; ri < (int)repos_.size(); ri++)
+    if (IEq(repos_[ri]->top, state_->top)) cur = ri;
+  Row h;
+  h.kind = kHistory, h.repo = cur, h.group = 3;
+  rows_.push_back(h);
+  if (HistoryCollapsed()) return;
+  for (int i = 0; i < (int)log_.size(); i++) {
+    Row r;
+    r.kind = kCommit, r.repo = cur, r.group = 3, r.depth = 1, r.change = i;
+    rows_.push_back(r);
+    if (!log_[i].expanded) continue;
+    for (int f = 0; f < (int)log_[i].files.size(); f++) {
+      Row fr;
+      fr.kind = kCommitFile, fr.repo = cur, fr.group = 3, fr.depth = 2, fr.change = i, fr.file = f;
+      wchar_t l = log_[i].files[f].letter;
+      fr.letter = l == L'T' ? L'M' : l;
+      rows_.push_back(fr);
+    }
+  }
+  if (logMore_) {
+    Row m;
+    m.kind = kMore, m.repo = cur, m.group = 3, m.depth = 1;
+    rows_.push_back(m);
+  }
+}
+
+// ---------------------------------------------------------------- history
+void ScmView::LoadLog() {
+  if (!state_ || !state_->repo || HistoryCollapsed()) return;
+  if (logBusy_) {
+    logAgain_ = true;
+    return;
+  }
+  logBusy_ = true;
+  wstring top = state_->top;
+  int limit = logLimit_;
+  // one more than shown, to know whether "load more" is needed
+  wstring args = L"log -n " + std::to_wstring(limit + 1) +
+                 L" --date=format:\"%Y-%m-%d %H:%M\" --pretty=format:%H%x09%h%x09%ad%x09%an%x09%D%x09%s";
+  GitAsync(top, args, [this, top, limit](ProcResult r) {
+    logBusy_ = false;
+    if (state_ && IEq(state_->top, top) && (r.out != logRaw_ || log_.empty())) {
+      logRaw_ = r.out;
+      std::vector<LogCommit> old = std::move(log_);
+      log_.clear();
+      for (auto& line : Split(Widen(r.out), L'\n')) {
+        auto f = Split(line, L'\t');
+        if (f.size() < 6 || f[0].empty()) continue;
+        LogCommit c;
+        c.hash = f[0], c.abbrev = f[1], c.date = f[2], c.author = f[3], c.refs = f[4], c.subject = f[5];
+        for (size_t i = 6; i < f.size(); i++) c.subject += L" " + f[i];  // tabs inside the subject
+        for (auto& o : old)
+          if (o.hash == c.hash) {  // keep what was expanded across refreshes
+            c.expanded = o.expanded, c.loaded = o.loaded, c.loading = o.loading;
+            c.files = std::move(o.files);
+            break;
+          }
+        log_.push_back(std::move(c));
+      }
+      logMore_ = (int)log_.size() > limit;
+      if (logMore_) log_.resize(limit);
+      BuildRows();
+      if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
+      Invalidate();
+    }
+    if (logAgain_) {
+      logAgain_ = false;
+      LoadLog();
+    }
+  });
+}
+
+void ScmView::ToggleCommit(int ci) {
+  if (ci < 0 || ci >= (int)log_.size()) return;
+  LogCommit& c = log_[ci];
+  c.expanded = !c.expanded;
+  if (c.expanded && !c.loaded && !c.loading) {
+    c.loading = true;
+    wstring hash = c.hash;
+    // merges are compared with their first parent, so they list what the merge brought in
+    GitAsync(state_->top, L"show --diff-merges=first-parent --name-status -z --format= -M " + hash, [this, hash](ProcResult r) {
+      for (auto& lc : log_) {
+        if (lc.hash != hash) continue;
+        lc.loading = false;
+        lc.loaded = true;
+        lc.files.clear();
+        // "M\0path\0" or "R100\0old\0new\0"
+        std::vector<wstring> tok;
+        const string& o = r.out;
+        for (size_t p = 0; p < o.size();) {
+          size_t e = o.find('\0', p);
+          if (e == string::npos) e = o.size();
+          wstring t = Widen(o.substr(p, e - p));
+          while (!t.empty() && (t[0] == L'\n' || t[0] == L'\r')) t.erase(0, 1);
+          tok.push_back(std::move(t));
+          p = e + 1;
+        }
+        for (size_t i = 0; i + 1 < tok.size();) {
+          if (tok[i].empty()) {
+            i++;
+            continue;
+          }
+          LogFile f;
+          f.letter = tok[i][0];
+          bool two = (f.letter == L'R' || f.letter == L'C') && i + 2 < tok.size();
+          if (two) f.orig = tok[i + 1];
+          f.path = tok[i + (two ? 2 : 1)];
+          std::replace(f.path.begin(), f.path.end(), L'/', L'\\');
+          std::replace(f.orig.begin(), f.orig.end(), L'/', L'\\');
+          lc.files.push_back(std::move(f));
+          i += two ? 3 : 2;
+        }
+      }
+      BuildRows();
+      Invalidate();
+    });
+  }
+  BuildRows();
+  Invalidate();
+}
+
+void ScmView::OpenCommit(const LogCommit& c) {
+  wstring abbrev = c.abbrev;
+  GitAsync(state_->top, L"show --stat --patch --format=fuller " + c.hash, [abbrev](ProcResult s) {
+    g_wb->OpenVirtual(L"提交 " + abbrev, s.out, L"diff", L"git show " + abbrev);
+  });
+}
+
+void ScmView::OpenCommitFile(const LogCommit& c, const LogFile& f) {
+  auto slash = [](wstring p) {
+    std::replace(p.begin(), p.end(), L'\\', L'/');
+    return p;
+  };
+  wstring args = L"show --diff-merges=first-parent --format= -M " + c.hash + L" -- " + QuoteArg(slash(f.path));
+  if (!f.orig.empty()) args += L" " + QuoteArg(slash(f.orig));
+  wstring title = PathName(f.path) + L" @ " + c.abbrev;
+  wstring tip = f.path + L" — " + c.abbrev + L" " + c.subject;
+  GitAsync(state_->top, args, [title, tip](ProcResult s) {
+    if (s.out.empty()) g_wb->Notify(L"此文件在该提交中没有可显示的差异。", 1);
+    else g_wb->OpenVirtual(title, s.out, L"diff", tip);
+  });
+}
+
+void ScmView::HistoryMenu(int r) {
+  const Row row = rows_[r];
+  if (row.kind != kCommit && row.kind != kCommitFile) return;
+  const LogCommit c = log_[row.change];
+  HMENU m = CreatePopupMenu();
+  if (row.kind == kCommitFile) {
+    AppendMenuW(m, MF_STRING, 1, L"打开此提交中的更改");
+    AppendMenuW(m, MF_STRING, 2, L"打开文件");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 3, L"复制路径");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  }
+  AppendMenuW(m, MF_STRING, 4, L"查看提交的全部更改");
+  AppendMenuW(m, MF_STRING, 5, L"复制提交哈希");
+  AppendMenuW(m, MF_STRING, 6, L"复制提交消息");
+  POINT p;
+  GetCursorPos(&p);
+  int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
+  DestroyMenu(m);
+  if (!state_ || !state_->repo) return;
+  wstring abs = row.kind == kCommitFile ? PathJoin(state_->top, c.files[row.file].path) : wstring();
+  switch (cmd) {
+    case 1: OpenCommitFile(c, c.files[row.file]); break;
+    case 2:
+      if (IsFile(abs)) g_wb->OpenFile(abs);
+      else g_wb->Notify(L"该文件在工作区中已不存在。", 1);
+      break;
+    case 3: SetClipboardText(hwnd, abs); break;
+    case 4: OpenCommit(c); break;
+    case 5: SetClipboardText(hwnd, c.hash); break;
+    case 6: SetClipboardText(hwnd, c.subject); break;
+  }
 }
 
 void ScmView::SelectRepo(int repo) {
@@ -523,8 +703,13 @@ void ScmView::Update() {
   if (msg_ && prev && !IEq(prev->top, state_->top)) {  // switched repository: keep a draft message per repo
     if (prev->repo) drafts_[Lower(prev->top)] = msg_->Text();
     msg_->SetText(drafts_[Lower(state_->top)]);
+    log_.clear();  // the history belongs to the selected repository
+    logRaw_.clear();
+    logLimit_ = 200;
+    logMore_ = false;
   }
   UpdateCue();
+  LoadLog();  // HEAD may have moved
   BuildRows();
   if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
   float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
@@ -539,6 +724,9 @@ void ScmView::RowActions(const Row& r, std::vector<wchar_t>& icons) const {
     icons = {ic::Ellipsis};
     return;
   }
+  if (r.kind == kCommit) icons = {ic::Diff};
+  if (r.kind == kCommitFile) icons = {ic::GoToFile};
+  if (r.kind == kHistory || r.kind == kCommit || r.kind == kCommitFile || r.kind == kMore) return;
   if (r.kind == kGroup || r.kind == kFolder) {
     if (r.group == 1) icons = {ic::Remove};
     else if (r.group == 2 && r.count) icons = {ic::Discard, ic::Add};
@@ -617,10 +805,34 @@ void ScmView::Paint(Canvas& c) {
       if (s.ahead) br += L" ↑" + std::to_wstring(s.ahead);
       if (s.behind) br += L" ↓" + std::to_wstring(s.behind);
       if (nx + nw + 8 < limit) c.Text(br, nx + nw + 6, y, limit - (nx + nw + 6), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
-    } else if (r.kind == kGroup || r.kind == kFolder) {
-      const wchar_t* text = r.kind == kGroup ? kGroupNames[r.group] : r.label.c_str();
+    } else if (r.kind == kGroup || r.kind == kFolder || r.kind == kHistory) {
+      wstring text = r.kind == kFolder ? r.label : wstring(kGroupNames[r.group]);
+      if (r.kind == kHistory && Multi()) text += L" · " + git::RepoName(s);
       c.Text(text, x0 + 16, y, std::max(0.f, W() - x0 - 16 - 60), rh, t.fg,
-             gfx::Fmt(r.kind == kGroup ? gfx::Role::UIBold : gfx::Role::UI));
+             gfx::Fmt(r.kind == kFolder ? gfx::Role::UI : gfx::Role::UIBold));
+    } else if (r.kind == kCommit) {
+      const LogCommit& lc = log_[r.change];
+      c.Icon(lc.expanded ? ic::ChevronDown : ic::ChevronRight, x0 + 6, y + rh / 2, t.fg, gfx::Role::IconSmall);
+      c.Icon(ic::GitCommit, x0 + 22, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
+      float nx = x0 + 32, lim = W() - 30;
+      float nw = gfx::TextWidth(lc.subject, gfx::Fmt(gfx::Role::UI));
+      c.Text(lc.subject, nx, y, std::max(0.f, lim - nx), rh, t.fg, gfx::Fmt(gfx::Role::UI));
+      wstring meta = (lc.refs.empty() ? L"" : L"(" + lc.refs + L") ") + lc.author + L" · " + lc.date;
+      if (nx + nw + 8 < lim) c.Text(meta, nx + nw + 8, y, lim - (nx + nw + 8), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+    } else if (r.kind == kCommitFile) {
+      const LogFile& lf = log_[r.change].files[r.file];
+      D2D1_COLOR_F col = git::DecoColor(r.letter);
+      wstring name = PathName(lf.path);
+      wstring dir = PathParent(lf.path);
+      c.Icon(ic::File, x0 + 16, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
+      float nx = x0 + 28, lim = W() - 30;
+      float nw = gfx::TextWidth(name, gfx::Fmt(gfx::Role::UI));
+      c.Text(name, nx, y, std::max(0.f, lim - nx), rh, col, gfx::Fmt(gfx::Role::UI));
+      if (r.letter == L'D') c.Line(nx, y + rh / 2, nx + std::min(nw, lim - nx), y + rh / 2, t.gitDeleted);
+      if (!dir.empty() && nx + nw + 8 < lim)
+        c.Text(dir, nx + nw + 6, y, lim - (nx + nw + 6), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+    } else if (r.kind == kMore) {
+      c.Text(L"加载更多...", x0 + 16, y, std::max(0.f, W() - x0 - 46), rh, t.fgMuted, gfx::Fmt(gfx::Role::UI));
     } else {
       const git::Change& ch = s.changes[r.change];
       D2D1_COLOR_F col = git::DecoColor(r.letter);
@@ -644,7 +856,7 @@ void ScmView::Paint(Canvas& c) {
         c.Text(n, W() - 16 - bw, y + 3, bw, rh - 6, t.badgeFg, gfx::Fmt(gfx::Role::UISmall), DWRITE_TEXT_ALIGNMENT_CENTER);
       } else if (r.kind == kFolder && r.letter) {
         c.FillRound(W() - 21, y + rh / 2 - 3, 6, 6, 3, git::DecoColor(r.letter));
-      } else if (r.kind == kChange) {
+      } else if (r.kind == kChange || r.kind == kCommitFile) {
         c.Text(wstring(1, r.letter), W() - 26, y, 16, rh, git::DecoColor(r.letter), gfx::Fmt(gfx::Role::UI),
                DWRITE_TEXT_ALIGNMENT_CENTER);
       }
@@ -658,8 +870,6 @@ void ScmView::Paint(Canvas& c) {
     }
   }
   c.PopClip();
-  if (rows_.size() == 1 && rows_[0].kind == kGroup && rows_[0].count == 0)
-    c.Text(L"没有更改", 24, top + rh + 4, W() - 40, rh, t.fgMuted, gfx::Fmt(gfx::Role::UI));
   vbar_.total = rows_.size() * rh;
   vbar_.page = H() - top;
   vbar_.pos = scroll_;
@@ -721,6 +931,7 @@ void ScmView::MouseMove(float x, float y, unsigned) {
                     : g == ic::Discard ? L"放弃更改"
                     : g == ic::Add     ? L"暂存更改"
                     : g == ic::Ellipsis ? L"更多操作..."
+                    : g == ic::Diff    ? L"查看提交的全部更改"
                                        : L"取消暂存");
     } else HideTip();
   }
@@ -773,7 +984,11 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
   }
   sel_ = r;
   Invalidate();
-  if (b == 1) return RowMenu(r);
+  if (b == 1) {
+    Kind k = rows_[r].kind;
+    if (k == kHistory || k == kMore) return;
+    return k == kCommit || k == kCommitFile ? HistoryMenu(r) : RowMenu(r);
+  }
   int a = HitAction(r, x);
   if (a >= 0) return DoAction(r, a);
   if (Collapsible(rows_[r])) return Toggle(r);
@@ -781,7 +996,13 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
 }
 
 void ScmView::OpenRow(int r, bool pin) {
-  const Row& row = rows_[r];
+  const Row row = rows_[r];  // copy: toggling a commit rebuilds rows_
+  if (row.kind == kCommit) return ToggleCommit(row.change);
+  if (row.kind == kCommitFile) return OpenCommitFile(log_[row.change], log_[row.change].files[row.file]);
+  if (row.kind == kMore) {
+    logLimit_ += 200;
+    return LoadLog();
+  }
   if (row.kind != kChange) return;
   const git::Change& ch = RS(row).changes[row.change];
   if (row.group == 0 || (row.group == 2 && ch.x == L'?') || ch.y == L'D' && row.group == 2) {
@@ -797,6 +1018,13 @@ void ScmView::DoAction(int r, int a) {
   std::vector<wchar_t> icons;
   RowActions(row, icons);
   if (a < 0 || a >= (int)icons.size()) return;
+  if (row.kind == kCommit) return OpenCommit(log_[row.change]);
+  if (row.kind == kCommitFile) {
+    wstring abs = PathJoin(state_->top, log_[row.change].files[row.file].path);
+    if (IsFile(abs)) g_wb->OpenFile(abs);
+    else g_wb->Notify(L"该文件在工作区中已不存在。", 1);
+    return;
+  }
   wchar_t g = icons[a];
   if (g == ic::Ellipsis) {
     POINT p;
