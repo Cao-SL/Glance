@@ -22,9 +22,25 @@ struct State {
   std::vector<Change> changes;
   std::unordered_map<wstring, wchar_t> deco;  // lower-case absolute path (files and ancestor dirs) -> letter
 };
-std::shared_ptr<const State> Current();
-// Re-runs `git status` in the background (coalesced); onChanged fires on the UI thread.
+using StatePtr = std::shared_ptr<const State>;
+// Every repository of the workspace: the one containing the root (if any) plus repositories found in
+// subdirectories, sorted by path.
+const std::vector<StatePtr>& Repos();
+// The selected repository (the one the Source Control view and status bar act on); never null.
+StatePtr Current();
+// The innermost repository containing `path`; an empty (repo == false) state when there is none.
+StatePtr RepoFor(const wstring& path);
+// Both return true when the selection changed; onChanged is not fired.
+bool Select(const wstring& top);
+bool SelectFor(const wstring& path);
+// Display name: path relative to the workspace root, or the folder name.
+wstring RepoName(const State& s);
+// True for `.git` itself and anything below it, at any depth.
+bool IsInternalPath(const wstring& path);
+// Re-runs `git status` for every repository in the background (coalesced); onChanged fires on the UI thread.
 void Refresh(const wstring& root);
+// Makes the next Refresh look for repositories in subdirectories again (the list is cached otherwise).
+void Rescan();
 extern std::function<void()> onChanged;
 wchar_t DecoFor(const wstring& path);  // 'M','A','D','U','R','!','C' (conflict) or 0
 D2D1_COLOR_F DecoColor(wchar_t letter);
@@ -73,7 +89,12 @@ class ScmView : public Pane {
   int hoverHeader_ = -1;
   float inputH_ = 60;
 
-  float ListTop() const { return 35 + inputH_ + 46; }
+  std::unordered_map<wstring, wstring> drafts_;  // commit message per repository (lower-case top)
+
+  bool Multi() const { return git::Repos().size() > 1; }
+  float InputTop() const { return Multi() ? 35.f + 30 : 35.f; }
+  float ListTop() const { return InputTop() + inputH_ + 46; }
+  void RepoMenu();
   float RowH() const { return 22; }
   void BuildRows();
   int HitRow(float y) const;

@@ -42,6 +42,34 @@ void Walk(const wstring& root, List& out, size_t limit, const std::atomic<bool>*
   }
 }
 
+// Files of `dir` (prefixed with `prefix`): git ls-files when it is a repository, a plain walk otherwise.
+// Nested repositories show up as a single "sub/" entry in the outer listing and are expanded recursively.
+static void Collect(const wstring& dir, const wstring& prefix, List& out, int depth) {
+  ProcResult r = Git(dir, L"ls-files -co --exclude-standard -z");
+  if (!r.ok()) {
+    List sub;
+    Walk(dir, sub, 300000);
+    for (auto& p : sub) out.push_back(prefix + p);
+    return;
+  }
+  const string& o = r.out;
+  size_t s = 0;
+  while (s < o.size()) {
+    size_t e = o.find('\0', s);
+    if (e == string::npos) e = o.size();
+    if (e > s) {
+      wstring p = Widen(std::string_view(o).substr(s, e - s));
+      std::replace(p.begin(), p.end(), L'/', L'\\');
+      if (p.back() == L'\\') {
+        p.pop_back();
+        if (depth < 4) Collect(PathJoin(dir, p), prefix + p + L"\\", out, depth + 1);
+      } else out.push_back(prefix + p);
+    }
+    s = e + 1;
+  }
+  // ls-files lists deleted-but-tracked files too; cheap enough to keep, the opener checks existence.
+}
+
 void Rebuild(const wstring& root) {
   int gen = ++s_gen;
   if (root.empty()) {
@@ -52,24 +80,7 @@ void Rebuild(const wstring& root) {
   s_building = true;
   std::thread([root, gen] {
     auto list = std::make_shared<List>();
-    ProcResult r = Git(root, L"ls-files -co --exclude-standard -z");
-    if (r.ok()) {
-      const string& o = r.out;
-      size_t s = 0;
-      while (s < o.size()) {
-        size_t e = o.find('\0', s);
-        if (e == string::npos) e = o.size();
-        if (e > s) {
-          wstring p = Widen(std::string_view(o).substr(s, e - s));
-          std::replace(p.begin(), p.end(), L'/', L'\\');
-          list->push_back(std::move(p));
-        }
-        s = e + 1;
-      }
-      // ls-files lists deleted-but-tracked files too; cheap enough to keep, the opener checks existence.
-    } else {
-      Walk(root, *list, 300000);
-    }
+    Collect(root, L"", *list, 0);
     if (gen != s_gen) return;
     {
       std::lock_guard l(s_mu);

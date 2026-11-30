@@ -233,10 +233,10 @@ void Workbench::CreateChildren() {
 
   git::onChanged = [this] {
     scm->Update();
-    auto st = git::Current();
     int n = 0;
-    for (auto& c : st->changes)
-      if (c.x != L'!') n++;
+    for (auto& st : git::Repos())
+      for (auto& c : st->changes)
+        if (c.x != L'!') n++;
     activity->scmBadge = n;
     activity->Invalidate();
     explorer->Invalidate();
@@ -552,7 +552,7 @@ void Workbench::NewFile() {
 }
 
 void Workbench::OpenDiff(const wstring& path, bool staged) {
-  auto st = git::Current();
+  auto st = git::RepoFor(path);
   if (!st->repo) return;
   wstring rel = PathRel(path, st->top);
   std::replace(rel.begin(), rel.end(), L'\\', L'/');
@@ -702,7 +702,9 @@ void Workbench::OnFsChanged(const std::vector<wstring>& paths) {
   bool work = false;
   for (auto& p : paths) {
     if (DocPtr d = FindDoc(p)) ReloadIfChanged(d.get());
-    if (!IStarts(PathRel(p, root), L".git\\")) work = true;
+    if (!git::IsInternalPath(p)) work = true;
+    // a repository appeared (git init / clone / folder moved in) or went away
+    if (IEq(PathName(p), L".git") || (paths.size() <= 64 && IsDir(p + L"\\.git"))) git::Rescan();
   }
   RefreshGit();
   if (work) SetTimer(hwnd, TIMER_INDEX, 1500, nullptr);
@@ -949,6 +951,13 @@ void Workbench::UpdateStatus() {
   auto& R = status->right;
   L.clear();
   R.clear();
+  // the selected repository follows the active editor, as in VS Code
+  Doc* ad = ActiveDoc();
+  static wstring followed;
+  if (ad && !ad->path.empty() && !IEq(ad->path, followed)) {
+    followed = ad->path;
+    if (git::SelectFor(ad->path)) scm->Update();
+  }
   auto st = git::Current();
   if (st->repo) {
     StatusItem br;
@@ -956,8 +965,8 @@ void Workbench::UpdateStatus() {
     int dirty = 0;
     for (auto& c : st->changes)
       if (c.x != L'!') dirty++;
-    br.text = st->branch + (dirty ? L"*" : L"");
-    br.tip = L"签出分支/标记... (" + st->branch + L")";
+    br.text = (git::Repos().size() > 1 ? git::RepoName(*st) + L" · " : L"") + st->branch + (dirty ? L"*" : L"");
+    br.tip = L"签出分支/标记... (" + st->branch + L") — " + st->top;
     br.onClick = [this] { scm->PickBranch(); };
     L.push_back(br);
     StatusItem sync;
@@ -1568,15 +1577,19 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"git.log", L"Git: 查看提交历史", L"", [this] { scm->ShowLog(); }, repo);
   cmds::Add(L"git.stageAll", L"Git: 暂存所有更改", L"", [this] { scm->StageAll(true); }, repo);
   cmds::Add(L"git.unstageAll", L"Git: 取消暂存所有更改", L"", [this] { scm->StageAll(false); }, repo);
-  cmds::Add(L"git.refresh", L"Git: 刷新", L"", [this] { git::Refresh(root); }, repo);
+  cmds::Add(L"git.refresh", L"Git: 刷新", L"", [this] {
+    git::Rescan();
+    git::Refresh(root);
+  });
   cmds::Add(L"git.openChanges", L"Git: 打开更改", L"", [this] {
     Doc* d = ActiveDoc();
     if (d && !d->path.empty()) OpenDiff(d->path, false);
   }, repo);
   cmds::Add(L"git.fileHistory", L"Git: 查看当前文件历史", L"", [this] {
     Doc* d = ActiveDoc();
-    auto st = git::Current();
-    if (!d || d->path.empty() || !st->repo) return;
+    if (!d || d->path.empty()) return;
+    auto st = git::RepoFor(d->path);
+    if (!st->repo) return;
     ProcResult r = Git(st->top, L"log -n 300 --date=format:\"%Y-%m-%d %H:%M\" --pretty=format:%h%x09%ad%x09%an%x09%s -- " +
                                     QuoteArg(PathRel(d->path, st->top)));
     std::vector<PickItem> items;
@@ -1601,9 +1614,10 @@ void Workbench::RegisterCommands() {
   }, repo);
   cmds::Add(L"git.blame", L"Git: 查看当前行的作者 (Blame)", L"", [this] {
     Doc* d = ActiveDoc();
-    auto st = git::Current();
     EditorGroup* g = ActiveGroup();
-    if (!d || d->path.empty() || !st->repo || !g) return;
+    if (!d || d->path.empty() || !g) return;
+    auto st = git::RepoFor(d->path);
+    if (!st->repo) return;
     int line = g->CurrentLine();
     ProcResult r = Git(st->top, Format(L"blame -L %d,%d --porcelain -- ", line, line) + QuoteArg(PathRel(d->path, st->top)));
     if (!r.ok()) {

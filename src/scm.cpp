@@ -4,16 +4,91 @@
 #include "quickpick.h"
 #include "chrome.h"
 #include "workbench.h"
+#include "files.h"
 
 // ================================================================ git state
 namespace git {
 std::function<void()> onChanged;
-static std::shared_ptr<const State> s_state = std::make_shared<State>();
-static std::atomic<bool> s_running{false}, s_again{false};
+static const StatePtr s_none = std::make_shared<State>();
+static std::vector<StatePtr> s_repos;  // UI thread
+static StatePtr s_current = s_none;    // UI thread; one of s_repos or s_none
+static std::atomic<bool> s_running{false}, s_again{false}, s_rescan{false};
 static wstring s_pendingRoot;
 static std::mutex s_mu;
+// worker-only cache of the repositories found below the root
+static wstring s_scanRoot;
+static std::vector<wstring> s_subTops;
 
-std::shared_ptr<const State> Current() { return s_state; }
+const std::vector<StatePtr>& Repos() { return s_repos; }
+StatePtr Current() { return s_current; }
+
+StatePtr RepoFor(const wstring& path) {
+  StatePtr best = s_none;
+  for (auto& r : s_repos)
+    if (PathUnder(path, r->top) && r->top.size() >= best->top.size()) best = r;
+  return best;
+}
+
+bool Select(const wstring& top) {
+  if (IEq(top, s_current->top)) return false;
+  for (auto& r : s_repos)
+    if (IEq(r->top, top)) {
+      s_current = r;
+      return true;
+    }
+  return false;
+}
+
+bool SelectFor(const wstring& path) {
+  StatePtr r = RepoFor(path);
+  return r->repo && Select(r->top);
+}
+
+wstring RepoName(const State& s) {
+  const wstring root = g_wb ? g_wb->root : wstring();
+  if (!root.empty() && PathUnder(s.top, root) && !IEq(s.top, root)) return PathRel(s.top, root);
+  return PathName(s.top);
+}
+
+bool IsInternalPath(const wstring& path) {
+  wstring l = Lower(path);
+  if (l.find(L"\\.git\\") != wstring::npos) return true;
+  return l.size() >= 5 && l.compare(l.size() - 5, 5, L"\\.git") == 0;
+}
+
+void Rescan() { s_rescan = true; }
+
+static bool HasDotGit(const wstring& dir) {
+  return GetFileAttributesW((dir + L"\\.git").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Repositories in subdirectories of `root` (like VS Code's git.repositoryScanMaxDepth, a few levels deep).
+static std::vector<wstring> ScanSubRepos(const wstring& root) {
+  const int kMaxDepth = 3;
+  std::vector<wstring> found;
+  std::vector<std::pair<wstring, int>> stack{{root, 0}};
+  int scanned = 0;
+  while (!stack.empty() && scanned < 20000 && found.size() < 64) {
+    auto [dir, depth] = std::move(stack.back());
+    stack.pop_back();
+    scanned++;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) continue;
+    do {
+      const wchar_t* n = fd.cFileName;
+      if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+      if (n[0] == L'.' && (n[1] == 0 || (n[1] == L'.' && n[2] == 0))) continue;
+      if (fileindex::IsSkippedDir(n)) continue;
+      wstring sub = PathJoin(dir, n);
+      if (HasDotGit(sub)) found.push_back(NormPath(sub));
+      if (depth + 1 < kMaxDepth) stack.push_back({sub, depth + 1});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  return found;
+}
 
 static wchar_t LetterOf(const Change& c) {
   if (c.Conflict()) return L'C';
@@ -65,17 +140,19 @@ static void ParseBranch(const string& line, State& s) {
   if (b != wstring::npos) s.behind = _wtoi(info.c_str() + b + 7);
 }
 
-static std::shared_ptr<State> Compute(const wstring& root) {
+// Status of one repository. `tops` lists every known repository so that nested ones (which the outer
+// repository reports as a single untracked directory) are left to their own entry.
+static std::shared_ptr<State> ComputeRepo(const wstring& top, const std::vector<wstring>& tops) {
   auto s = std::make_shared<State>();
-  if (root.empty() || GitExe().empty()) return s;
-  ProcResult top = Git(root, L"rev-parse --show-toplevel");
-  if (!top.ok()) return s;
-  wstring t = Trim(Widen(top.out));
-  std::replace(t.begin(), t.end(), L'/', L'\\');
-  s->top = NormPath(t);
-  s->repo = true;
+  s->top = top;
   ProcResult st = Git(s->top, L"status --porcelain=v1 -z -b -uall");
   if (!st.ok()) return s;
+  s->repo = true;
+  auto nested = [&](const wstring& p) {
+    for (auto& t : tops)
+      if (t.size() > top.size() && PathUnder(t, top) && PathUnder(p, t)) return true;
+    return false;
+  };
   const string& o = st.out;
   size_t p = 0;
   while (p < o.size()) {
@@ -103,6 +180,7 @@ static std::shared_ptr<State> Compute(const wstring& root) {
       c.orig = PathJoin(s->top, orig);
       p = e2 + 1;
     }
+    if (nested(c.path)) continue;
     s->changes.push_back(std::move(c));
   }
   std::sort(s->changes.begin(), s->changes.end(),
@@ -125,6 +203,34 @@ static std::shared_ptr<State> Compute(const wstring& root) {
   return s;
 }
 
+static std::vector<StatePtr> Compute(const wstring& root) {
+  std::vector<StatePtr> out;
+  if (root.empty() || GitExe().empty()) return out;
+  std::vector<wstring> tops;
+  ProcResult top = Git(root, L"rev-parse --show-toplevel");
+  if (top.ok()) {
+    wstring t = Trim(Widen(top.out));
+    std::replace(t.begin(), t.end(), L'/', L'\\');
+    tops.push_back(NormPath(t));
+  }
+  if (s_rescan.exchange(false) || !IEq(s_scanRoot, root)) {
+    s_subTops = ScanSubRepos(root);
+    s_scanRoot = root;
+  }
+  for (auto& t : s_subTops) {
+    if (!HasDotGit(t)) continue;  // removed since the scan
+    bool dup = false;
+    for (auto& k : tops) dup = dup || IEq(k, t);
+    if (!dup) tops.push_back(t);
+  }
+  std::sort(tops.begin(), tops.end(), [](const wstring& a, const wstring& b) { return Lower(a) < Lower(b); });
+  for (auto& t : tops) {
+    auto s = ComputeRepo(t, tops);
+    if (s->repo) out.push_back(std::move(s));
+  }
+  return out;
+}
+
 void Refresh(const wstring& root) {
   {
     std::lock_guard lk(s_mu);
@@ -145,7 +251,13 @@ void Refresh(const wstring& root) {
       auto st = Compute(r);
       RunOnUI([st, r] {
         if (g_wb && g_wb->root != r) return;  // folder changed meanwhile
-        s_state = st;
+        wstring sel = s_current->top;
+        s_repos = st;
+        s_current = s_none;
+        for (auto& x : s_repos)
+          if (IEq(x->top, sel)) s_current = x;
+        if (!s_current->repo) s_current = RepoFor(r);  // default: the repository holding the root
+        if (!s_current->repo && !s_repos.empty()) s_current = s_repos[0];
         if (onChanged) onChanged();
       });
       if (!s_again) break;
@@ -163,10 +275,15 @@ void Refresh(const wstring& root) {
 }
 
 wchar_t DecoFor(const wstring& path) {
-  auto& m = s_state->deco;
-  if (m.empty()) return 0;
-  auto it = m.find(Lower(path));
-  return it == m.end() ? 0 : it->second;
+  wchar_t best = 0;
+  wstring k;
+  for (auto& r : s_repos) {
+    if (r->deco.empty() || !PathUnder(path, r->top)) continue;
+    if (k.empty()) k = Lower(path);
+    auto it = r->deco.find(k);
+    if (it != r->deco.end() && Priority(it->second) >= Priority(best)) best = it->second;
+  }
+  return best;
 }
 
 D2D1_COLOR_F DecoColor(wchar_t l) {
@@ -218,7 +335,7 @@ void ScmView::Resized() {
   bool show = state_ && state_->repo;
   msg_->Show(show);
   msg_->ApplyFont(dpi);
-  msg_->Move(Px(12), Px(35 + 4), Px(W() - 24), Px(inputH_ - 8));
+  msg_->Move(Px(12), Px(InputTop() + 4),Px(W() - 24), Px(inputH_ - 8));
 }
 
 std::vector<const git::Change*> ScmView::GroupChanges(int group) const {
@@ -253,7 +370,14 @@ void ScmView::BuildRows() {
 }
 
 void ScmView::Update() {
+  auto prev = state_;
   state_ = git::Current();
+  if (msg_ && prev && !IEq(prev->top, state_->top)) {  // switched repository: keep a draft message per repo
+    if (prev->repo) drafts_[Lower(prev->top)] = msg_->Text();
+    msg_->SetText(drafts_[Lower(state_->top)]);
+    sel_ = -1;
+    scroll_ = 0;
+  }
   BuildRows();
   if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
   Resized();
@@ -295,8 +419,19 @@ void ScmView::Paint(Canvas& c) {
     c.Text(L"初始化仓库", 20, by, W() - 40, 28, t.buttonFg, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
     return;
   }
+  // repository selector (only with several repositories)
+  if (Multi()) {
+    c.FillRound(8, 37, W() - 16, 24, 3, hover_ == -102 ? t.hover : t.inputBg);
+    c.Icon(ic::Repo, 20, 49, t.fg, gfx::Role::IconSmall);
+    wstring name = git::RepoName(*state_);
+    float nw = std::min(gfx::TextWidth(name, gfx::Fmt(gfx::Role::UIBold)) + 2, W() - 32 - 30);
+    c.Text(name, 32, 37, nw, 24, t.fg, gfx::Fmt(gfx::Role::UIBold));
+    if (32 + nw + 8 < W() - 34)
+      c.Text(state_->branch, 32 + nw + 6, 37, W() - 34 - (32 + nw + 6), 24, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+    c.Icon(ic::ChevronDown, W() - 22, 49, t.fgMuted, gfx::Role::IconSmall);
+  }
   // input frame
-  float iy = 35;
+  float iy = InputTop();
   c.Fill(8, iy, W() - 16, inputH_, t.inputBg);
   c.Stroke(8.5f, iy + 0.5f, W() - 17, inputH_ - 1, GetFocus() == msg_->hwnd ? t.focusBorder : t.inputBorder);
   // commit button
@@ -401,14 +536,16 @@ void ScmView::MouseMove(float x, float y, unsigned) {
   }
   int h = HitRow(y), a = HitAction(h, x), hh = HitHeaderAction(x, y);
   if (state_ && state_->repo) {
-    float by = 35 + inputH_ + 8;
+    float by = InputTop() + inputH_ + 8;
     if (y >= by && y < by + 28 && x >= 8 && x < W() - 8) h = -101;
+    if (Multi() && y >= 37 && y < 61 && x >= 8 && x < W() - 8) h = -102;
   } else if (!g_wb->root.empty() && y >= 76 && y < 104 && x >= 20 && x < W() - 20) h = -100;
   if (h != hover_ || a != hoverAction_ || hh != hoverHeader_) {
     hover_ = h, hoverAction_ = a, hoverHeader_ = hh;
     Invalidate();
     static const wchar_t* tips[3] = {L"提交 (Ctrl+Enter)", L"刷新", L"更多操作..."};
     if (hh >= 0) ShowTip(hwnd, tips[hh]);
+    else if (h == -102) ShowTip(hwnd, L"切换仓库");
     else if (a >= 0 && h >= 0) {
       std::vector<wchar_t> icons;
       RowActions(rows_[h], icons);
@@ -440,12 +577,17 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
   Focus();
   int hh = HitHeaderAction(x, y);
   if (hh == 0) return Commit();
-  if (hh == 1) return git::Refresh(g_wb->root);
+  if (hh == 1) {
+    git::Rescan();
+    return git::Refresh(g_wb->root);
+  }
   if (hh == 2) return MoreMenu();
   if (hover_ == -100) {
+    git::Rescan();
     RunGit(L"init", L"正在初始化仓库...");
     return;
   }
+  if (hover_ == -102) return RepoMenu();
   if (hover_ == -101) return Commit();
   int r = HitRow(y);
   if (r < 0) return;
@@ -574,10 +716,11 @@ void ScmView::Commit() {
     ProcResult r;
     if (!anyStaged) r = Git(top, L"add -A");
     if (anyStaged || r.ok()) r = Git(top, L"commit -F -", &input);
-    RunOnUI([this, r] {
+    RunOnUI([this, r, top] {
       busy_ = false;
       if (r.ok()) {
-        msg_->SetText(L"");
+        if (state_ && IEq(state_->top, top)) msg_->SetText(L"");
+        else drafts_.erase(Lower(top));
         g_wb->Notify(L"已提交");
       } else {
         wstring err = Trim(Widen(r.err.empty() ? r.out : r.err));
@@ -751,8 +894,27 @@ void ScmView::MoreMenu() {
     case 5: ShowLog(); break;
     case 6: StageAll(true); break;
     case 7: StageAll(false); break;
-    case 8: g_wb->RunInTerminal(L"git status"); break;
+    case 8: g_wb->RunInTerminal(repo ? L"git -C " + QuoteArg(state_->top) + L" status" : wstring(L"git status")); break;
   }
+}
+
+void ScmView::RepoMenu() {
+  auto repos = git::Repos();  // copy: a refresh may land while the menu is open
+  HMENU m = CreatePopupMenu();
+  for (int i = 0; i < (int)repos.size(); i++) {
+    int n = 0;
+    for (auto& c : repos[i]->changes)
+      if (c.x != L'!') n++;
+    wstring label = git::RepoName(*repos[i]) + L"  (" + repos[i]->branch + L")";
+    if (n) label += L"\t" + std::to_wstring(n);
+    AppendMenuW(m, MF_STRING | (IEq(repos[i]->top, state_->top) ? MF_CHECKED : 0), i + 1, label.c_str());
+  }
+  POINT p{(LONG)Px(8), (LONG)Px(62)};
+  ClientToScreen(hwnd, &p);
+  int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
+  DestroyMenu(m);
+  if (cmd < 1 || cmd > (int)repos.size()) return;
+  if (git::Select(repos[cmd - 1]->top) && git::onChanged) git::onChanged();
 }
 
 bool ScmView::KeyDown(UINT vk, unsigned mods) {

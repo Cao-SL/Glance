@@ -70,8 +70,11 @@ void FsWatcher::Run() {
       wstring rel(p->FileName, p->FileNameLength / sizeof(wchar_t));
       // .git internals: only the files that matter for status
       bool skip = false;
-      if (IStarts(rel, L".git\\")) {
-        skip = !(IEq(rel, L".git\index") || IEq(rel, L".git\HEAD") || IStarts(rel, L".git\refs\\"));
+      // (the root's own .git as well as those of repositories in subdirectories)
+      size_t g = IStarts(rel, L".git\\") ? 0 : Lower(rel).find(L"\\.git\\");
+      if (g != wstring::npos) {
+        wstring tail = rel.substr(g + (g ? 6 : 5));
+        skip = !(IEq(tail, L"index") || IEq(tail, L"HEAD") || IStarts(tail, L"refs\\"));
       }
       if (!skip) pending.insert(PathJoin(dir_, rel));
       if (!p->NextEntryOffset) break;
