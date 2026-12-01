@@ -326,6 +326,7 @@ ScmView::~ScmView() = default;
 bool ScmView::CreateView(HWND parent) {
   if (!Create(parent)) return false;
   tree_ = settings::GetBool(L"scm", L"tree", true);
+  topH_ = (float)settings::GetInt(L"scm", L"changesHeight", -1);
   msg_ = std::make_unique<TextInput>();
   msg_->Create(hwnd, true, L"消息 (Ctrl+Enter 提交)");
   msg_->onKey = [this](UINT vk, unsigned mods) {
@@ -348,6 +349,7 @@ void ScmView::FocusInput() {
 }
 
 void ScmView::Resized() {
+  ClampScroll();
   if (!msg_) return;
   bool show = state_ && state_->repo;
   msg_->Show(show);
@@ -410,8 +412,7 @@ void ScmView::Toggle(int row) {
   if (!collapsed_.erase(k)) collapsed_.insert(k);
   if (history) LoadLog();  // not kept up to date while collapsed
   BuildRows();
-  float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
-  scroll_ = std::clamp(scroll_, 0.f, maxS);
+  ClampScroll();
   if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
   Invalidate();
 }
@@ -443,9 +444,76 @@ void ScmView::EmitTree(int repo, int group, const TreeNode& n, const wstring& pr
   }
 }
 
+// ---------------------------------------------------------------- two-pane layout
+static constexpr float kSashGap = 8;  // space between the changes pane and the history header
+
+ScmView::Panes ScmView::Layout() const {
+  Panes p{};
+  float rh = RowH();
+  p.listTop = ListTop();
+  p.histOpen = !HistoryCollapsed();
+  float avail = std::max(0.f, H() - p.listTop);
+  if (!p.histOpen) {  // history collapsed: only its header, docked at the bottom
+    p.topH = std::max(0.f, avail - kSashGap - rh);
+  } else {
+    float minTop = rh * 2, minHist = rh * 4;  // history: header + 3 commits
+    float want = topH_ > 0 ? topH_ : std::round(avail * 0.4f);
+    float maxTop = std::max(minTop, avail - kSashGap - minHist);
+    p.topH = std::clamp(want, std::min(minTop, maxTop), maxTop);
+  }
+  p.sashY = p.listTop + p.topH;
+  p.headY = p.sashY + kSashGap;
+  p.histTop = p.headY + rh;
+  return p;
+}
+
+float ScmView::RowY(int i) const {
+  Panes p = Layout();
+  float rh = RowH();
+  if (i < histStart_) return p.listTop + i * rh - scroll_;
+  if (i == histStart_) return p.headY;
+  return p.histTop + (i - histStart_ - 1) * rh - histScroll_;
+}
+
+void ScmView::ClampScroll() {
+  Panes p = Layout();
+  float rh = RowH();
+  float topRows = (float)std::min<int>(histStart_, (int)rows_.size());
+  scroll_ = std::clamp(scroll_, 0.f, std::max(0.f, topRows * rh - p.topH));
+  float histRows = (float)std::max(0, (int)rows_.size() - histStart_ - 1);
+  histScroll_ = std::clamp(histScroll_, 0.f, std::max(0.f, histRows * rh - (H() - p.histTop)));
+}
+
+void ScmView::EnsureRowVisible(int i) {
+  if (i < 0 || i >= (int)rows_.size() || i == histStart_) return;
+  Panes p = Layout();
+  float rh = RowH();
+  if (i < histStart_) {
+    float y = i * rh;
+    if (y < scroll_) scroll_ = y;
+    if (y + rh > scroll_ + p.topH) scroll_ = y + rh - p.topH;
+  } else {
+    float y = (i - histStart_ - 1) * rh, page = H() - p.histTop;
+    if (y < histScroll_) histScroll_ = y;
+    if (y + rh > histScroll_ + page) histScroll_ = y + rh - page;
+  }
+  ClampScroll();
+}
+
+bool ScmView::OnSash(float y) const {
+  if (!state_ || !state_->repo || rows_.empty()) return false;
+  Panes p = Layout();
+  return p.histOpen && y >= p.sashY - 2 && y < p.headY + 1;
+}
+
+HCURSOR ScmView::CursorAt(float x, float y) {
+  return LoadCursor(nullptr, sashDrag_ || OnSash(y) ? IDC_SIZENS : IDC_ARROW);
+}
+
 void ScmView::BuildRows() {
   rows_.clear();
   repos_.clear();
+  histStart_ = 0;
   if (!state_ || !state_->repo) return;
   bool multi = Multi();
   if (multi) repos_ = git::Repos();
@@ -510,6 +578,7 @@ void ScmView::BuildRows() {
     if (IEq(repos_[ri]->top, state_->top)) cur = ri;
   Row h;
   h.kind = kHistory, h.repo = cur, h.group = 3;
+  histStart_ = (int)rows_.size();
   rows_.push_back(h);
   if (HistoryCollapsed()) return;
   for (int i = 0; i < (int)log_.size(); i++) {
@@ -694,6 +763,7 @@ void ScmView::SetTreeMode(bool tree) {
   BuildRows();
   sel_ = -1;
   scroll_ = 0;
+  ClampScroll();
   Invalidate();
 }
 
@@ -712,8 +782,7 @@ void ScmView::Update() {
   LoadLog();  // HEAD may have moved
   BuildRows();
   if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
-  float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
-  scroll_ = std::clamp(scroll_, 0.f, maxS);
+  ClampScroll();
   Resized();
   Invalidate();
 }
@@ -776,13 +845,12 @@ void ScmView::Paint(Canvas& c) {
   c.Icon(ic::Check, W() / 2 - tw / 2 - 10, by + 14, t.buttonFg, gfx::Role::IconSmall);
   c.Text(label, W() / 2 - tw / 2 + 2, by, tw + 4, 28, t.buttonFg, gfx::Fmt(gfx::Role::UI));
   // list
-  float top = ListTop();
-  c.PushClip(0, top, W(), H() - top);
+  ClampScroll();  // rows may have changed (commit expanded/collapsed, history reloaded)
+  Panes lp = Layout();
   std::vector<wchar_t> icons;
   float rh = RowH();
-  for (int i = 0; i < (int)rows_.size(); i++) {
-    float y = top + i * rh - scroll_;
-    if (y + rh < top || y > H()) continue;
+  auto paintRow = [&](int i) {
+    float y = RowY(i);
     const Row& r = rows_[i];
     const git::State& s = RS(r);
     bool hov = i == hover_, sel = i == sel_;
@@ -868,20 +936,59 @@ void ScmView::Paint(Canvas& c) {
         c.Icon(icons[a], ax + 10, y + rh / 2, t.fg, gfx::Role::IconSmall);
       }
     }
+  };
+  int n = (int)rows_.size();
+  // changes pane
+  c.PushClip(0, lp.listTop, W(), lp.topH);
+  for (int i = 0; i < std::min(histStart_, n); i++) {
+    float y = RowY(i);
+    if (y + rh >= lp.listTop && y <= lp.listTop + lp.topH) paintRow(i);
   }
   c.PopClip();
-  vbar_.total = rows_.size() * rh;
-  vbar_.page = H() - top;
+  vbar_.total = std::min(histStart_, n) * rh;
+  vbar_.page = lp.topH;
   vbar_.pos = scroll_;
-  vbar_.SetTrack(W() - 10, top, H() - top);
+  vbar_.SetTrack(W() - 10, lp.listTop, lp.topH);
   vbar_.Paint(c);
+  if (histStart_ >= n) return;
+  // sash: a separator line, highlighted while hovered or dragged
+  float sy = lp.sashY + kSashGap / 2;
+  if (lp.histOpen && (sashHot_ || sashDrag_)) c.Fill(0, sy - 1.5f, W(), 3, t.accent);
+  else c.Fill(0, sy - 0.5f, W(), 1, t.border);
+  // history header (fixed) and its scrolling commits
+  c.PushClip(0, lp.headY, W(), rh);
+  paintRow(histStart_);
+  c.PopClip();
+  if (!lp.histOpen) return;
+  float histH = std::max(0.f, H() - lp.histTop);
+  c.PushClip(0, lp.histTop, W(), histH);
+  for (int i = histStart_ + 1; i < n; i++) {
+    float y = RowY(i);
+    if (y + rh >= lp.histTop && y <= H()) paintRow(i);
+  }
+  c.PopClip();
+  histBar_.total = (n - histStart_ - 1) * rh;
+  histBar_.page = histH;
+  histBar_.pos = histScroll_;
+  histBar_.SetTrack(W() - 10, lp.histTop, histH);
+  histBar_.Paint(c);
 }
 
 int ScmView::HitRow(float y) const {
-  float top = ListTop();
-  if (y < top) return -1;
-  int i = (int)((y - top + scroll_) / RowH());
-  return i >= 0 && i < (int)rows_.size() ? i : -1;
+  if (rows_.empty()) return -1;
+  Panes p = Layout();
+  float rh = RowH();
+  int n = (int)rows_.size();
+  if (y >= p.listTop && y < p.listTop + p.topH) {
+    int i = (int)std::floor((y - p.listTop + scroll_) / rh);
+    return i >= 0 && i < std::min(histStart_, n) ? i : -1;
+  }
+  if (histStart_ < n && y >= p.headY && y < p.headY + rh) return histStart_;
+  if (p.histOpen && y >= p.histTop) {
+    int i = histStart_ + 1 + (int)std::floor((y - p.histTop + histScroll_) / rh);
+    return i > histStart_ && i < n ? i : -1;
+  }
+  return -1;
 }
 
 int ScmView::HitAction(int row, float x) const {
@@ -905,6 +1012,15 @@ int ScmView::HitHeaderAction(float x, float y) const {
 }
 
 void ScmView::MouseMove(float x, float y, unsigned) {
+  mouseY_ = y;
+  if (sashDrag_) {
+    Panes p = Layout();
+    topH_ = std::max(1.f, y - p.listTop - kSashGap / 2);
+    topH_ = Layout().topH;  // keep the clamped value
+    ClampScroll();
+    Invalidate();
+    return;
+  }
   if (vbar_.dragging) {
     if (vbar_.Move(x, y)) {
       scroll_ = (float)vbar_.pos;
@@ -912,7 +1028,19 @@ void ScmView::MouseMove(float x, float y, unsigned) {
     }
     return;
   }
-  int h = HitRow(y), a = HitAction(h, x), hh = HitHeaderAction(x, y);
+  if (histBar_.dragging) {
+    if (histBar_.Move(x, y)) {
+      histScroll_ = (float)histBar_.pos;
+      Invalidate();
+    }
+    return;
+  }
+  bool sh = OnSash(y);
+  if (sh != sashHot_) {
+    sashHot_ = sh;
+    Invalidate();
+  }
+  int h = sh ? -1 : HitRow(y), a = HitAction(h, x), hh = HitHeaderAction(x, y);
   if (state_ && state_->repo) {
     float by = InputTop() + inputH_ + 8;
     if (y >= by && y < by + 28 && x >= 8 && x < W() - 8) h = -101;
@@ -939,20 +1067,50 @@ void ScmView::MouseMove(float x, float y, unsigned) {
 
 void ScmView::MouseLeave() {
   hover_ = hoverAction_ = hoverHeader_ = -1;
+  if (!sashDrag_) sashHot_ = false;
   HideTip();
   Invalidate();
 }
 
+void ScmView::MouseUp(float, float, int, unsigned) {
+  vbar_.Up();
+  histBar_.Up();
+  if (sashDrag_) {
+    sashDrag_ = false;
+    settings::SetInt(L"scm", L"changesHeight", (int)std::lround(topH_));
+    Invalidate();
+  }
+  Capture(false);
+}
+
 void ScmView::Wheel(float n, bool, unsigned) {
-  float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
-  scroll_ = std::clamp(scroll_ - n * RowH() * 3, 0.f, maxS);
+  // scroll the pane under the mouse
+  POINT pt;
+  GetCursorPos(&pt);
+  ScreenToClient(hwnd, &pt);
+  float y = pt.y * 96.f / dpi;
+  float d = n * RowH() * 3;
+  if (y >= Layout().headY) histScroll_ -= d;
+  else scroll_ -= d;
+  ClampScroll();
   Invalidate();
 }
 
 void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
   HideTip();
+  if (b == 0 && OnSash(y)) {
+    sashDrag_ = true;
+    Capture(true);
+    Invalidate();
+    return;
+  }
   if (vbar_.Down(x, y)) {
     scroll_ = (float)vbar_.pos;
+    Capture(true);
+    return;
+  }
+  if (histBar_.Down(x, y)) {
+    histScroll_ = (float)histBar_.pos;
     Capture(true);
     return;
   }
@@ -1339,9 +1497,7 @@ bool ScmView::KeyDown(UINT vk, unsigned mods) {
     SelectRepo(rows_[sel_].repo);
     sel_ = std::min(keep, (int)rows_.size() - 1);
   }
-  float top = ListTop(), y = sel_ * RowH();
-  if (y < scroll_) scroll_ = y;
-  if (y + RowH() > scroll_ + (H() - top)) scroll_ = y + RowH() - (H() - top);
+  EnsureRowVisible(sel_);
   Invalidate();
   return true;
 }

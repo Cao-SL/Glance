@@ -68,7 +68,9 @@ class ScmView : public Pane {
   void Resized() override;
   void MouseMove(float x, float y, unsigned mods) override;
   void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseUp(float x, float y, int b, unsigned mods) override;
   void MouseLeave() override;
+  HCURSOR CursorAt(float x, float y) override;
   void Wheel(float n, bool horizontal, unsigned mods) override;
   bool KeyDown(UINT vk, unsigned mods) override;
 
@@ -114,8 +116,23 @@ class ScmView : public Pane {
   void OpenCommitFile(const LogCommit& c, const LogFile& f);
   void HistoryMenu(int row);
   int hover_ = -1, hoverAction_ = -1, sel_ = -1;
-  float scroll_ = 0;
-  ScrollBar vbar_;
+  // The list is split in two panes: changes (repositories, groups, files) on top with an adjustable
+  // height, and the history below it (fixed header + scrolling commits), separated by a sash.
+  float scroll_ = 0, histScroll_ = 0;
+  ScrollBar vbar_, histBar_;
+  float topH_ = -1;  // height of the changes pane (DIPs); -1: default
+  bool sashHot_ = false, sashDrag_ = false;
+  float mouseY_ = 0;
+  int histStart_ = 0;  // index of the kHistory row in rows_
+  struct Panes {
+    float listTop, topH, sashY, headY, histTop;  // sashY: top of the sash gap
+    bool histOpen;
+  };
+  Panes Layout() const;
+  float RowY(int row) const;
+  void ClampScroll();
+  void EnsureRowVisible(int row);
+  bool OnSash(float y) const;
   bool busy_ = false;
   int hoverHeader_ = -1;
   float inputH_ = 60;
