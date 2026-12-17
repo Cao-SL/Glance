@@ -36,7 +36,7 @@
 #include "workbench.h"
 
 enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3, TIMER_SEMANTIC = 4, TIMER_GITDIFF = 5, TIMER_CONFLICT = 6,
-       TIMER_BLAMETIP = 7 };
+       TIMER_BLAMETIP = 7, TIMER_DPI = 8 };
 constexpr int kIndSem = 11;   // 11..15 semantic colors
 constexpr int kIndLink = 16;  // Ctrl+hover underline
 // merge conflicts: line background markers 14..18 (translucent, under the text), muted marker-line text,
@@ -1163,6 +1163,9 @@ LRESULT EditorGroup::Message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) {
     handled = true;
     return 0;
   }
+  // moved to a monitor with another scale: the margins, gutter icons, caret and line spacing are in pixels;
+  // they are redone once Scintilla (a child, told after this window) has its new DPI and fonts
+  if (msg == WM_DPICHANGED_AFTERPARENT) SetTimer(hwnd, TIMER_DPI, 1, nullptr);  // (not handled: Pane goes on)
   return 0;
 }
 
@@ -1274,6 +1277,7 @@ void EditorGroup::Timer(UINT_PTR id) {
     UpdateFindCount();
     HighlightFindVisible();
   }
+  else if (id == TIMER_DPI) ApplyTheme();
 }
 
 void EditorGroup::RefreshPreviews(Doc* src) {
@@ -1297,6 +1301,10 @@ void EditorGroup::UpdateMargin(bool force) {
   sci(SCI_SETMARGINWIDTHN, kMarginFold, Px(16));
   sci(SCI_SETMARGINWIDTHN, kMarginChange, Px(6));  // (set here, not once at creation, so they follow the monitor's DPI)
   sci(SCI_SETMARGINLEFT, 0, Px(4));
+  // (pixels at Scintilla's own DPI, like its fonts: the line spacing keeps its proportion at every scale)
+  int sdpi = (int)GetDpiForWindow(sci.hwnd);
+  sci(SCI_SETEXTRAASCENT, MulDiv(1, sdpi ? sdpi : 96, 96));
+  sci(SCI_SETEXTRADESCENT, MulDiv(2, sdpi ? sdpi : 96, 96));
   UpdateBlameMargin();
   UpdateDiagMargin();
 }

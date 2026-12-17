@@ -93,4 +93,8 @@ class Canvas {
 
  private:
   ComPtr<ID2D1SolidColorBrush> brush_;
+  float s_ = 1.f;  // device pixels per DIP
+  void SnapSpan(float a, float len, float& o0, float& o1) const;
+  float SnapWidth(float width) const;
+  D2D1_RECT_F StrokeRect(float x, float y, float w, float h, float width, float& sw) const;
 };

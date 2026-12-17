@@ -295,6 +295,7 @@ void TextInput::Create(HWND parent, bool multiline, const wchar_t* cue) {
   if (multiline) style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
   hwnd = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, parent, nullptr, g_hInst, nullptr);
   SetWindowSubclass(hwnd, &TextInput::SubProc, 1, (DWORD_PTR)this);
+  fontDpi_ = 0;  // (a new window: no font yet)
   ApplyFont(WindowDpi(hwnd));
   if (cue) SetCue(cue);
   if (multiline) ApplyDarkScrollbars(hwnd);
@@ -320,6 +321,8 @@ void TextInput::PaintCue(HDC dc) {
 }
 
 void TextInput::ApplyFont(float dpi) {
+  if (dpi == fontDpi_) return;
+  fontDpi_ = dpi;
   SendMessageW(hwnd, WM_SETFONT, (WPARAM)UiHFont(dpi), TRUE);
   int m = MulDiv(4, (int)dpi, 96);
   SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(m, m));
@@ -339,7 +342,10 @@ void TextInput::SetText(const wstring& s) {
 
 void TextInput::SelectAll() { SendMessageW(hwnd, EM_SETSEL, 0, -1); }
 void TextInput::Focus() { SetFocus(hwnd); }
-void TextInput::Move(int x, int y, int w, int h) { MoveWindow(hwnd, x, y, std::max(0, w), std::max(0, h), TRUE); }
+void TextInput::Move(int x, int y, int w, int h) {
+  ApplyFont(WindowDpi(hwnd));  // (after a move to a monitor with another scale: the font follows the box)
+  MoveWindow(hwnd, x, y, std::max(0, w), std::max(0, h), TRUE);
+}
 void TextInput::Show(bool on) { ShowWindow(hwnd, on ? SW_SHOWNA : SW_HIDE); }
 
 TextInput* TextInput::From(HWND h) {

@@ -220,13 +220,21 @@ void ShowTip(HWND owner, const wstring& text) {
     s_ti.hwnd = g_mainHwnd;
     s_ti.lpszText = (LPWSTR)L"";
     SendMessageW(s_tip, TTM_ADDTOOLW, 0, (LPARAM)&s_ti);
-    SendMessageW(s_tip, TTM_SETMAXTIPWIDTH, 0, 600);
+  }
+  // (pixels: the wrap width and the offset below the cursor follow the scale of the monitor the window is on)
+  UINT dpi = GetDpiForWindow(owner && IsWindow(owner) ? owner : g_mainHwnd);
+  if (!dpi) dpi = 96;
+  static UINT s_tipDpi;
+  if (dpi != s_tipDpi) {  // (the system's tooltip font is sized for the primary monitor only)
+    s_tipDpi = dpi;
+    SendMessageW(s_tip, WM_SETFONT, (WPARAM)UiHFont((float)dpi, 12), FALSE);
+    SendMessageW(s_tip, TTM_SETMAXTIPWIDTH, 0, MulDiv(600, dpi, 96));
   }
   s_ti.lpszText = s_tipText.data();
   SendMessageW(s_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&s_ti);
   POINT p;
   GetCursorPos(&p);
-  SendMessageW(s_tip, TTM_TRACKPOSITION, 0, MAKELPARAM(p.x + 12, p.y + 20));
+  SendMessageW(s_tip, TTM_TRACKPOSITION, 0, MAKELPARAM(p.x + MulDiv(12, dpi, 96), p.y + MulDiv(20, dpi, 96)));
   SendMessageW(s_tip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&s_ti);
 }
 

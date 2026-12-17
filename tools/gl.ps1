@@ -21,9 +21,11 @@ public static class GlRemote {
 }
 "@
 $exe = if ($env:GL_EXE) { $env:GL_EXE } else { (Join-Path $PSScriptRoot "..\build\Release\glance.exe" | Resolve-Path -ErrorAction SilentlyContinue | ForEach-Object Path) }
-$p = Get-Process glance -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Select-Object -First 1
-if (-not $p) { "error: test instance not running"; exit 2 }
-$h = [GlRemote]::Find([uint32]$p.Id)
+# (--wait launchers run the same exe without a window: take the process that has the main window)
+$procs = @(Get-Process glance -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
+if (-not $procs) { "error: test instance not running"; exit 2 }
+$h = [IntPtr]::Zero
+foreach ($q in $procs) { $h = [GlRemote]::Find([uint32]$q.Id); if ($h -ne [IntPtr]::Zero) { break } }
 if ($h -eq [IntPtr]::Zero) { "error: window not found"; exit 2 }
 foreach ($c in $args) {
   if ($c -match '^sleep (\d+(\.\d+)?)$') { Start-Sleep -Milliseconds ([int]([double]$Matches[1] * 1000)); continue }

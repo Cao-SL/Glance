@@ -44,7 +44,7 @@ class Workbench {
 
   // documents
   Doc* OpenFile(const wstring& path, int line = -1, int col = -1, int group = -1, bool focus = true);
-  void NewFile();
+  void NewFile(const string& utf8 = {}, const Lang* lang = nullptr);  // utf8 / lang: piped text (cli.h)
   void OpenDiff(const wstring& path, bool staged);
   void OpenReviewDiff(const wstring& path);  // changes since the review checkpoint
   // Side-by-side comparison of two texts (UTF-8). `key` identifies the comparison: opening it again updates
@@ -52,7 +52,9 @@ class Workbench {
   DocPtr OpenCompare(const wstring& title, const string& left, const string& right, const wstring& leftLabel,
                      const wstring& rightLabel, const wstring& key, const wstring& path = L"", bool focus = true,
                      bool preview = false);
-  void CompareFiles(const wstring& leftPath, const wstring& rightPath);
+  // An empty path is an empty side (git's /dev/null); labels / title "": the defaults. Null when it cannot compare.
+  DocPtr CompareFiles(const wstring& leftPath, const wstring& rightPath, const wstring& leftLabel = L"",
+                      const wstring& rightLabel = L"", const wstring& title = L"");
   bool BackgroundWorkBlocks(const wchar_t* what);  // a file operation / replace is running: says so, true
   void RefreshBufferCompares();  // comparisons against an unsaved buffer follow its edits (timer)
   void WatchBufferCompares();    // starts that timer (a comparison with a diffSource was opened)

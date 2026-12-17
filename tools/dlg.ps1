@@ -31,10 +31,10 @@ public static class GlDlg {
 }
 "@
 $exe = if ($env:GL_EXE) { $env:GL_EXE } else { (Join-Path $PSScriptRoot "..\build\Release\glance.exe" | Resolve-Path -ErrorAction SilentlyContinue | ForEach-Object Path) }
-$p = Get-Process glance -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Select-Object -First 1
-if (-not $p) { "error: test instance not running"; exit 2 }
+$procs = @(Get-Process glance -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)  # (launchers of --wait have no window)
+if (-not $procs) { "error: test instance not running"; exit 2 }
 $d = [IntPtr]::Zero
-for ($i = 0; $i -lt 40 -and $d -eq [IntPtr]::Zero; $i++) { $d = [GlDlg]::Find([uint32]$p.Id); if ($d -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 150 } }
+for ($i = 0; $i -lt 40 -and $d -eq [IntPtr]::Zero; $i++) { foreach ($q in $procs) { if ($d -eq [IntPtr]::Zero) { $d = [GlDlg]::Find([uint32]$q.Id) } }; if ($d -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 150 } }
 if ($d -eq [IntPtr]::Zero) { "no dialog"; exit 1 }
 [GlDlg]::Describe($d)
 if ($text -ne $null -and $text -ne "") { [GlDlg]::SetEdit($d, $text) }

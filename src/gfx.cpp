@@ -153,23 +153,61 @@ float TextWidth(std::wstring_view s, IDWriteTextFormat* f) {
 }  // namespace gfx
 
 // ---------------------------------------------------------------- Canvas
-Canvas::Canvas(ID2D1RenderTarget* t) : rt(t) { rt->CreateSolidColorBrush(D2D1::ColorF(0), &brush_); }
+Canvas::Canvas(ID2D1RenderTarget* t) : rt(t) {
+  rt->CreateSolidColorBrush(D2D1::ColorF(0), &brush_);
+  FLOAT dx = 96, dy = 96;
+  rt->GetDpi(&dx, &dy);
+  s_ = dx > 0 ? dx / 96.f : 1.f;
+}
+
+// Pixel snapping. Geometry is in DIPs; at 150% a 1-DIP border at a whole DIP falls on half a device pixel and
+// Direct2D smears it over two pixels at half strength (a blurry, washed-out line). So the edges of fills and
+// strokes are rounded to device pixels, and a thin line (under 2 px) is drawn exactly 1 px thick: crisp borders
+// at every scale, and neighbouring fills that share an edge still meet without a gap.
+void Canvas::SnapSpan(float a, float len, float& o0, float& o1) const {
+  float p0 = std::round(a * s_);
+  float p1 = len * s_ < 2.f ? p0 + 1.f : std::round((a + len) * s_);
+  o0 = p0 / s_, o1 = p1 / s_;
+}
+
+float Canvas::SnapWidth(float width) const { return (width * s_ < 2.f ? 1.f : std::round(width * s_)) / s_; }
 
 void Canvas::Fill(float x, float y, float w, float h, D2D1_COLOR_F c) {
-  rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), B(c));
+  if (w <= 0 || h <= 0) {  // (as before: not snapped)
+    if (w && h) rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), B(c));
+    return;
+  }
+  D2D1_RECT_F r;
+  SnapSpan(x, w, r.left, r.right);
+  SnapSpan(y, h, r.top, r.bottom);
+  rt->FillRectangle(r, B(c));
 }
 void Canvas::FillRound(float x, float y, float w, float h, float r, D2D1_COLOR_F c) {
   rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), B(c));
 }
+// (x, y, w, h) is the rectangle the stroke is centered on, as with Direct2D: callers pass x + 0.5 etc. for a
+// 1-DIP border inside the box x..x+w; the outline is snapped so it covers whole device pixels.
+D2D1_RECT_F Canvas::StrokeRect(float x, float y, float w, float h, float width, float& sw) const {
+  sw = SnapWidth(width);
+  float o = width / 2, so = sw / 2;
+  float l = std::round((x - o) * s_) / s_, t = std::round((y - o) * s_) / s_;
+  float r = std::round((x + w + o) * s_) / s_, b = std::round((y + h + o) * s_) / s_;
+  return D2D1::RectF(l + so, t + so, std::max(l + so, r - so), std::max(t + so, b - so));
+}
 void Canvas::Stroke(float x, float y, float w, float h, D2D1_COLOR_F c, float width) {
-  float o = width / 2;
-  rt->DrawRectangle(D2D1::RectF(x + o, y + o, x + w - o, y + h - o), B(c), width);
+  float sw;
+  D2D1_RECT_F r = StrokeRect(x, y, w, h, width, sw);
+  rt->DrawRectangle(r, B(c), sw);
 }
 void Canvas::StrokeRound(float x, float y, float w, float h, float r, D2D1_COLOR_F c, float width) {
-  float o = width / 2;
-  rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + o, y + o, x + w - o, y + h - o), r, r), B(c), width);
+  float sw;
+  D2D1_RECT_F rc = StrokeRect(x, y, w, h, width, sw);
+  rt->DrawRoundedRectangle(D2D1::RoundedRect(rc, r, r), B(c), sw);
 }
 void Canvas::Line(float x1, float y1, float x2, float y2, D2D1_COLOR_F c, float width) {
+  // horizontal and vertical lines are thin fills (snapped); others are drawn as given
+  if (y1 == y2) return Fill(std::min(x1, x2), y1 - width / 2, std::abs(x2 - x1), width, c);
+  if (x1 == x2) return Fill(x1 - width / 2, std::min(y1, y2), width, std::abs(y2 - y1), c);
   rt->DrawLine({x1, y1}, {x2, y2}, B(c), width);
 }
 void Canvas::Text(std::wstring_view s, float x, float y, float w, float h, D2D1_COLOR_F c, IDWriteTextFormat* f,

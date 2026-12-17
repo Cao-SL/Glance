@@ -28,6 +28,7 @@
 | 比较 | 并排差异视图（可切换为内联）：语法着色（与编辑器同一套配色）、行内差异高亮、改动总览、视图内查找（`Ctrl+F`、`F3` / `Shift+F3`，支持大小写、全字、正则）、`F7` / `Shift+F7` 逐处跳转、双击打开对应行；比较两个文件、与剪贴板比较（`Ctrl+K C`）、与已保存的内容比较（`Ctrl+K D`）、与某个分支 / 标签 / 提交中的版本比较（文件改过名也能找到）；磁盘或缓冲区变化后自动刷新 |
 | 变更审阅 | 终端里的命令行工具、脚本或其他程序改过的文件会列在“变更审阅”视图（`Ctrl+Shift+R`）：逐个查看差异，接受或还原，不必先提交；被删除的文件（包括从未提交过的）也能按原内容恢复；编辑器里 `Alt+F3` 逐处跳转，可还原光标处的单处改动 |
 | 与助手配合 | 复制文件引用 `@路径#行号`（`Ctrl+Alt+C`，文件树里对所选文件生效）；把选区或整个文件复制为带路径的 Markdown 代码块（`Ctrl+Alt+M`）；把引用或选区发送到终端（`Ctrl+Alt+K`）；终端输出里的 `路径:行号` 可以 Ctrl+点击打开；文件树右键“复制内容为 Markdown (给助手)”：把选中的文件 / 文件夹（遵循 .gitignore，跳过二进制和过大的文件，总量上限 1 MB）一次复制成带路径的代码块，并给出大致的 token 数，内容多时先确认；“复制目录结构 (树形文本)”：把文件夹结构复制成树形文本 |
+| 命令行 | `glance --wait 文件` 打开文件，等这些标签都关闭后才返回，可以作为 git（`core.editor`）、Claude Code（`Ctrl+G`）、Codex 等命令行工具的编辑器；`glance --diff A B`（两个文件夹时比较文件夹）和 `glance --merge 远端 本地 基础 结果` 可作为 `git difftool` / `git mergetool`，合并时保存后不再有冲突标记才算成功（退出码 0，否则 1）；`命令 \| glance -` 把管道输入（最多 64 MB，自动识别 UTF-8 / UTF-16 / GBK 等编码和 diff、JSON、XML 等格式）打开为一个未命名标签；`glance --help` 在终端里显示中文用法，写错参数会说明原因。等待期间状态栏显示“关闭此标签后返回 git / 终端”，点它就关闭标签；关闭时照常询问是否保存，关闭后焦点回到终端。命令面板“设置 Glance 为 Git 的编辑器和比较工具...”先列出要改的 `git config --global` 项和当前值，确认后才写入；再次运行可恢复为原来的值。不改注册表和 PATH |
 | 防丢失 | 未保存的修改每隔几秒备份一次；崩溃、断电或被强制结束后，下次打开同一文件夹时自动恢复为未保存状态 |
 | 自动保存 | 与 VS Code 的 `files.autoSave` 相同的四种方式：关（默认）、延迟后（停止输入 `autoSaveDelay` 毫秒后，默认 1000）、焦点改变时（编辑器失去焦点、切换标签或窗口）、窗口切换时。设置列表（`Ctrl+,`）里回车切换，命令“文件: 切换自动保存”在关和延迟后之间切换，“文件: 自动保存方式...”直接选。只保存磁盘上的普通文本文件（不含未命名、只读、二进制、大文件模式），保持原编码、BOM 和换行符；自动保存从不格式化，“延迟后”也不做保存时的空白整理（光标和撤销记录不受影响），只有 `Ctrl+S` 会。文件被其他程序改过时绝不覆盖，照常询问是否重新加载；选择保留编辑器的内容后自动保存暂停（状态栏显示“自动保存已暂停”），直到 `Ctrl+S` 或重新加载。写不进去（只读、被占用、编码无法表示的字符）时状态栏只提示一次，下次编辑后再试。开启后关闭标签或窗口时直接保存，不再询问；本地历史对连续的自动保存每 30 秒最多记一个版本 |
 | 粘性滚动 | 向下滚动时，包住视图顶部那一行的作用域的开头行（命名空间、类、函数、if / for / try 等代码块，Markdown 的各级标题，Python 等缩进语言的块）固定在编辑器顶部，最多 5 行，像 VS Code 一样。固定行与编辑器的渲染完全相同（字体、缩放、DPI、语法和语义颜色、行号、水平滚动），`} else {`、`} catch {` 之后显示 else / catch 那一行。单击固定行跳到该行（光标放在行首缩进后），滚轮照常滚动编辑器。设置“粘性滚动”或命令“切换粘性滚动”开关，`[editor] stickyScroll`、`stickyScrollMaxLines`（1–10，默认 5）可调；大文件、拆分编辑器、自动换行、折叠都能用 |
@@ -86,6 +87,45 @@ glance.exe --new-window ...              # 总是开一个新窗口
 - 设置保存在 exe 旁边的 `glance.ini`（便携模式）；如果该目录不可写，就改用 `%APPDATA%\Glance`
 - 程序崩溃时会在同一目录写一份带符号的调用栈 `crash.log`（需要 exe 旁边有 PDB）
 
+### 命令行
+
+```powershell
+glance.exe --wait 文件 ...                    # 打开文件，直到这些标签都关闭才返回（-w）
+glance.exe --diff 左 右 [--label 左名 --label 右名]   # 并排比较（-d）；两个文件夹时比较文件夹
+glance.exe --merge 远端 本地 基础 结果          # 在冲突编辑器里打开“结果”（-m），参数顺序与 VS Code 相同
+git diff | glance.exe -                        # 打开管道输入
+glance.exe --help                              # 用法（-h、/?）
+```
+
+`--wait` 可以和 `--diff`、`--merge`、`-` 一起用。退出码：0 完成；1 合并结果里还有冲突标记；2 参数错误或文件打不开；3 Glance 在文件关闭之前退出了（被结束或崩溃，等待的一方不会一直挂着）。已有窗口时请求交给同一个 exe 的窗口，没有就开一个新窗口；同一个文件已经打开时不会重复打开，关闭那个标签就返回。
+
+作为 git 的编辑器和比较 / 合并工具：在命令面板运行“设置 Glance 为 Git 的编辑器和比较工具...”，或者手动（Git Bash 写法，路径换成自己的）：
+
+```bash
+git config --global core.editor "'C:/Tools/Glance/glance.exe' --wait"
+git config --global diff.tool glance
+git config --global difftool.glance.cmd "'C:/Tools/Glance/glance.exe' --wait --diff \"\$LOCAL\" \"\$REMOTE\" --label \"\$MERGED\""
+git config --global merge.tool glance
+git config --global mergetool.glance.cmd "'C:/Tools/Glance/glance.exe' --wait --merge \"\$REMOTE\" \"\$LOCAL\" \"\$BASE\" \"\$MERGED\""
+git config --global mergetool.glance.trustExitCode true
+```
+
+之后 `git commit`、`git rebase -i`、`git difftool`（含 `-d` 比较整个目录）、`git mergetool` 都会在 Glance 里打开，关闭标签后 git 继续。
+
+作为 `EDITOR`（Claude Code 的 `Ctrl+G`、Codex 等）：
+
+```powershell
+$env:EDITOR = '"C:\Tools\Glance\glance.exe" --wait'      # PowerShell
+set EDITOR="C:\Tools\Glance\glance.exe" --wait           # cmd
+export EDITOR="'C:/Tools/Glance/glance.exe' --wait"      # Git Bash
+```
+
+注意：
+
+- 在 cmd / PowerShell 提示符下直接运行图形程序时，终端本身不会等待（git、Claude Code、Codex 等会等）。要在提示符下等待：`glance -w 文件 | Out-Null`（PowerShell）或 `start /wait glance -w 文件`（cmd）。`--help` 的输出也会出现在提示符之后。
+- Windows PowerShell 5.1 默认把管道里的非 ASCII 字符变成 `?`，管道给 `glance -` 之前先设 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`；cmd、Git Bash、PowerShell 7 不需要。
+- 管道输入超过 64 MB 时只保留前 64 MB（在最后一个完整行处截断，状态栏会提示），写入端会收到“管道已关闭”。
+
 ### 远程控制（自动化测试用）
 
 ```powershell
@@ -96,5 +136,7 @@ glance.exe --remote "shot E:\tmp\shot.png"        # 离屏截图
 ```
 
 其余命令：`folder`、`goto`、`find`、`search`、`quick`、`type`、`input`、`key`、`drop 路径`（模拟把文件拖到编辑区）、`patch 文件`（把文件里的补丁文本当作剪贴板内容来应用）、`patchdiff 0|1|2 文件`（把“复制为补丁”会复制的内容写到文件）、`patchconv 输入|输出`（把补丁文本读成的统一 diff 写到文件）、`encof 代码页 文件`（假设系统代码页是它时，这个文件会按哪个代码页读）、`view scm compare 分支|state|mode worktree|committed|open 行|off`（分支比较）、`task list|run 名称|rerun|state|kill 名称|text 名称|problems|nextproblem|parse 文件`（任务和问题）、`bookmark toggle|next|prev|list|state`（书签）、`history state|list 路径|show 路径|compare n|restore n|deleted|restoreDeleted 路径|prune`（本地历史）、`autosave state|mode off|afterDelay|onFocusChange|onWindowChange|delay 毫秒|window|focus|flush`（自动保存：状态、切换方式、模拟窗口失去焦点等）、`view editor hex.state|status|goto 偏移|select 起 止|key 键|row 行号|copytext|click X Y [shift]|prompt [文本]|reload`（十六进制查看；`copytext` 返回 `Ctrl+C` 会复制的文本，不碰剪贴板）、`foldercmp start 左|右[|eol ws all content]|state|list|open 行 [pin]|copy 行 left|right [yes]|refresh|cancel|filter 文本|opt eol|ws|all|content 0|1|kind 0-3 0|1|tree 0|1|swap|toggle 行|menu 行|select 行|close`（比较文件夹）、`foldercmp watch`（两侧是否在监视、监视的路径，以及 `autoRuns`（自动重新比较的次数）、`autoDue`、`quiet`、`scanning`）；`foldercmp state` 增加 `watch=左右 autoRuns autoDue quiet modal`（比较文件夹的自动刷新）、`text 命令名`（执行 `text.<命令名>`，返回结果标记和状态栏消息，如 `text jsonFormat`、`text base64Decode`）、`text state`（`busy=0|1 progress=已处理/总字节 last=结果标记 | 消息`）、`text cancel`、`text items`（状态栏上的进度项）、`text menu`（列出“转换”子菜单及哪些项置灰）、`text select 锚点 光标` / `addsel 锚点 光标` / `rect 锚点 光标` / `sels`（设置、读取选区，位置按字节）、`text view`（行、列、选区、版本号、能否撤销、只读…）、`text dump 文件`、`text undo` / `redo`、`text readonly 0|1`（把当前文档标为只读，测试用）（文本工具）、`view editor crumbs|crumbclick 段`（面包屑）、`view scm submodules|submodule init|update|sync 路径`（子模块）、`format which|doc|sel|state`（格式化）、`view outline state|open 行|sort 方式|filter 文本`（大纲）、`view scm commitmenu|commitwith 方式|commitopt 选项`（提交选项）、`view editor diag|diaghover 行 [列]`（编辑器里的问题）、`view editor diff.select L|R 起 止` / `diff.stagelines|unstagelines|discardlines`（行级暂存）、`worktree list|add 分支|路径|addnew 新分支|路径|remove 路径|prune|open 路径|status`（工作树）、`view explorer ctx.md 文件` / `ctx.tree 文件` / `ctx.status`（把“复制为助手上下文”的结果写到文件而不是剪贴板）、`hover X Y` / `tip` / `hover off`（悬停到窗口内某点并读出此时的提示文字，提示不会真的弹到屏幕上）、`term`、`termlink`、`theme`、`side`、`split`、`size`、`tree`、`compare 文件A|文件B`、`review`、`view explorer|search|scm|editor <操作>`（各视图的测试钩子，例如 `view scm stage <行>`、`view editor diff.hunk stage`、`view editor diff.find 文本`、`view scm graph`、`view scm menu 行`（列出某个提交的右键菜单）、`view scm commit 行 动作 [参数]`（执行其中一项，如 `cherry-pick`、`reset hard`、`branch 名字`）、`view scm remotes`、`view scm fetchprune`、`view scm op` / `continue` / `abort`、`view editor blame.info` / `blame.line N` / `blame.click N`、`view editor conflict.accept current`）、`view editor sticky`（粘性滚动状态：`on mode n top lines hover`）、`stickytext`（各固定行的文本）、`stickyrow 行号`（视图顶部为某行时会固定哪些行，不滚动）、`stickyline 行号`（把编辑器滚到该行在顶部）、`stickyclick 序号`、`stickyhover 序号|-1`、`stickywheel 序号 [delta]`、`stickyinfo`（容器和每个固定视图的位置、行高、缩放、边距、字体是否与编辑器同步）、`stickybench [步长]`（逐行测量计算耗时 p50/p99/max，并用 Scintilla 的折叠信息校验结果，返回 `violations=0` 表示全部正确）（粘性滚动）、`log state|follow 1|0|filter 标志|- 文本|filterstate|viewtext [行数]|jump [行号]|enter|cancel|bar [文本]|bartext|barkey|barstate|deco|classify 文本|verify|scroll top|end|up N|caret up|end|top|menu|menupick|note`（日志跟随与筛选：`verify` 比较文档和磁盘内容，`filter` 的标志 c 区分大小写、r 正则、v 反向）、`quit`。
+
+`cli state`（当前的等待：`waits=N`，每项 `类型 from=git|- docs=标签;`，以及活动标签、语言、状态栏提示和文本开头）、`cli help`（`--help` 的文字）、`cli setup values`（设置命令将写入的 git 配置值）、`cli setup read`（当前的 git 全局配置，遵循 `GIT_CONFIG_GLOBAL`）。`tools\gl.ps1` / `tools\dlg.ps1` 现在从所有同路径的 glance 进程里挑有窗口的那个（`--wait` 的启动进程与实例同一个 exe 但没有窗口）。
 
 `tools\gl.ps1` 把一串远程命令发给指定的测试实例（环境变量 `GL_EXE` 选择 exe），`tools\dlg.ps1` 用来应答该实例弹出的对话框，`tools\menu.ps1` 打开并读取、选择它的右键菜单（按命令 id 选择），三者都只向测试实例发窗口消息，不需要真实的键盘鼠标输入。启动参数 `--test-dpi=144` 让自绘界面按指定 DPI 布局，用来在普通屏幕上检查高分屏下的排版（Scintilla 编辑区仍按真实 DPI）。

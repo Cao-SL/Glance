@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "base.h"
+#include "cli.h"
 #include "gfx.h"
 #include "settings.h"
 #include "textio.h"
@@ -93,7 +94,8 @@ int RunRemote(const std::vector<wstring>& args) {
     if (args[i] == L"--remote" && i + 1 < args.size()) command = args[++i];
     else if (args[i] == L"--remote-out" && i + 1 < args.size()) outFile = args[++i];
   }
-  HWND w = FindWindowW(L"GlanceMain", nullptr);
+  auto wins = cli::Windows();  // (an instance of this same exe, never another copy of Glance)
+  HWND w = wins.empty() ? nullptr : wins[0];
   if (!w) {
     WriteStdout("error: Glance is not running\n");
     return 2;
@@ -118,30 +120,14 @@ int RunRemote(const std::vector<wstring>& args) {
   return out.rfind("error", 0) == 0 ? 1 : 0;
 }
 
-// How well a running window fits a path (WM_COPYDATA 3): 3 its folder is that path, 2 the path is inside its
-// folder, 1 it has nothing open, 0 none of these; -1 no answer (busy, or a build that does not know the question).
-int WindowFit(HWND w, const wstring& path) {
-  COPYDATASTRUCT cd{3, (DWORD)(path.size() * sizeof(wchar_t)), (void*)path.data()};
-  DWORD_PTR res = 0;
-  if (!SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 2000, &res) || res < 10) return -1;
-  return (int)res - 10;
-}
-
 // Hands the command line to a window that is already open, when one is the right place for it:
 //  * a folder goes to the window that has that folder (or to one with nothing open); otherwise it gets a window
 //    of its own - it never replaces the folder somebody is working in;
 //  * files go to the window whose folder contains them, else to the window used last;
 //  * no path at all just brings the window used last to the front.
+// Only windows of this same glance.exe are considered (cli::Windows); cli::PickWindow applies the rules above.
 bool ForwardToRunningInstance(const std::vector<wstring>& args) {
-  std::vector<HWND> wins;  // top-level windows come in Z order: the one used last is first
-  EnumWindows(
-      [](HWND h, LPARAM lp) -> BOOL {
-        wchar_t cls[32] = {};
-        GetClassNameW(h, cls, 32);
-        if (!wcscmp(cls, L"GlanceMain")) ((std::vector<HWND>*)lp)->push_back(h);
-        return TRUE;
-      },
-      (LPARAM)&wins);
+  std::vector<HWND> wins = cli::Windows();
   if (wins.empty()) return false;
   wchar_t cwd[MAX_PATH * 2];
   GetCurrentDirectoryW((DWORD)std::size(cwd), cwd);
@@ -153,27 +139,8 @@ bool ForwardToRunningInstance(const std::vector<wstring>& args) {
     if (IsDir(p)) folder = p;
     else if (file.empty()) file = p;
   }
-  HWND w = nullptr;
-  if (!folder.empty()) {
-    HWND free = nullptr;
-    for (HWND h : wins) {
-      int fit = WindowFit(h, folder);
-      if (fit == 3) {
-        w = h;
-        break;
-      }
-      if (fit == 1 && !free) free = h;
-    }
-    if (!w) w = free;
-    if (!w) return false;
-  } else if (!file.empty()) {
-    for (HWND h : wins)
-      if (WindowFit(h, file) >= 2) {
-        w = h;
-        break;
-      }
-  }
-  if (!w) w = wins[0];
+  HWND w = cli::PickWindow(wins, folder, file);
+  if (!w) return false;
   wstring payload = cwd;
   for (auto& a : args) payload += L"\n" + a;
   COPYDATASTRUCT cd{1, (DWORD)(payload.size() * sizeof(wchar_t)), (void*)payload.data()};
@@ -195,6 +162,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     if (a == L"--new-window" || a == L"-n") newWindow = true;
     if (a.rfind(L"--test-dpi=", 0) == 0) g_testDpi = (float)std::clamp(_wtoi(a.c_str() + 11), 96, 480);
   }
+  // --help, --wait, --diff, --merge, "-" (stdin), unknown options: this process is the launcher (cli.h)
+  if (int code = 0; cli::Launch(args, code)) return code;
   if (!newWindow && ForwardToRunningInstance(args)) return 0;
 
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

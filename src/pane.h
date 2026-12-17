@@ -99,6 +99,7 @@ class TextInput {
 
  private:
   bool multiline_ = false;
+  float fontDpi_ = 0;  // the DPI the font was set for
   wstring cue_;
   void PaintCue(HDC dc);
   static LRESULT CALLBACK SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref);

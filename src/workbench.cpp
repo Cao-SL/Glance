@@ -12,6 +12,7 @@
 #include "breadcrumbs.h"
 #include "stickyscroll.h"
 #include "chrome.h"
+#include "cli.h"
 #include "commands.h"
 #include "context.h"
 #include "diffview.h"
@@ -596,6 +597,7 @@ void Workbench::ForgetDoc(Doc* d) {
     closed_.push_back(d->path);
     if (closed_.size() > 30) closed_.erase(closed_.begin());
   }
+  cli::DocClosed(d);  // (a launcher waiting for this file: --wait)
   ReleaseDoc(d);
 }
 
@@ -646,8 +648,8 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
   return d.get();
 }
 
-void Workbench::NewFile() {
-  DocPtr d = MakeTextDoc(L"", "", PlainLang(), false);
+void Workbench::NewFile(const string& utf8, const Lang* lang) {
+  DocPtr d = MakeTextDoc(L"", utf8, lang ? lang : PlainLang(), false);
   d->untitled = ++untitledCounter_;
   d->title = Format(L"Untitled-%d", d->untitled);
   d->tip = d->title;
@@ -779,20 +781,36 @@ bool Workbench::GitSides(const wstring& path, bool staged, string& left, string&
   return ReadTextFile(path, right, true);
 }
 
-void Workbench::CompareFiles(const wstring& leftPath, const wstring& rightPath) {
+DocPtr Workbench::CompareFiles(const wstring& leftPath, const wstring& rightPath, const wstring& leftLabel,
+                               const wstring& rightLabel, const wstring& title) {
   string l, r;
   for (auto* p : {&leftPath, &rightPath}) {
-    if (!IsFile(*p)) return Notify(L"文件不存在: " + *p, 2);
-    if (!ReadTextFile(*p, p == &leftPath ? l : r)) return Notify(L"无法比较，不是文本文件或文件过大: " + PathName(*p), 1);
+    if (p->empty()) continue;  // an empty side
+    if (!IsFile(*p)) {
+      Notify(L"文件不存在: " + *p, 2);
+      return nullptr;
+    }
+    if (!ReadTextFile(*p, p == &leftPath ? l : r)) {
+      Notify(L"无法比较，不是文本文件或文件过大: " + PathName(*p), 1);
+      return nullptr;
+    }
   }
   wstring ln = PathName(leftPath), rn = PathName(rightPath);
-  auto shown = [this](const wstring& p) { return root.empty() ? p : SlashPath(PathRel(p, root)); };  // labels: relative inside the folder
-  DocPtr d = OpenCompare(IEq(ln, rn) ? ln + L" (比较)" : ln + L" ↔ " + rn, l, r, shown(leftPath), shown(rightPath),
+  auto shown = [this](const wstring& p) {  // labels: relative inside the folder
+    return p.empty() ? wstring(L"(空)") : root.empty() ? p : SlashPath(PathRel(p, root));
+  };
+  wstring t = !title.empty()                ? title
+              : ln.empty() || rn.empty() ? ln + rn + L" (比较)"
+              : IEq(ln, rn)              ? ln + L" (比较)"
+                                         : ln + L" ↔ " + rn;
+  DocPtr d = OpenCompare(t, l, r, leftLabel.empty() ? shown(leftPath) : leftLabel,
+                         rightLabel.empty() ? shown(rightPath) : rightLabel,
                          L"files:" + Lower(leftPath) + L"|" + Lower(rightPath), rightPath);
   d->diffLeftPath = leftPath;
   d->diffReload = [leftPath, rightPath](string& a, string& b) {
     return ReadTextFile(leftPath, a, true) && ReadTextFile(rightPath, b, true);
   };
+  return d;
 }
 
 void Workbench::CompareWithClipboard() {
@@ -1953,6 +1971,10 @@ void Workbench::SaveSession() {
 }
 
 void Workbench::Restore(const std::vector<wstring>& args) {
+  if (cli::HandleRequest(args, false)) {  // started by a launcher (--wait, --diff, ...): just what it asked for
+    if (root.empty()) BackupAdopt();
+    return;
+  }
   if (!args.empty()) {
     HandleArgs(args, L"");
     if (!root.empty() || !docs_.empty()) {
@@ -2076,6 +2098,7 @@ void Workbench::UpdateStatus() {
   submodule::AddStatusItems(L);  // a submodule command running (cancellable)
   formatter::AddStatusItems(L);  // a format running, the last one failing
   texttools::AddStatusItems(L);  // a JSON format / minify running on a large text
+  cli::AddStatusItems(L, ActiveDoc());  // a launcher (git, a terminal) waits for this tab to close
   Doc* d = ActiveDoc();
   EditorGroup* g = ActiveGroup();
   if (int n = g ? g->ConflictCount() : 0; n > 0) {
@@ -2842,6 +2865,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.toggleFormatOnSave", L"切换保存时格式化", L"", [] { formatter::ToggleOnSave(); });
   texttools::RegisterCommands();  // 文本工具: JSON / lines / encode-decode / insert (texttools.h)
   logview::RegisterCommands();    // 日志: 跟随文件末尾 / 筛选行 (logview.h)
+  cli::RegisterCommands();        // 设置 Glance 为 Git 的编辑器和比较工具 (cli.h)
   cmds::Add(L"editor.toggleWordWrap", L"切换自动换行", L"Alt+Z", [this] {
     bool on = !settings::GetBool(L"editor", L"wordWrap", false);
     settings::SetBool(L"editor", L"wordWrap", on);
@@ -3502,6 +3526,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
   }
   else if (cmd == L"autosave") out = autosave::Remote(arg);
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
+  else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
   else if (cmd == L"quit") PostMessageW(hwnd, WM_CLOSE, 0, 0);
   else out = L"error: unknown remote command " + cmd;
   reply = Narrow(out);
@@ -3596,6 +3621,8 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
         HandleArgs(args, cwd);
         return 1;
       }
+      if (cd->dwData == 4)  // a launcher's request (--wait / --diff / --merge / stdin): cwd \n token... (cli.h)
+        return cli::HandleRequest(std::vector<wstring>(parts.begin() + (parts.empty() ? 0 : 1), parts.end()), true) ? 1 : 0;
       if (cd->dwData == 3) {  // a new process asks which window should take a path: 10 + how well it fits here
         wstring p = NormPath(data);
         if (root.empty()) return 10 + (docs_.empty() ? 1 : 0);  // 1: nothing open, free to take a folder
@@ -3631,6 +3658,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
       logview::Shutdown();  // (its readers and filters stop and are joined)
+      cli::Shutdown();      // (launchers waiting for files of this window are released)
       watcher_.reset();
       PostQuitMessage(0);
       return 0;

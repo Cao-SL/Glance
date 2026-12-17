@@ -434,7 +434,10 @@ void ApplyEditorTheme(const Sci& sci, int zoom) {
   sci(SCI_SETCARETLINEVISIBLEALWAYS, 1);
   sci(SCI_SETCARETLINELAYER, SC_LAYER_UNDER_TEXT);
   sci(SCI_SETSELECTIONLAYER, SC_LAYER_UNDER_TEXT);
-  sci(SCI_SETCARETWIDTH, 2);
+  {  // 2 px at 100%, scaled like Scintilla's fonts (its own DPI)
+    UINT d = sci.hwnd ? GetDpiForWindow(sci.hwnd) : 96;
+    sci(SCI_SETCARETWIDTH, std::clamp(MulDiv(2, d ? (int)d : 96, 96), 1, 20));
+  }
 
   // fold margin markers (chevrons look)
   sci(SCI_SETFOLDMARGINCOLOUR, 1, CR(t.edBg));
