@@ -12,6 +12,13 @@ struct State;
 namespace diag {
 struct DocMarks;
 }
+namespace hexview {
+struct Edits;
+}
+namespace csv {
+struct Opts;
+class Table;
+}
 
 // Hex: the file's bytes in the hex view (hexview.h) — a binary file, or any file opened with 以十六进制打开
 enum class DocKind { Text, Huge, Preview, Diff, Image, Hex };
@@ -45,6 +52,7 @@ struct Doc {
   bool tabSpaces = true;
   int tabWidth = 4;
   std::shared_ptr<HugeDoc> huge;
+  std::shared_ptr<hexview::Edits> hexEdits;  // Hex: the bytes typed over, not saved yet, and their undo (hexview.cpp)
   std::weak_ptr<Doc> source;  // Preview: the markdown document
   wstring diffPath;           // Diff: file path
   bool diffStaged = false;
@@ -64,6 +72,8 @@ struct Doc {
   uint64_t diffSourceStamp = 0;
   int previewScrollLine = -1;  // scroll sync hint from the editor
   bool svgPreview = false;     // Preview of an SVG document (else Markdown)
+  std::shared_ptr<csv::Opts> csvOpts;   // a CSV / TSV text: the delimiter chosen, the header row (csv.h)
+  std::shared_ptr<csv::Table> csvTable; // Preview shown as a table (csvview.h) instead of Markdown
   // code intelligence: symbols of the text at `version` (bumped on every modification)
   uint64_t version = 0, symsVersion = UINT64_MAX;
   int64_t symsLen = -1;
@@ -94,6 +104,10 @@ struct Doc {
   // the same time stamp as our own save or load: one NTFS tick, 2 s on FAT, a network share's rounding.)
   bool DiskDiffers(uint64_t t) const {
     return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex) && FileSize(path) != size);
+  }
+  // The same with the size read already (with t, on a worker: a file on a network path)
+  bool DiskDiffers(uint64_t t, uint64_t sz) const {
+    return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex) && sz != size);
   }
 
   bool IsVirtual() const { return path.empty(); }

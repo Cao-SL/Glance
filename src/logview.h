@@ -9,7 +9,7 @@
 //   or moving the caret off the last line pauses it (状态栏 "跟随 (已暂停)"), Ctrl+End or scrolling back to the
 //   bottom resumes. A file that shrank, was replaced (another file id) or rewritten (its first / last bytes differ)
 //   is read again whole, in the background, and following goes on. Only a document without unsaved edits follows:
-//   with edits the usual question (reload?) is asked. Large-file mode (HugeDoc) follows too: the mapping is renewed
+//   with edits the usual question (reload?) is asked. Large-file mode (HugeDoc) follows too: the file is opened again
 //   and only the new lines are indexed. A text document stops following above [log] maxFollowMB (256).
 // 筛选行 (log.filterLines, Ctrl+K Ctrl+L): a bar takes the text (区分大小写 / 正则 / 反向); the matching lines go to a
 //   read-only tab "app.log (筛选: error)" beside the source, each with its line number in the source. Enter, a double

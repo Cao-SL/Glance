@@ -25,10 +25,14 @@ struct MdBlock {
   int level = 0;   // heading level
   int quote = 0;   // blockquote depth
   int indent = 0;  // list depth
-  wstring bullet;  // list marker, "" if none
+  wstring bullet;  // list marker, "" if none: "•" / "◦" / "▪" (list depth 1 / 2 / 3+), or an ordered item's "N." / "N)"
   bool task = false, checked = false;
   int srcLine = 0;
+  std::vector<uint8_t> quoteLists;  // per enclosing blockquote (outermost first): the list depth it starts at
   MdText body;
+  MdText num;  // an ordered item's number, laid out in the body font
+  // list marker placement (relative to y): the first line's baseline and the marker's centre, and the font size
+  float markBase = 0, markCy = 0, markFs = 0, numBase = 0;
   // tables
   std::vector<std::vector<MdText>> cells;  // rows x cols
   std::vector<int> align;                  // per column: 0 default/left, 1 center, 2 right
@@ -52,6 +56,7 @@ struct Parser {
   std::vector<size_t> lineStarts;
   std::vector<std::unique_ptr<MdBlock>>* out = nullptr;
   int quote = 0;
+  std::vector<uint8_t> quoteLists;  // per open blockquote: the list depth when it opened
   std::vector<ListCtx> lists;
   wstring pendingBullet;
   bool pendingTask = false, pendingChecked = false;
@@ -72,6 +77,7 @@ struct Parser {
     auto b = std::make_unique<MdBlock>();
     b->type = t;
     b->quote = quote;
+    b->quoteLists = quoteLists;
     b->indent = (int)lists.size();
     b->srcLine = pendingLine;
     if (!pendingBullet.empty() && (t == MdBlock::Para || t == MdBlock::Heading || t == MdBlock::Code)) {
@@ -143,7 +149,10 @@ wstring Entity(std::string_view e) {
 int EnterBlock(MD_BLOCKTYPE t, void* detail, void* u) {
   auto* p = (Parser*)u;
   switch (t) {
-    case MD_BLOCK_QUOTE: p->quote++; break;
+    case MD_BLOCK_QUOTE:
+      p->quote++;
+      p->quoteLists.push_back((uint8_t)std::min<size_t>(p->lists.size(), 255));
+      break;
     case MD_BLOCK_UL: p->lists.push_back({false, 1, '.'}); break;
     case MD_BLOCK_OL: {
       auto* d = (MD_BLOCK_OL_DETAIL*)detail;
@@ -154,7 +163,7 @@ int EnterBlock(MD_BLOCKTYPE t, void* detail, void* u) {
       auto* d = (MD_BLOCK_LI_DETAIL*)detail;
       ListCtx& l = p->lists.back();
       if (l.ordered) p->pendingBullet = std::to_wstring(l.next++) + (wchar_t)l.delim;
-      else p->pendingBullet = (p->lists.size() % 3 == 1) ? L"•" : (p->lists.size() % 3 == 2) ? L"◦" : L"▪";
+      else p->pendingBullet = p->lists.size() <= 1 ? L"•" : p->lists.size() == 2 ? L"◦" : L"▪";  // (as browsers do)
       p->pendingTask = d->is_task != 0;
       p->pendingChecked = d->is_task && (d->task_mark == 'x' || d->task_mark == 'X');
       if (d->is_task) p->pendingLine = p->LineOf(p->base + d->task_mark_offset);
@@ -210,7 +219,10 @@ int EnterBlock(MD_BLOCKTYPE t, void* detail, void* u) {
 int LeaveBlock(MD_BLOCKTYPE t, void*, void* u) {
   auto* p = (Parser*)u;
   switch (t) {
-    case MD_BLOCK_QUOTE: p->quote--; break;
+    case MD_BLOCK_QUOTE:
+      p->quote--;
+      if (!p->quoteLists.empty()) p->quoteLists.pop_back();
+      break;
     case MD_BLOCK_UL:
     case MD_BLOCK_OL: p->lists.pop_back(); break;
     case MD_BLOCK_LI:
@@ -391,6 +403,28 @@ static void MakeLayout(MdText& t, IDWriteTextFormat* fmt, float width, float cod
   t.h = m.height;
 }
 
+// The UI font's x-height, as a fraction of its size (list bullets centre on it).
+static float XHeight() {
+  static wstring family;
+  static float ratio = 0.5f;
+  if (family == gfx::UiFont()) return ratio;
+  family = gfx::UiFont();
+  ratio = 0.5f;
+  ComPtr<IDWriteFontCollection> coll;
+  ComPtr<IDWriteFontFamily> fam;
+  ComPtr<IDWriteFont> font;
+  UINT32 i = 0;
+  BOOL exists = FALSE;
+  if (SUCCEEDED(gfx::DW()->GetSystemFontCollection(&coll)) && SUCCEEDED(coll->FindFamilyName(family.c_str(), &i, &exists)) &&
+      exists && SUCCEEDED(coll->GetFontFamily(i, &fam)) &&
+      SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font))) {
+    DWRITE_FONT_METRICS m{};
+    font->GetMetrics(&m);
+    if (m.designUnitsPerEm && m.xHeight) ratio = std::clamp((float)m.xHeight / m.designUnitsPerEm, 0.3f, 0.7f);
+  }
+  return ratio;
+}
+
 void MarkdownView::LayoutBlocks() {
   float s = Scale();
   float W0 = W();
@@ -470,10 +504,38 @@ void MarkdownView::LayoutBlocks() {
         break;
       }
       default: {
-        float bx = b.bullet.empty() ? 0 : 0;
-        MakeLayout(b.body, fBody.Get(), b.w - bx - (b.task ? 22 * s : 0), code);
+        MakeLayout(b.body, fBody.Get(), b.w - (b.task ? 22 * s : 0), code);
         b.h = b.body.h;
         break;
+      }
+    }
+    if (!b.bullet.empty() && b.type != MdBlock::Table && b.type != MdBlock::Hr) {
+      // the marker sits on the item's first line: centred on its x-height (a bullet), or on its baseline (a number)
+      bool isCode = b.type == MdBlock::Code || b.type == MdBlock::Html;
+      float top = isCode ? 16 * s : 0;
+      float fs = b.type == MdBlock::Heading ? body * hScale[std::clamp(b.level, 1, 6)] : isCode ? code : body;
+      float base = top + fs * 0.8f;
+      if (b.body.layout) {
+        UINT32 n = 0;
+        b.body.layout->GetLineMetrics(nullptr, 0, &n);
+        std::vector<DWRITE_LINE_METRICS> lm(std::max(1u, n));
+        if (n && SUCCEEDED(b.body.layout->GetLineMetrics(lm.data(), n, &n))) base = top + lm[0].baseline;
+      }
+      b.markFs = fs;
+      b.markBase = base;
+      b.markCy = base - XHeight() * fs / 2;
+      b.num.layout.Reset();
+      if (iswdigit(b.bullet[0])) {
+        b.num.text = b.bullet;
+        MakeLayout(b.num, fBody.Get(), 60 * s, code);
+        if (b.num.layout) {
+          b.num.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+          b.num.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+          UINT32 n = 0;
+          DWRITE_LINE_METRICS lm{};
+          b.num.layout->GetLineMetrics(&lm, 1, &n);
+          b.numBase = lm.baseline;
+        }
       }
     }
     y += b.h;
@@ -526,26 +588,38 @@ void MarkdownView::Paint(Canvas& c) {
     if (y > H()) break;
     if (y + b.h < -40 * s) continue;
     // blockquote bars
+    // (each bar stays where its quote starts: a list inside the quote indents the text, not the bar)
+    float base = b.x - (b.indent * 26.f + b.quote * 18.f) * s;
     for (int q = 0; q < b.quote; q++) {
-      float qx = b.x - (b.quote - q) * 18.f * s - b.indent * 0.f;
+      int lists = q < (int)b.quoteLists.size() ? b.quoteLists[q] : 0;
+      float qx = base + (lists * 26.f + q * 18.f) * s;
       c.Fill(qx, y - b.marginTop, 4 * s, b.h + b.marginTop, t.quoteBar);
     }
     D2D1_COLOR_F textCol = b.quote ? muted : fg;
-    // list bullet
-    if (!b.bullet.empty() && b.type != MdBlock::Table) {
-      float bx = b.x - 22 * s;
+    // list marker
+    if (!b.bullet.empty() && b.type != MdBlock::Table && b.type != MdBlock::Hr) {
+      float fs = b.markFs;
       if (b.task) {
-        float bs = 13 * s, by = y + 4 * s;
+        float bs = 13 * s, by = y + b.markBase - 0.35f * fs - bs / 2;  // (centred on the line's capitals / CJK)
         float tx = b.x;
         c.StrokeRound(tx + 0.5f, by + 0.5f, bs, bs, 3, Alpha(fg, 0.6f));
         if (b.checked) {
           c.FillRound(tx, by, bs + 1, bs + 1, 3, t.accent);
           c.Icon(ic::Check, tx + bs / 2 + 0.5f, by + bs / 2 + 0.5f, Hex(0xFFFFFF), gfx::Role::IconSmall);
         }
-      } else {
-        bool ordered = iswdigit(b.bullet[0]) != 0;
-        c.Text(b.bullet, ordered ? bx - 20 * s : bx, y, ordered ? 38 * s : 20 * s, 22 * s, textCol,
-               gfx::Fmt(gfx::Role::UI), ordered ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER);
+      } else if (b.num.layout) {  // ordered: the number right-aligned before the text, on the first line's baseline
+        c.rt->DrawTextLayout({b.x - 6 * s - 60 * s, y + b.markBase - b.numBase}, b.num.layout.Get(), c.B(textCol));
+      } else {  // like browsers: a filled disc, a hollow circle (level 2), a filled square (level 3+)
+        float bodyFs = 14.5f * s;
+        float cx = b.x - 13 * s, cy = y + b.markCy;
+        float r = 0.17f * bodyFs;
+        if (b.bullet == L"◦") {
+          float sw = std::max(1.f, 0.075f * bodyFs);
+          c.rt->DrawEllipse(D2D1::Ellipse({cx, cy}, r - sw / 2, r - sw / 2), c.B(textCol), sw);
+        } else if (b.bullet == L"▪") {
+          float h = r * 0.9f;
+          c.rt->FillRectangle({cx - h, cy - h, cx + h, cy + h}, c.B(textCol));
+        } else c.rt->FillEllipse(D2D1::Ellipse({cx, cy}, r, r), c.B(textCol));
       }
     }
     switch (b.type) {

@@ -13,6 +13,8 @@ class ExplorerView : public Pane {
   void CollapseAll();
   void NewEntry(bool folder);
   void SetActiveFile(const wstring& path);
+  // the folder being looked for (Workbench::OpenFolder: a share slow to answer), said where no folder is open; "": none
+  void SetConnecting(const wstring& dir);
   // File operations on the selection (keys, context menu). Copies/moves/deletes run through the shell on a worker
   // thread (progress, conflict dialogs, undo in Windows Explorer); the tree updates when they finish.
   void CopySelection(bool cut);  // to the shell clipboard (CF_HDROP + Preferred DropEffect)
@@ -53,6 +55,10 @@ class ExplorerView : public Pane {
   struct Node {
     wstring name, path;
     bool dir = false, expanded = false, loaded = false;
+    // a folder on a network path is listed on a worker (ListNet): listing meanwhile; relist: listed again after
+    // (changed while listing); failed: the last listing failed (not retried by itself, only when asked: expand,
+    // refresh, reveal)
+    bool listing = false, relist = false, failed = false;
     Node* parent = nullptr;
     std::vector<std::unique_ptr<Node>> kids;
   };
@@ -69,9 +75,23 @@ class ExplorerView : public Pane {
   ScrollBar vbar_;
   wstring active_;
   std::vector<wstring> recent_;
+  wstring connecting_;
   int hoverRecent_ = -1;
   bool busy_ = false;         // a shell operation is running
   bool autoConfirm_ = false;  // test hook: skip confirmation dialogs
+  // a folder on a network path (net_): listed on a worker, the tree filled in when that is done (a share that is
+  // slow or gone never holds up the window). sync_: file operations that list right after their own (already
+  // synchronous) work on the share, as before.
+  bool net_ = false;
+  int sync_ = 0;
+  uint64_t gen_ = 0;          // SetRoot: listings of an earlier root are dropped
+  int listings_ = 0;          // listings in flight
+  bool findWaiting_ = false;  // Find(load) met a folder still being listed
+  wstring revealPath_;        // Reveal waiting for listings: tried again when one is done
+  bool revealSelect_ = false;
+  bool Async() const { return net_ && !sync_; }
+  void ListNet(Node* n);
+  void Merge(Node* n, std::vector<std::pair<wstring, bool>>& entries);
 
   // mouse press / drag and drop inside the tree
   enum class Drag { None, Pending, Active } drag_ = Drag::None;

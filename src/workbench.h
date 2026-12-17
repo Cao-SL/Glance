@@ -36,7 +36,14 @@ class Workbench {
   static bool ParsePathArg(const wstring& arg, const wstring& cwd, wstring& path, int& line);
 
   // workspace
-  void OpenFolder(const wstring& dir, bool restoreSession = true);
+  // A folder that does not answer at once (a share that is slow or offline) is looked for in the background: the
+  // status bar and the explorer say 正在连接… (a click cancels; a newer request replaces it). `wait`: here and now,
+  // however long it takes (a launch that opens files in it right after).
+  void OpenFolder(const wstring& dir, bool restoreSession = true, bool wait = false);
+  // Something the user waits for on a path that is slow to answer (正在连接… in the status bar; a click calls
+  // `cancel`). Returns a token for EndWait; a newer wait replaces the shown one.
+  uint64_t BeginWait(const wstring& text, const wstring& tip, std::function<void()> cancel);
+  void EndWait(uint64_t token);
   void OpenFolderDialog(bool newWindow = false);
   void NewWindow(const wstring& folder = L"");  // another window (its own process); empty: no folder
   void OpenFileDialog();
@@ -89,7 +96,11 @@ class Workbench {
   bool SaveAll();
   bool ConfirmClose(std::vector<Doc*> docs);  // asks to save dirty docs; false = cancel
   void DocChanged(Doc* d);                    // dirty/title state changed
-  void ReloadIfChanged(Doc* d, bool force = false);
+  // knownTime: the file's time stamp, read already (0: gone); knownSize: its size, read with it. A file on a network
+  // path with nothing known is looked at on a worker (then this runs again with what it found).
+  void ReloadIfChanged(Doc* d, bool force = false, const uint64_t* knownTime = nullptr, const uint64_t* knownSize = nullptr);
+  // Every open file against the disk (the window was activated). Files on network paths are looked at on a worker
+  // thread: one that is offline never holds up the window, nor the others.
   void CheckFilesOnDisk();
 
   // code navigation
@@ -166,6 +177,7 @@ class Workbench {
     wstring file;          // the adopted backup file: deleted only once the text is safe in this session
     wstring path, lang;    // for the untitled fallback
     bool applied = false;  // the text is in its document; waiting for this session's own backup of it
+    wstring mtime;         // the file's time stamp when backed up: compared once its file (network path) has loaded
   };
   wstring backupDir_;
   HANDLE backupLock_ = INVALID_HANDLE_VALUE;  // held while this session lives: tells others the folder is in use
@@ -174,6 +186,8 @@ class Workbench {
   std::vector<BackupRestore> backupPending_;                // restored texts not yet safe in this session's backup
   std::vector<std::pair<wstring, HANDLE>> backupAdopted_;  // folders being restored from (lock held meanwhile)
   DocPtr BackupUntitled(const wstring& path, const wstring& langId);
+  // a file on a network path not open yet: read on a worker, its tab shown at once while that takes long (netio.h)
+  Doc* OpenNetFile(const wstring& path, int line, int col, EditorGroup* g, bool focus);
   bool BackupApplyPending();
   void BackupWrite();
   int activeGroup_ = 0;
@@ -183,6 +197,26 @@ class Workbench {
   float groupSplit_ = 0.5f;
   int untitledCounter_ = 0;
   std::unique_ptr<FsWatcher> watcher_;
+  // ---- paths that are slow to answer (a share that is slow or offline): never waited for on the UI thread
+  void OpenFolderNow(const wstring& dir, bool restoreSession);  // (the folder is there)
+  // looks for the folder in the background (OpenFolder); after(false): not there, or cancelled (null: says so)
+  void ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool opened)> after);
+  std::function<void(bool)> StopConnecting();  // drops the one being looked for; returns what was to follow it
+  void OnFsChangedNow(const std::vector<wstring>& paths);
+  wstring connecting_;          // the folder OpenFolder is looking for
+  uint64_t connectGen_ = 0, connectWait_ = 0;
+  std::function<void(bool opened)> connectAfter_;  // (at startup: what follows; also when it is cancelled)
+  struct WaitItem {
+    uint64_t token = 0;
+    wstring text, tip;
+    std::function<void()> cancel;
+  } wait_;
+  uint64_t waitSeq_ = 0;
+  // The open folder stopped answering (its watcher went with it): nothing in it is touched meanwhile; it is looked
+  // for again every few seconds in the background, and once back, watched and refreshed again.
+  bool rootLost_ = false, rootProbing_ = false;
+  void ProbeRoot(bool lost);
+  bool diskCheckBusy_ = false, diskCheckAgain_ = false;  // (CheckFilesOnDisk: network files being looked at)
   bool reviewSeeded_ = false, gitKnown_ = false;
   std::unordered_set<wstring> reviewSeenDirty_;  // lower-case paths of review entries git has listed as changed
   void SeedReview();       // snapshots the uncommitted files once the folder's git state is known

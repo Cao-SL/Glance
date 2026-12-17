@@ -1,12 +1,18 @@
-// Hex view (DocKind::Hex): the bytes of a file, read-only. A row is the offset, 16 bytes in hex (8 + 8) and the
-// same bytes as ASCII ('.' for the rest); narrow views show 8 bytes a row. Binary files open here; any file can,
-// with 以十六进制打开 (editor.openAsHex), in a tab of its own.
+// Hex view (DocKind::Hex): the bytes of a file. A row is the offset, 16 bytes in hex (8 + 8) and the same bytes
+// as ASCII ('.' for the rest); narrow views show 8 bytes a row. Binary files open here; any file can, with
+// 以十六进制打开 (editor.openAsHex), in a tab of its own.
 // The file is never read whole: the rows on screen are read in 64 KB blocks (a small cache, the file opened only
 // while reading, shared for writing and deleting), so a 4 GB file opens at once and other programs can keep
 // writing it. When it changes on disk the view re-reads it, keeping the scroll position and the selection.
 // Bytes are selected with the mouse (click, Shift+click, drag) and the keys (arrows, PageUp/PageDown, Home/End,
 // with Ctrl: the whole file, with Shift: extend); Ctrl+C copies them as hex text ("4D 5A 90 00"), Ctrl+G goes to
 // an offset ("0x1F40", "1F40h", "8000"). The status bar shows the offset, the selection and the byte's value.
+// Editing overwrites bytes, never inserts or deletes: hex digits in the hex column (two a byte, the caret moves on
+// after the second) or characters in the text column (Tab switches); changed bytes are coloured, Ctrl+Z / Ctrl+Y
+// undo and redo (a byte a step). The changes live in the document (Doc::hexEdits), not in the file, until Ctrl+S
+// writes just the changed bytes in place (a 4 GB file is never read or copied): first asking 覆盖 / 取消 if the file
+// changed on disk since, and keeping the file's content in local history when it is a text file within its size
+// limit. Read-only files refuse edits.
 #pragma once
 #include "doc.h"
 #include "pane.h"
@@ -19,6 +25,9 @@ void InitDoc(Doc* d, bool binary);       // makes d (path set) a Hex doc: kind, 
 void OpenAsHex(const wstring& path);     // a hex tab for the file (the open one if there is)
 // "0x1F40", "1F40h", "$1F40", "1f40" (hex digits with a letter) or "8000" (decimal); false: not an offset
 bool ParseOffset(const wstring& text, uint64_t& off);
+// Ctrl+S on a Hex doc: writes the changed bytes in place. True: saved (or nothing to save); false: not saved
+// (cancelled, or failed and said why).
+bool Save(Doc* d);
 }  // namespace hexview
 
 class HexView : public Pane {
@@ -38,8 +47,10 @@ class HexView : public Pane {
   void RestoreView(uint64_t top, uint64_t caret, uint64_t anchor);
   void StatusItems(std::vector<StatusItem>& out);
   // test hook (view editor hex.<op>): state | goto <off> | select <a> <b> | scroll <rows> | key <name> |
-  // row <n> | copytext | click <x> <y> [shift] | status | reload
+  // row <n> | copytext | click <x> <y> [shift] | status | reload | col hex|text | type <chars> (as typed) |
+  // undo | redo | value <off> (the byte as shown, "-" unreadable)
   wstring Remote(const wstring& op, const wstring& arg);
+  void Undo(bool redo);
   std::function<void()> onState;  // caret / selection / size changed
   std::function<void()> onFocus;
 
@@ -51,6 +62,7 @@ class HexView : public Pane {
   void MouseUp(float x, float y, int b, unsigned mods) override;
   void Wheel(float n, bool horizontal, unsigned mods) override;
   bool KeyDown(UINT vk, unsigned mods) override;
+  void Char(wchar_t ch) override;
   void FocusChanged(bool f) override;
   HCURSOR CursorAt(float x, float y) override;
 
@@ -62,6 +74,8 @@ class HexView : public Pane {
   uint64_t top_ = 0;   // offset of the first row shown (a multiple of bpr_)
   uint64_t caret_ = 0, anchor_ = 0;
   bool selecting_ = false;
+  bool text_ = false;  // typing goes to the text column (else the hex column)
+  int nibble_ = 0;     // hex column: 1 after the caret byte's high digit was typed
   ScrollBar vbar_;
   ComPtr<IDWriteTextFormat> fmt_;
   float fontSize_ = 14, rowH_ = 19, charW_ = 8;
@@ -75,7 +89,13 @@ class HexView : public Pane {
   uint64_t clock_ = 0;
 
   void Load(uint64_t from, uint64_t to);  // the blocks covering [from, to)
-  int ByteAt(uint64_t off);               // -1: not read / unreadable
+  int ByteAt(uint64_t off);               // -1: not read / unreadable (the file's byte: Value adds the edits)
+  int Value(uint64_t off);                // the byte as shown: typed over, or the file's (loaded if need be)
+  bool Edited(uint64_t off) const;        // typed over, not saved
+  bool CanEdit();                         // false: said why (read-only file, unreadable, empty)
+  void Put(uint64_t off, uint8_t v, bool joinNibble);  // types v over the byte at off (an undo step)
+  void Apply(uint64_t off, uint8_t v);    // the byte at off shows v from now on (the document's edits)
+  void Edit(uint64_t off);                // after an edit: changed flag, the other views, the caret
   bool ReadRange(uint64_t off, size_t n, string& out, wstring* err) const;  // straight from the file
   // geometry (DIPs)
   int Digits() const;  // offset digits: 8, more for files over 4 GB

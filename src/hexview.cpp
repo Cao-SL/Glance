@@ -3,6 +3,7 @@
 #include "chrome.h"
 #include "editor.h"
 #include "languages.h"
+#include "localhistory.h"
 #include "quickpick.h"
 #include "textio.h"
 #include "workbench.h"
@@ -34,6 +35,67 @@ EditorGroup* GroupOf(const HexView* v) {
   for (int i = 0; i < g_wb->GroupCount(); i++)
     if (g_wb->Group(i)->hex.get() == v) return g_wb->Group(i);
   return nullptr;
+}
+
+// the views showing d (a document can be in several groups)
+template <class F>
+void ForViews(Doc* d, F f) {
+  for (int i = 0; i < g_wb->GroupCount(); i++)
+    if (g_wb->Group(i)->hex->Current() == d) f(g_wb->Group(i)->hex.get());
+}
+
+bool ReadOnlyFile(const wstring& path) {
+  DWORD a = GetFileAttributesW(path.c_str());
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY);
+}
+}  // namespace
+
+// The bytes typed over and not saved: their file values and the new ones (a byte typed back to its file value is
+// dropped, so the document is unchanged again), and undo steps as values (they stay valid across saves).
+namespace hexview {
+struct Edits {
+  struct Byte {
+    uint8_t file, now;
+  };
+  std::map<uint64_t, Byte> bytes;
+  struct Step {
+    uint64_t off;
+    uint8_t before, after;
+  };
+  std::vector<Step> undo, redo;
+  uint64_t openNibble = UINT64_MAX;  // the byte whose high digit was typed last: its low digit joins that step
+};
+}  // namespace hexview
+
+namespace {
+hexview::Edits& EditsOf(Doc* d) {
+  if (!d->hexEdits) d->hexEdits = std::make_shared<hexview::Edits>();
+  return *d->hexEdits;
+}
+
+// The document's changed flag follows its edits (shown in its tab, asked about on close).
+void SyncDirty(Doc* d) {
+  bool dirty = d->hexEdits && !d->hexEdits->bytes.empty();
+  if (!dirty) d->diskConflict = false;  // (nothing of ours left to overwrite the disk's version with)
+  if (dirty == d->dirty) return;
+  d->dirty = dirty;
+  g_wb->DocChanged(d);
+}
+
+// 覆盖 / 取消 (IDOK / IDCANCEL relabelled; 取消 is the default)
+HHOOK g_askHook = nullptr;
+LRESULT CALLBACK AskHook(int code, WPARAM wp, LPARAM lp) {
+  if (code == HCBT_ACTIVATE) {
+    wchar_t cls[16] = {};
+    GetClassNameW((HWND)wp, cls, 16);
+    if (!wcscmp(cls, L"#32770")) {
+      SetDlgItemTextW((HWND)wp, IDOK, L"覆盖(&O)");
+      SetDlgItemTextW((HWND)wp, IDCANCEL, L"取消");
+      UnhookWindowsHookEx(g_askHook);
+      g_askHook = nullptr;
+    }
+  }
+  return CallNextHookEx(nullptr, code, wp, lp);
 }
 }  // namespace
 
@@ -97,6 +159,78 @@ bool ParseOffset(const wstring& in, uint64_t& off) {
   off = v;
   return true;
 }
+
+bool Save(Doc* d) {
+  if (!d || d->kind != DocKind::Hex || d->path.empty()) return false;
+  if (!d->hexEdits || d->hexEdits->bytes.empty()) return true;
+  DocPtr keep = g_wb->Share(d);
+  if (!keep) return false;
+  wstring path = d->path;
+  uint64_t t = FileTime(path);
+  if (!t) return g_wb->Notify(L"无法保存: 文件已不存在: " + path, 2), false;
+  // changed on disk since it was read (or since the watcher said so): the other version is overwritten only if asked
+  if (d->diskConflict || d->DiskDiffers(t)) {
+    if (d->diskAsking) return false;  // (a question about this file is open already)
+    d->diskAsking = true;
+    g_askHook = SetWindowsHookExW(WH_CBT, AskHook, nullptr, GetCurrentThreadId());
+    int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改。\n\n覆盖: 把你修改的 " +
+                          FormatCount(d->hexEdits->bytes.size()) + L" 个字节写入磁盘上的文件（其余字节保持磁盘上现在的内容）\n"
+                          L"取消: 这次不保存，修改仍保留",
+                      MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+    if (g_askHook) UnhookWindowsHookEx(g_askHook), g_askHook = nullptr;
+    d->diskAsking = false;
+    d->diskRecheck = false;
+    auto& docs = g_wb->Docs();
+    if (std::find(docs.begin(), docs.end(), keep) == docs.end()) return false;  // closed meanwhile
+    if (r != IDOK) {
+      d->diskConflict = true;  // (the next Ctrl+S asks again)
+      return false;
+    }
+    if (!d->hexEdits || d->hexEdits->bytes.empty()) return true;
+  }
+  Edits& e = *d->hexEdits;
+  if (e.bytes.rbegin()->first >= FileSize(path))
+    return g_wb->Notify(L"无法保存: 文件已被其他程序截短，有修改的字节已在文件末尾之后。", 2), false;
+  if (ReadOnlyFile(path)) return g_wb->Notify(L"无法保存: “" + d->title + L"” 是只读文件。", 2), false;
+  // what the file holds now, into local history (a text file within its size limit; nothing is read otherwise)
+  lhist::Keep(path, "precopy");
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return g_wb->Notify(L"无法写入文件: " + LastErrorText(), 2), false;
+  // in place, a write per run of adjacent changed bytes: the rest of the file is never read or copied
+  bool ok = true;
+  wstring err;
+  string run;
+  uint64_t runAt = 0;
+  auto flush = [&] {
+    if (run.empty() || !ok) return;
+    OVERLAPPED ov{};
+    ov.Offset = (DWORD)runAt;
+    ov.OffsetHigh = (DWORD)(runAt >> 32);
+    DWORD put = 0;
+    if (!WriteFile(h, run.data(), (DWORD)run.size(), &put, &ov) || put != run.size()) ok = false, err = LastErrorText();
+    run.clear();
+  };
+  for (auto& [off, b] : e.bytes) {
+    if (!run.empty() && (off != runAt + run.size() || run.size() >= (1u << 20))) flush();
+    if (run.empty()) runAt = off;
+    run += (char)b.now;
+  }
+  flush();
+  CloseHandle(h);
+  if (!ok) return g_wb->Notify(L"保存失败: " + err, 2), false;  // (the changes stay: writing them again is harmless)
+  size_t n = e.bytes.size();
+  e.bytes.clear();
+  e.openNibble = UINT64_MAX;
+  d->mtime = FileTime(path);
+  d->size = FileSize(path);
+  d->diskConflict = false;
+  SyncDirty(d);
+  ForViews(d, [](HexView* v) { v->Reload(); });  // (their cached blocks hold the old bytes)
+  lhist::Saved(path);
+  g_wb->Notify(L"已保存 " + FormatCount(n) + L" 个字节的修改: " + path);
+  return true;
+}
 }  // namespace hexview
 
 // ---------------------------------------------------------------- view
@@ -110,6 +244,7 @@ void HexView::SetDoc(DocPtr d) {
   size_ = doc_ ? FileSize(doc_->path) : 0;
   top_ = caret_ = anchor_ = 0;
   selecting_ = false;
+  nibble_ = 0;
   if (!fmt_) ApplyZoom(g_wb->editorZoom);
   Relayout();
   Changed();
@@ -191,6 +326,7 @@ void HexView::Changed() {
 }
 
 void HexView::MoveCaret(uint64_t off, bool extend) {
+  nibble_ = 0;
   off = size_ ? std::min(off, size_ - 1) : 0;
   caret_ = off;
   if (!extend) anchor_ = off;
@@ -202,6 +338,7 @@ void HexView::GotoOffset(uint64_t off) {
   if (!doc_ || !size_) return;
   off = std::min(off, size_ - 1);
   caret_ = anchor_ = off;
+  nibble_ = 0;
   uint64_t row = off / bpr_, topRow = top_ / bpr_, vis = (uint64_t)VisibleRows();
   if (row < topRow || row >= topRow + vis) top_ = (row > vis / 2 ? row - vis / 2 : 0) * bpr_;  // centered
   ClampTop();
@@ -301,7 +438,123 @@ bool HexView::ReadRange(uint64_t off, size_t n, string& out, wstring* err) const
   }
   CloseHandle(h);
   out.resize(done);
+  if (doc_->hexEdits)  // the bytes as shown: typed over
+    for (auto it = doc_->hexEdits->bytes.lower_bound(off); it != doc_->hexEdits->bytes.end() && it->first < off + done; ++it)
+      out[(size_t)(it->first - off)] = (char)it->second.now;
   return ok;
+}
+
+// ---------------------------------------------------------------- editing
+int HexView::Value(uint64_t off) {
+  if (doc_ && doc_->hexEdits) {
+    auto& b = doc_->hexEdits->bytes;
+    if (auto it = b.find(off); it != b.end()) return it->second.now;
+  }
+  if (off >= size_) return -1;
+  Load(off, off + 1);
+  return ByteAt(off);
+}
+
+bool HexView::Edited(uint64_t off) const { return doc_ && doc_->hexEdits && doc_->hexEdits->bytes.count(off); }
+
+bool HexView::CanEdit() {
+  if (!doc_ || !size_) return false;
+  if (doc_->deleted || !IsFile(doc_->path)) return g_wb->Notify(L"文件已不存在，不能修改。", 1), false;
+  if (ReadOnlyFile(doc_->path)) return g_wb->Notify(L"“" + doc_->title + L"” 是只读文件，不能修改。", 1), false;
+  if (!doc_->dirty) {  // (the first change: a read-only volume, e.g. a CD, refuses too)
+    wchar_t vol[MAX_PATH] = {};
+    DWORD flags = 0;
+    if (GetVolumePathNameW(doc_->path.c_str(), vol, MAX_PATH) &&
+        GetVolumeInformationW(vol, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) && (flags & FILE_READ_ONLY_VOLUME))
+      return g_wb->Notify(L"“" + doc_->title + L"” 在只读的磁盘上，不能修改。", 1), false;
+  }
+  if (Value(caret_) < 0) return g_wb->Notify(L"无法读取光标处的字节，不能修改。", 1), false;
+  return true;
+}
+
+void HexView::Apply(uint64_t off, uint8_t v) {
+  auto& e = EditsOf(doc_.get());
+  if (auto it = e.bytes.find(off); it != e.bytes.end()) {
+    if (v == it->second.file) e.bytes.erase(it);  // typed back to what the file has
+    else it->second.now = v;
+    return;
+  }
+  if (off >= size_) return;
+  Load(off, off + 1);
+  int f = ByteAt(off);
+  if (f >= 0 && f != v) e.bytes[off] = {(uint8_t)f, v};
+}
+
+void HexView::Put(uint64_t off, uint8_t v, bool joinNibble) {
+  int before = Value(off);
+  if (before < 0) return;
+  auto& e = EditsOf(doc_.get());
+  if (joinNibble && e.openNibble == off && !e.undo.empty() && e.undo.back().off == off) e.undo.back().after = v;
+  else e.undo.push_back({off, (uint8_t)before, v});
+  e.redo.clear();
+  Apply(off, v);
+}
+
+void HexView::Edit(uint64_t off) {
+  Doc* d = doc_.get();
+  SyncDirty(d);
+  ForViews(d, [this](HexView* v) {
+    if (v != this) v->Invalidate();
+  });
+  caret_ = anchor_ = std::min(off, size_ ? size_ - 1 : 0);
+  EnsureVisible(caret_);
+  Changed();
+}
+
+void HexView::Undo(bool redo) {
+  if (!doc_ || !doc_->hexEdits) return;
+  auto& e = *doc_->hexEdits;
+  auto& from = redo ? e.redo : e.undo;
+  auto& to = redo ? e.undo : e.redo;
+  if (from.empty()) return;
+  auto s = from.back();
+  from.pop_back();
+  to.push_back(s);
+  e.openNibble = UINT64_MAX;
+  nibble_ = 0;
+  Apply(s.off, redo ? s.after : s.before);
+  Edit(s.off);
+}
+
+void HexView::Char(wchar_t ch) {
+  if (!doc_ || !size_ || ch < 0x20 || ch == 0x7F) return;
+  int digit = ch >= L'0' && ch <= L'9' ? ch - L'0' : ch >= L'a' && ch <= L'f' ? ch - L'a' + 10
+            : ch >= L'A' && ch <= L'F' ? ch - L'A' + 10 : -1;
+  if (text_ && ch > 0x7E)
+    return g_wb->Notify(L"文本列只能输入 ASCII 字符；其他字节请在十六进制列输入 (Tab 切换)。", 1);
+  if (!text_ && digit < 0) {
+    if (ch != L' ') g_wb->Notify(L"十六进制列只能输入 0–9、A–F；按 Tab 切换到文本列。", 1);
+    return;
+  }
+  if (anchor_ != caret_) {  // typing over a selection starts at its first byte
+    caret_ = anchor_ = std::min(anchor_, caret_);
+    nibble_ = 0;
+  }
+  if (!CanEdit()) return;
+  auto& e = EditsOf(doc_.get());
+  uint64_t at = caret_, next = caret_ + 1 < size_ ? caret_ + 1 : caret_;
+  if (text_) {
+    Put(at, (uint8_t)ch, false);
+    e.openNibble = UINT64_MAX;
+    return Edit(next);
+  }
+  int v = Value(at);
+  if (nibble_ == 0) {
+    Put(at, (uint8_t)((digit << 4) | (v & 0x0F)), false);
+    e.openNibble = at;
+    Edit(at);
+    nibble_ = 1;
+    return Invalidate();
+  }
+  Put(at, (uint8_t)((v & 0xF0) | digit), true);
+  e.openNibble = UINT64_MAX;
+  nibble_ = 0;
+  Edit(next);
 }
 
 wstring HexView::SelectionHex() {
@@ -370,6 +623,8 @@ void HexView::Paint(Canvas& c) {
   Load(top_, top_ + (uint64_t)(vis + 1) * bpr_);
   uint64_t lo = std::min(anchor_, caret_), hi = std::max(anchor_, caret_);
   bool focus = HasFocus();
+  const hexview::Edits* edits = doc_->hexEdits && !doc_->hexEdits->bytes.empty() ? doc_->hexEdits.get() : nullptr;
+  D2D1_COLOR_F modCol = t.gitModified;
   for (int r = 0; r <= vis; r++) {
     uint64_t off = top_ + (uint64_t)r * bpr_;
     if (off >= size_) break;
@@ -384,13 +639,24 @@ void HexView::Paint(Canvas& c) {
       c.Fill(xa, y, xb - xa, rh, sc);
       c.Fill(XAsc() + a * cw, y, (b - a + 1) * cw, rh, sc);
     }
-    // zero bytes and non-printable characters muted: drawn as separate strings (the font is monospaced)
+    // zero bytes and non-printable characters muted, bytes typed over (not saved) coloured: drawn as separate
+    // strings (the font is monospaced)
     wstring hexMain(bpr_ * 3 + 1, L' '), hexZero(bpr_ * 3 + 1, L' '), ascMain(bpr_, L' '), ascDots(bpr_, L' ');
-    bool anyMain = false, anyZero = false, anyText = false, anyDots = false;
+    wstring hexMod(bpr_ * 3 + 1, L' '), ascMod(bpr_, L' ');
+    bool anyMain = false, anyZero = false, anyText = false, anyDots = false, anyMod = false;
+    auto edit = edits ? edits->bytes.lower_bound(off) : std::map<uint64_t, hexview::Edits::Byte>::const_iterator{};
     for (int i = 0; i < n; i++) {
       int v = ByteAt(off + i);
       int p = 3 * i + (bpr_ == 16 && i >= 8 ? 1 : 0);
-      if (v < 0) {
+      if (edits && edit != edits->bytes.end() && edit->first == off + i) {
+        v = (edit++)->second.now;
+        hexMod[p] = kHexDigits[v >> 4];
+        hexMod[p + 1] = kHexDigits[v & 15];
+        ascMod[i] = Printable(v) ? (wchar_t)v : L'.';
+        anyMod = true;
+        c.Fill(HexX(i) - cw * 0.25f, y + 2, cw * 2.5f, rh - 4, Alpha(modCol, t.dark ? 0.2f : 0.13f));
+        c.Fill(XAsc() + i * cw, y + 2, cw, rh - 4, Alpha(modCol, t.dark ? 0.2f : 0.13f));
+      } else if (v < 0) {
         hexZero[p] = hexZero[p + 1] = L'?';
         ascDots[i] = L'?';
         anyZero = anyDots = true;
@@ -413,11 +679,16 @@ void HexView::Paint(Canvas& c) {
     if (anyZero) c.Text(hexZero, XHex(), y, hexW, rh, zero, fmt_.Get());
     if (anyText) c.Text(ascMain, XAsc(), y, ascW, rh, fg, fmt_.Get());
     if (anyDots) c.Text(ascDots, XAsc(), y, ascW, rh, muted, fmt_.Get());
-    if (caretRow) {  // the caret: a box around the byte in both columns
+    if (anyMod) {
+      c.Text(hexMod, XHex(), y, hexW, rh, modCol, fmt_.Get());
+      c.Text(ascMod, XAsc(), y, ascW, rh, modCol, fmt_.Get());
+    }
+    if (caretRow) {  // the caret: a box around the byte in both columns, the one typed into stronger
       int i = (int)(caret_ - off);
       D2D1_COLOR_F cc = focus ? Hex(t.edCaret) : Alpha(muted, 0.8f);
-      c.Stroke(HexX(i) - cw * 0.35f, y + 1.5f, cw * 2.7f, rh - 3, cc, 1.2f);
-      c.Stroke(XAsc() + i * cw - 0.5f, y + 1.5f, cw + 1, rh - 3, Alpha(cc, 0.7f), 1.f);
+      c.Stroke(HexX(i) - cw * 0.35f, y + 1.5f, cw * 2.7f, rh - 3, text_ ? Alpha(cc, 0.55f) : cc, text_ ? 1.f : 1.2f);
+      c.Stroke(XAsc() + i * cw - 0.5f, y + 1.5f, cw + 1, rh - 3, text_ ? cc : Alpha(cc, 0.55f), text_ ? 1.2f : 1.f);
+      if (focus && !text_) c.Fill(HexX(i) + nibble_ * cw, y + rh - 4, cw, 1.5f, cc);  // the digit typed next
     }
   }
   if (!readError_.empty()) {
@@ -440,7 +711,7 @@ wstring HexView::RowText(uint64_t row) {
   int n = (int)std::min<uint64_t>(bpr_, size_ - off);
   wstring hex(bpr_ * 3 + (bpr_ == 16 ? 1 : 0) - 1, L' '), asc;
   for (int i = 0; i < n; i++) {
-    int v = ByteAt(off + i);
+    int v = Value(off + i);  // (as shown: typed over)
     int p = 3 * i + (bpr_ == 16 && i >= 8 ? 1 : 0);
     hex[p] = v < 0 ? L'?' : kHexDigits[v >> 4];
     hex[p + 1] = v < 0 ? L'?' : kHexDigits[v & 15];
@@ -493,6 +764,7 @@ void HexView::MouseDown(float x, float y, int b, unsigned mods, bool) {
     return;
   }
   if (b != 0 || !HitTest(x, y, off)) return;
+  text_ = x >= XAsc() - 1.5f * charW_;  // (the column clicked in gets what is typed)
   MoveCaret(off, (mods & MOD_SHIFT_) != 0);
   selecting_ = true;
   Capture(true);
@@ -551,6 +823,14 @@ bool HexView::KeyDown(UINT vk, unsigned mods) {
   if (mods & MOD_ALT_) return false;
   if (ctrl && !shift && (vk == 'C' || vk == VK_INSERT)) return Copy(false), true;
   if (ctrl && !shift && vk == 'A') return SelectAll(), true;
+  if (ctrl && !shift && vk == 'Z') return Undo(false), true;
+  if (ctrl && (vk == 'Y' || (shift && vk == 'Z'))) return Undo(true), true;
+  if (vk == VK_TAB && !ctrl) {  // typing goes to the other column
+    text_ = !text_;
+    nibble_ = 0;
+    Changed();
+    return true;
+  }
   if (!size_) return false;
   uint64_t c = caret_, last = size_ - 1, bpr = (uint64_t)bpr_;
   uint64_t page = (uint64_t)std::max(1, VisibleRows() - 1) * bpr;
@@ -599,6 +879,11 @@ void HexView::ShowMenu() {
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING | any, 3, L"全选\tCtrl+A");
   AppendMenuW(m, MF_STRING | any, 4, L"转到偏移量...\tCtrl+G");
+  auto* e = doc_ ? doc_->hexEdits.get() : nullptr;
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING | (e && !e->undo.empty() ? 0 : MF_GRAYED), 6, L"撤销修改\tCtrl+Z");
+  AppendMenuW(m, MF_STRING | (e && !e->redo.empty() ? 0 : MF_GRAYED), 7, L"重做修改\tCtrl+Y");
+  AppendMenuW(m, MF_STRING | (size_ ? 0 : MF_GRAYED), 8, text_ ? L"在十六进制列输入\tTab" : L"在文本列输入\tTab");
   if (doc_ && !doc_->binary) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 5, L"在文本编辑器中打开");
@@ -612,6 +897,13 @@ void HexView::ShowMenu() {
     case 2: Copy(true); break;
     case 3: SelectAll(); break;
     case 4: PromptGoto(); break;
+    case 6: Undo(false); break;
+    case 7: Undo(true); break;
+    case 8:
+      text_ = !text_;
+      nibble_ = 0;
+      Changed();
+      break;
     case 5:
       if (doc_) g_wb->OpenFile(doc_->path);
       break;
@@ -654,19 +946,34 @@ void HexView::StatusItems(std::vector<StatusItem>& out) {
     out.push_back(sel);
   }
   if (size_) {
-    Load(caret_, caret_ + 1);
-    int v = ByteAt(caret_);
+    int v = Value(caret_);
     if (v >= 0) {
       StatusItem val;
       val.text = Format(L"0x%02X · %d", v, v) + (Printable(v) ? Format(L" · '%c'", (wchar_t)v) : L"");
-      val.tip = L"光标处字节的值 (十六进制 · 十进制 · 字符)";
+      val.tip = Edited(caret_) ? L"光标处字节的值 (十六进制 · 十进制 · 字符) · 已修改，未保存"
+                               : L"光标处字节的值 (十六进制 · 十进制 · 字符)";
       out.push_back(val);
     }
   }
   if (!size_) return;  // ("空文件" says it)
+  if (doc_->hexEdits && !doc_->hexEdits->bytes.empty()) {
+    StatusItem mod;
+    mod.text = L"已修改 " + FormatCount(doc_->hexEdits->bytes.size()) + L" 字节";
+    mod.tip = L"未保存 · Ctrl+S 保存 (只写入修改的字节) · Ctrl+Z 撤销";
+    out.push_back(mod);
+  }
+  StatusItem col;
+  col.text = text_ ? L"改写 · 文本列" : L"改写 · 十六进制列";
+  col.tip = L"输入会改写光标处的字节 (不插入、不删除)。点击或按 Tab 切换到" + wstring(text_ ? L"十六进制列" : L"文本列");
+  col.onClick = [this] {
+    text_ = !text_;
+    nibble_ = 0;
+    Changed();
+  };
+  out.push_back(col);
   StatusItem sz;
   sz.text = FormatSize(size_);
-  sz.tip = L"文件大小: " + FormatCount(size_) + L" 字节 · 十六进制查看 (只读)";
+  sz.tip = L"文件大小: " + FormatCount(size_) + L" 字节";
   out.push_back(sz);
 }
 
@@ -680,7 +987,11 @@ wstring HexView::Remote(const wstring& op, const wstring& arg) {
                   (unsigned long long)size_, bpr_, (unsigned long long)top_, (unsigned long long)caret_,
                   (unsigned long long)anchor_, (unsigned long long)(size_ ? hi - lo + 1 : 0), Digits(),
                   (unsigned long long)Rows(), VisibleRows(), (int)cache_.size(), charW_, rowH_, XHex(), XAsc(), W(),
-                  (int)HasFocus(), readError_.c_str());
+                  (int)HasFocus(), readError_.c_str()) +
+           Format(L" col=%s nibble=%d dirty=%d edits=%zu undo=%zu redo=%zu conflict=%d", text_ ? L"text" : L"hex", nibble_,
+                  (int)doc_->dirty, doc_->hexEdits ? doc_->hexEdits->bytes.size() : 0,
+                  doc_->hexEdits ? doc_->hexEdits->undo.size() : 0, doc_->hexEdits ? doc_->hexEdits->redo.size() : 0,
+                  (int)doc_->diskConflict);
   }
   if (op == L"goto") {
     uint64_t off;
@@ -714,7 +1025,7 @@ wstring HexView::Remote(const wstring& op, const wstring& arg) {
       UINT vk;
     } keys[] = {{L"left", VK_LEFT}, {L"right", VK_RIGHT}, {L"up", VK_UP},       {L"down", VK_DOWN},
                 {L"pageup", VK_PRIOR}, {L"pagedown", VK_NEXT}, {L"home", VK_HOME}, {L"end", VK_END},
-                {L"escape", VK_ESCAPE}, {L"a", 'A'}};
+                {L"escape", VK_ESCAPE}, {L"a", 'A'}, {L"tab", VK_TAB}, {L"z", 'Z'}, {L"y", 'Y'}};
     for (auto& e : keys)
       if (k == e.name) return KeyDown(e.vk, mods) ? L"ok" : L"ok (not handled)";
     return L"error: unknown key";
@@ -737,6 +1048,23 @@ wstring HexView::Remote(const wstring& op, const wstring& arg) {
     return s;
   }
   if (op == L"reload") return Reload(), L"ok";
+  if (op == L"col") {
+    text_ = arg == L"text";
+    nibble_ = 0;
+    Changed();
+    return L"ok";
+  }
+  if (op == L"type") {  // each character as typed (WM_CHAR)
+    for (wchar_t ch : arg) Char(ch);
+    return L"ok";
+  }
+  if (op == L"undo" || op == L"redo") return Undo(op == L"redo"), L"ok";
+  if (op == L"value") {
+    uint64_t off;
+    if (!hexview::ParseOffset(arg, off)) return L"error: bad offset";
+    int v = Value(off);
+    return v < 0 ? L"-" : Format(L"%02X%s", v, Edited(off) ? L" edited" : L"");
+  }
   if (op == L"prompt") {  // prompt [text]: opens 转到偏移量 and types text into it (then: key enter)
     PromptGoto();
     if (!arg.empty())

@@ -37,6 +37,45 @@ void DrainUIQueue() {
 
 uint64_t NowMs() { return GetTickCount64(); }
 
+bool RunSoon(std::function<void()> work, std::function<void()> done, DWORD waitMs) {
+  struct S {
+    std::function<void()> work, done;
+    HANDLE ev = nullptr;
+    std::atomic<int> state{0};  // 0 running, 1 finished while the caller waits, 2 the caller gave up waiting
+    ~S() {
+      if (ev) CloseHandle(ev);
+    }
+  };
+  auto s = std::make_shared<S>();
+  s->work = std::move(work);
+  s->done = std::move(done);
+  s->ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!s->ev) {  // (out of handles: as it was, right here)
+    s->work();
+    s->done();
+    return false;
+  }
+  std::thread([s] {
+    s->work();
+    int running = 0;
+    if (s->state.compare_exchange_strong(running, 1)) SetEvent(s->ev);
+    else RunOnUI([s] { s->done(); });
+  }).detach();
+  if (WaitForSingleObject(s->ev, waitMs) != WAIT_OBJECT_0) {
+    int running = 0;
+    if (s->state.compare_exchange_strong(running, 2)) return true;  // the worker posts `done` when it ends
+    WaitForSingleObject(s->ev, INFINITE);  // (it finished this very moment)
+  }
+  s->done();
+  return false;
+}
+
+std::optional<bool> IsDirWithin(const wstring& p, DWORD waitMs) {
+  auto r = std::make_shared<std::atomic<int>>(-1);
+  if (RunSoon([p, r] { *r = IsDir(p) ? 1 : 0; }, [] {}, waitMs)) return std::nullopt;
+  return *r == 1;
+}
+
 // ---------------------------------------------------------------- strings
 wstring Widen(std::string_view s, UINT cp) {
   if (s.empty()) return {};
@@ -163,6 +202,19 @@ bool IsDir(const wstring& p) {
 bool IsFile(const wstring& p) {
   DWORD a = GetFileAttributesW(p.c_str());
   return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool IsNetworkPath(const wstring& p) {
+  std::wstring_view v = p;
+  if (v.size() >= 4 && v[0] == L'\\' && v[1] == L'\\' && (v[2] == L'?' || v[2] == L'.') && v[3] == L'\\') {
+    v.remove_prefix(4);  // \\?\C:\..., \\?\UNC\server\share
+    if (IStarts(v, L"UNC\\")) return true;
+  } else if (v.size() >= 2 && v[0] == L'\\' && v[1] == L'\\') {
+    return true;
+  }
+  if (v.size() < 2 || v[1] != L':') return false;
+  wchar_t root[4] = {v[0], L':', L'\\', 0};
+  return GetDriveTypeW(root) == DRIVE_REMOTE;  // (from the drive map: no I/O)
 }
 
 wstring FullPath(const wstring& p) {

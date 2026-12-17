@@ -9,6 +9,7 @@
 #include "editor.h"
 #include "files.h"
 #include "linediff.h"
+#include "netio.h"
 #include "popuplist.h"
 #include "proc.h"
 #include "settings.h"
@@ -1214,18 +1215,53 @@ bool FindVersion(const wstring& path, uint64_t time, Version& v, Version* prev =
   return false;
 }
 
+// The file's disk work for a command run on the UI thread: on a network path on a worker (done comes when it is
+// done; true: not within 150 ms, said in the status bar), else right here.
+bool OffUI(const wstring& path, std::function<void()> work, std::function<void()> done) {
+  if (!IsNetworkPath(path)) {
+    work();
+    done();
+    return false;
+  }
+  bool late = RunSoon([path, work = std::move(work)] {
+    netio::TestDelay(path);
+    work();
+  }, std::move(done), 150);
+  if (late && g_wb) g_wb->Notify(L"正在读取网络位置上的 " + PathName(path) + L"…");
+  return late;
+}
+
+void CompareCurrentWith(const wstring& path, const Version& v, const string& left, const string& right, bool gone);
+
 void CompareCurrent(const wstring path, const Version v) {  // (copies: a modal dialog may run remote calls that change `shown`)
   string left;
   if (!VersionText(v, left)) return;
+  DocPtr d = g_wb->FindDoc(path);
+  if (d && d->kind == DocKind::Text && d->sdoc) return CompareCurrentWith(path, v, left, DocText(d.get()), false);
+  // the disk's: read off the UI thread for a file on a network path
+  struct R {
+    string text;
+    bool ok = false, gone = false;
+  };
+  auto r = std::make_shared<R>();
+  OffUI(path, [r, path] {
+    r->ok = CurrentText({}, path, r->text);
+    r->gone = r->ok && !IsFile(path);
+  }, [r, path, v, left] {
+    if (!r->ok) return g_wb->Notify(L"无法读取文件: " + path, 2);
+    CompareCurrentWith(path, v, left, r->text, r->gone);
+  });
+}
+
+void CompareCurrentWith(const wstring& path, const Version& v, const string& left, const string& right, bool gone) {
   DocPtr d = g_wb->FindDoc(path);
   std::weak_ptr<Doc> weak = d;
   auto load = [weak, path, left](string& l, string& r) {
     l = left;
     return CurrentText(weak, path, r);
   };
-  string l, r;
-  if (!load(l, r)) return g_wb->Notify(L"无法读取文件: " + path, 2);
-  bool gone = !d && !IsFile(path);
+  string l = left, r = right;
+  gone = gone && !d;
   bool sec = SharesMinute(path, v.time);
   wstring when = WhenText(v.time, sec) + L" · " + (v.src == "delete" ? L"删除前的内容" : SourceLabel(v.src));
   DocPtr c = g_wb->OpenCompare(PathName(path) + L" (" + ShortTime(v.time, sec) + L" ↔ 当前)", l, r, when,
@@ -1266,30 +1302,42 @@ void ComparePrevious(const wstring path, const Version v) {
 
 // Writes a deleted file back (after asking; never over a file that exists).
 void RestoreDeletedFile(const wstring path, const Version v) {
-  string raw;
-  if (!LoadBlob(v.blob, raw)) return g_wb->Notify(L"找不到这个版本的内容（可能已被清理）。", 2);
-  if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    g_wb->Notify(L"\"" + PathName(path) + L"\" 已存在，没有覆盖它。下面是该版本与当前文件的比较。", 1);
-    return CompareCurrent(path, v);
-  }
-  wstring q = L"恢复已删除的文件？\n\n" + path + L"\n\n将按 " + WhenText(v.time) + L" 记录的内容（" +
-              FormatSize(raw.size()) + L"）重新创建这个文件。";
-  if (g_wb->Ask(q, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
-  SHCreateDirectoryExW(nullptr, PathParent(path).c_str(), nullptr);
-  wstring tmp = UniqueTemp(path);
-  bool ok = WriteTemp(tmp, raw, true);
-  if (ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {  // (no replacing: never overwrites)
-    DWORD e = GetLastError();
-    DeleteFileW(tmp.c_str());
-    return g_wb->Notify(e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS
-                            ? L"\"" + PathName(path) + L"\" 刚刚被创建，没有覆盖它。"
-                            : L"无法创建 " + path + L": " + LastErrorText(e),
-                        2);
-  }
-  if (!ok) return g_wb->Notify(L"无法写入 " + path, 2);
-  Snapshot(path, raw, "restore");
-  g_wb->OpenFile(path);
-  g_wb->Notify(L"已恢复 " + ShownPath(path) + L"（" + WhenText(v.time) + L" 的内容）。");
+  auto raw = std::make_shared<string>();
+  if (!LoadBlob(v.blob, *raw)) return g_wb->Notify(L"找不到这个版本的内容（可能已被清理）。", 2);
+  auto exists = std::make_shared<bool>(false);
+  OffUI(path, [path, exists] { *exists = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }, [path, v, raw, exists] {
+    if (*exists) {
+      g_wb->Notify(L"\"" + PathName(path) + L"\" 已存在，没有覆盖它。下面是该版本与当前文件的比较。", 1);
+      return CompareCurrent(path, v);
+    }
+    wstring q = L"恢复已删除的文件？\n\n" + path + L"\n\n将按 " + WhenText(v.time) + L" 记录的内容（" +
+                FormatSize(raw->size()) + L"）重新创建这个文件。";
+    if (g_wb->Ask(q, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    struct W {
+      bool ok = false;
+      DWORD e = 0;
+    };
+    auto w = std::make_shared<W>();
+    OffUI(path, [path, raw, w] {
+      SHCreateDirectoryExW(nullptr, PathParent(path).c_str(), nullptr);
+      wstring tmp = UniqueTemp(path);
+      w->ok = WriteTemp(tmp, *raw, true);
+      if (w->ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {  // (no replacing: never overwrites)
+        w->e = GetLastError();
+        DeleteFileW(tmp.c_str());
+      }
+    }, [path, v, raw, w] {
+      if (w->e)
+        return g_wb->Notify(w->e == ERROR_ALREADY_EXISTS || w->e == ERROR_FILE_EXISTS
+                                ? L"\"" + PathName(path) + L"\" 刚刚被创建，没有覆盖它。"
+                                : L"无法创建 " + path + L": " + LastErrorText(w->e),
+                            2);
+      if (!w->ok) return g_wb->Notify(L"无法写入 " + path, 2);
+      Snapshot(path, *raw, "restore");
+      g_wb->OpenFile(path);
+      g_wb->Notify(L"已恢复 " + ShownPath(path) + L"（" + WhenText(v.time) + L" 的内容）。");
+    });
+  });
 }
 
 // The version's text into the open editor as one undoable edit (the tab becomes modified; its encoding and line
@@ -1297,7 +1345,8 @@ void RestoreDeletedFile(const wstring path, const Version v) {
 void ApplyToEditor(const DocPtr& d, const string& text, const Version& v, int tries = 0) {
   if (!d || !g_wb) return;
   if ((d->loading || !d->sdoc) && d->kind == DocKind::Text) {
-    if (tries > 200) return g_wb->Notify(L"文件仍在加载，未还原。", 1);
+    // (a file on a network path being opened: waited for as long as that takes; closed meanwhile: not restored)
+    if (tries > 200 && !netio::Opening(d.get())) return g_wb->Notify(L"文件仍在加载，未还原。", 1);
     std::weak_ptr<Doc> weak = d;
     std::thread([weak, text, v, tries] {
       Sleep(50);
@@ -1343,12 +1392,13 @@ void RestoreVersion(const wstring path, const Version v) {
   string text;
   if (!VersionText(v, text)) return;
   DocPtr d = g_wb->FindDoc(path);
-  if (!d) {
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return RestoreDeletedFile(path, v);
+  if (d) return ApplyToEditor(d, text, v);
+  auto exists = std::make_shared<bool>(false);
+  OffUI(path, [path, exists] { *exists = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }, [path, v, text, exists] {
+    if (!*exists) return RestoreDeletedFile(path, v);
     if (!g_wb->OpenFile(path)) return;
-    d = g_wb->FindDoc(path);
-  }
-  ApplyToEditor(d, text, v);
+    ApplyToEditor(g_wb->FindDoc(path), text, v);
+  });
 }
 
 // key "lh:<cur|prev>:<time>:<lower-case path>"
@@ -1413,6 +1463,8 @@ wstring ActivePath() {
   return d->path;
 }
 
+static void ShowTimelineWith(const wstring& path, const std::vector<Version>& vs, bool exists, const string& curId);
+
 void ShowTimeline(const wstring& path) {
   if (!g_wb) return;
   if (path.empty()) return g_wb->Notify(L"请先打开一个文件。");
@@ -1424,12 +1476,22 @@ void ShowTimeline(const wstring& path) {
                                : L"\"" + PathName(path) + L"\" 没有本地历史：只记录已打开的文件夹中的文件。");
   }
   std::reverse(vs.begin(), vs.end());
+  // which version the file holds now (read off the UI thread for a file on a network path)
+  struct Now {
+    bool exists = false;
+    string id;
+  };
+  auto now = std::make_shared<Now>();
+  OffUI(path, [path, now] {
+    string cur;
+    now->exists = IsFile(path);
+    if (now->exists && FileSize(path) <= (64u << 20) && ReadAll(path, cur, 64 << 20)) now->id = ContentId(cur);
+  }, [path, vs, now] { ShowTimelineWith(path, vs, now->exists, now->id); });
+}
+
+static void ShowTimelineWith(const wstring& path, const std::vector<Version>& vs, bool exists, const string& curId) {
   shown = {path, vs};
-  // which version the file holds now
-  string cur, curId;
-  bool exists = IsFile(path);
   DocPtr d = g_wb->FindDoc(path);
-  if (exists && FileSize(path) <= (64u << 20) && ReadAll(path, cur, 64 << 20)) curId = ContentId(cur);
   std::vector<PopupItem> items;
   for (size_t i = 0; i < vs.size(); i++) {
     const Version& v = vs[i];

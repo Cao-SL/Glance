@@ -105,6 +105,37 @@ class TextInput {
   static LRESULT CALLBACK SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref);
 };
 
+// A native single-line EDIT draws its line at the top of its client area, so in a box taller than the font's line
+// the text sits high. This gives the box a top non-client strip (from the font's metrics and the box's height, kept
+// up to date on resizes and font changes) that moves the line down until its visual centre is the box's centre.
+// border: a 1 px frame in the theme's input border colour (instead of WS_BORDER, which an EDIT draws inside its
+// client area, over the strip's line).
+void CentreEditLine(HWND edit, bool border = false);
+
+// The controls of a self-made modal dialog (the prompts), placed in DIPs: placed again, with fonts for the new
+// scale, when the dialog moves to a monitor with another DPI (call OnDpiChanged from its WM_DPICHANGED).
+struct DlgScale {
+  struct Item {
+    HWND h;
+    int x, y, w, hgt;  // DIPs
+    bool mono;         // 13 DIP Consolas (else the UI font)
+    int margin;        // an EDIT's left/right margins, DIPs (0: the control's default)
+  };
+  float dpi = 96;
+  std::vector<Item> items;
+  ~DlgScale();
+  int P(int v) const { return (int)(v * dpi / 96.f); }
+  HFONT Mono();
+  HWND Add(HWND h, int x, int y, int w, int hgt, bool mono = false, int margin = 0);  // places h now
+  void Place();                                                                       // all controls, for dpi
+  void OnDpiChanged(HWND dlg, WPARAM wp, LPARAM lp);
+
+ private:
+  HFONT mono_ = nullptr;
+  float monoDpi_ = 0;
+  void PlaceOne(const Item& it);
+};
+
 HFONT UiHFont(float dpi, int sizeDip = 13);
 // The DPI a window lays out for: its monitor's, or the value of --test-dpi=N (to check scaled layouts on a 96 DPI
 // screen; Scintilla keeps using the real DPI, so only the app's own drawing and metrics follow it).

@@ -161,8 +161,9 @@ void FindBar::Resized() {
   if (!find_) return;
   BarMetrics m(W());
   float inputX = m.inputX, inputW = m.inputW;
-  find_->Move(Px(inputX + 4), Px(9), Px(m.toggles ? inputW - 3 * 22 - 10 : inputW - 8), Px(18));
-  repl_->Move(Px(inputX + 4), Px(41), Px(m.replW - 8), Px(18));
+  // (each box fills its frame inside the border: TextInput centres the line in it)
+  find_->Move(Px(inputX + 4), Px(7), Px(m.toggles ? inputW - 3 * 22 - 10 : inputW - 8), Px(22));
+  repl_->Move(Px(inputX + 4), Px(39), Px(m.replW - 8), Px(22));
   LayoutButtons();
   Invalidate();
 }

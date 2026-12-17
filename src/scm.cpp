@@ -4564,6 +4564,7 @@ struct MsgPrompt {
   HWND edit = nullptr;
   wstring value;
   const std::vector<std::pair<wstring, wstring>>* presets = nullptr;
+  DlgScale scale;
 };
 constexpr int kPresetId = 300;
 
@@ -4575,6 +4576,9 @@ LRESULT CALLBACK MsgPromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return (LRESULT)InputBrush();
   }
   switch (m) {
+    case WM_DPICHANGED:
+      if (st) st->scale.OnDpiChanged(h, w, l);
+      return 0;
     case WM_COMMAND: {
       int id = LOWORD(w);
       if (st && (id == IDOK || id == IDCANCEL)) {
@@ -4641,55 +4645,48 @@ bool PromptMessage(const wstring& title, const wstring& label, wstring& value,
     reg = true;
   }
   HWND owner = g_wb->hwnd;
-  float dpi = g_wb->dpi, s = dpi / 96.f;
-  auto P = [s](int v) { return (int)(v * s); };
+  MsgPrompt st;
+  st.presets = &presets;
+  st.scale.dpi = g_wb->dpi;
+  auto P = [&](int v) { return st.scale.P(v); };
   int editY = presets.empty() ? 40 : 74, editH = 200, btnY = editY + editH + 14, total = btnY + 28 + 14;
   RECT wr;
   GetWindowRect(owner, &wr);
   RECT rc{0, 0, P(560), P(total)};
-  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, (UINT)dpi);
+  // (the frame is the monitor's: with --test-dpi only the contents follow the test scale)
+  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, GetDpiForWindow(owner));
   int w = rc.right - rc.left, h = rc.bottom - rc.top;
   int x = wr.left + (wr.right - wr.left - w) / 2, y = wr.top + P(100);
-  MsgPrompt st;
-  st.presets = &presets;
   HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"GlancePromptMsg", title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h,
                              owner, nullptr, g_hInst, nullptr);
   if (!dlg) return false;
   SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
   DarkTitle(dlg, g_theme.dark);
-  HFONT font = UiHFont(dpi);
-  std::vector<HWND> ctl;
-  ctl.push_back(CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, P(16), P(12), P(528), P(20),
-                                dlg, nullptr, g_hInst, nullptr));
+  auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+    return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, dlg, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+  };
+  st.scale.Add(make(L"STATIC", label.c_str(), SS_ENDELLIPSIS, 0), 16, 12, 528, 20);
   // (each as wide as its label needs)
-  int px = P(16);
+  int px = 16;
   HDC mdc = GetDC(dlg);
-  HGDIOBJ mold = SelectObject(mdc, font);
+  HGDIOBJ mold = SelectObject(mdc, UiHFont(96));
   for (size_t i = 0; i < presets.size(); i++) {
     SIZE sz{};
     GetTextExtentPoint32W(mdc, presets[i].first.c_str(), (int)presets[i].first.size(), &sz);
-    int bw = sz.cx + P(24);
-    ctl.push_back(CreateWindowExW(0, L"BUTTON", presets[i].first.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP, px, P(38), bw, P(26), dlg,
-                                  (HMENU)(INT_PTR)(kPresetId + i), g_hInst, nullptr));
-    px += bw + P(8);
+    int bw = sz.cx + 24;
+    st.scale.Add(make(L"BUTTON", presets[i].first.c_str(), WS_TABSTOP, kPresetId + (int)i), px, 38, bw, 26);
+    px += bw + 8;
   }
   SelectObject(mdc, mold);
   ReleaseDC(dlg, mdc);
-  st.edit = CreateWindowExW(0, L"EDIT", value.c_str(),
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-                            P(16), P(editY), P(528), P(editH), dlg, (HMENU)100, g_hInst, nullptr);
+  st.edit = make(L"EDIT", value.c_str(), WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 100);
   SendMessageW(st.edit, EM_SETLIMITTEXT, 1 << 20, 0);
-  ctl.push_back(st.edit);
-  ctl.push_back(CreateWindowExW(0, L"STATIC", L"Enter 换行，Ctrl+Enter 确定", WS_CHILD | WS_VISIBLE, P(16), P(btnY + 6), P(300),
-                                P(20), dlg, nullptr, g_hInst, nullptr));
-  ctl.push_back(CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, P(364), P(btnY), P(86),
-                                P(28), dlg, (HMENU)IDOK, g_hInst, nullptr));
-  ctl.push_back(CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP, P(458), P(btnY), P(86), P(28), dlg,
-                                (HMENU)IDCANCEL, g_hInst, nullptr));
-  for (HWND c : ctl) {
-    SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-    if (g_theme.dark) SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
-  }
+  st.scale.Add(st.edit, 16, editY, 528, editH);
+  st.scale.Add(make(L"STATIC", L"Enter 换行，Ctrl+Enter 确定", 0, 0), 16, btnY + 6, 300, 20);
+  st.scale.Add(make(L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK), 364, btnY, 86, 28);
+  st.scale.Add(make(L"BUTTON", L"取消", WS_TABSTOP, IDCANCEL), 458, btnY, 86, 28);
+  for (auto& it : st.scale.items)
+    if (g_theme.dark) SetWindowTheme(it.h, L"DarkMode_Explorer", nullptr);
   // the subject selected: what is most often rewritten
   size_t eol = value.find(L'\r');
   SendMessageW(st.edit, EM_SETSEL, 0, eol == wstring::npos ? (LPARAM)-1 : (LPARAM)eol);
@@ -5416,43 +5413,35 @@ void ShowTextDialog(const wstring& title, const wstring& label, const wstring& t
     reg = true;
   }
   HWND owner = g_wb->hwnd;
-  float dpi = g_wb->dpi, s = dpi / 96.f;
-  auto P = [s](int v) { return (int)(v * s); };
+  MsgPrompt st;
+  st.scale.dpi = g_wb->dpi;
+  auto P = [&](int v) { return st.scale.P(v); };
   const int cw = 640, editY = 38, editH = 280, noteY = editY + editH + 10, noteH = 58, btnY = noteY + noteH + 8,
             total = btnY + 28 + 14;
   RECT wr;
   GetWindowRect(owner, &wr);
   RECT rc{0, 0, P(cw), P(total)};
-  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, (UINT)dpi);
+  // (the frame is the monitor's: with --test-dpi only the contents follow the test scale)
+  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, GetDpiForWindow(owner));
   int w = rc.right - rc.left, h = rc.bottom - rc.top;
   int x = wr.left + (wr.right - wr.left - w) / 2, y = wr.top + P(80);
-  MsgPrompt st;
   HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"GlancePromptText", title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h,
                              owner, nullptr, g_hInst, nullptr);
   if (!dlg) return;
   SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
   DarkTitle(dlg, g_theme.dark);
-  HFONT font = UiHFont(dpi);
-  HFONT mono = CreateFontW(-P(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-  std::vector<HWND> ctl;
-  ctl.push_back(CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, P(16), P(12), P(cw - 32), P(20),
-                                dlg, nullptr, g_hInst, nullptr));
-  st.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                            P(16), P(editY), P(cw - 32), P(editH), dlg, (HMENU)100, g_hInst, nullptr);
+  auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+    return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, dlg, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+  };
+  st.scale.Add(make(L"STATIC", label.c_str(), SS_ENDELLIPSIS, 0), 16, 12, cw - 32, 20);
+  st.edit = make(L"EDIT", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 100);
   SendMessageW(st.edit, EM_SETLIMITTEXT, 1 << 20, 0);
   SetWindowTextW(st.edit, text.c_str());
-  ctl.push_back(st.edit);
-  ctl.push_back(CreateWindowExW(0, L"STATIC", note.c_str(), WS_CHILD | WS_VISIBLE, P(16), P(noteY), P(cw - 32), P(noteH), dlg, nullptr,
-                                g_hInst, nullptr));
-  HWND close = CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, P(cw - 16 - 86), P(btnY),
-                               P(86), P(28), dlg, (HMENU)IDOK, g_hInst, nullptr);
-  ctl.push_back(close);
-  for (HWND c : ctl) {
-    SendMessageW(c, WM_SETFONT, (WPARAM)(c == st.edit && mono ? mono : font), TRUE);
-    if (g_theme.dark) SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
-  }
-  SendMessageW(st.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(P(6), P(6)));
+  st.scale.Add(st.edit, 16, editY, cw - 32, editH, true, 6);
+  st.scale.Add(make(L"STATIC", note.c_str(), 0, 0), 16, noteY, cw - 32, noteH);
+  HWND close = st.scale.Add(make(L"BUTTON", L"关闭", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK), cw - 16 - 86, btnY, 86, 28);
+  for (auto& it : st.scale.items)
+    if (g_theme.dark) SetWindowTheme(it.h, L"DarkMode_Explorer", nullptr);
   EnableWindow(owner, FALSE);
   ShowWindow(dlg, SW_SHOW);
   SetFocus(close);
@@ -5473,7 +5462,6 @@ void ShowTextDialog(const wstring& title, const wstring& label, const wstring& t
   }
   EnableWindow(owner, TRUE);
   DestroyWindow(dlg);
-  if (mono) DeleteObject(mono);
   SetActiveWindow(owner);
   if (msg.message == WM_QUIT) PostQuitMessage((int)msg.wParam);
 }

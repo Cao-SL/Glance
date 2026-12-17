@@ -1,4 +1,5 @@
-// Huge file engine: memory-mapped, background line index, line-level edit pieces, streaming save.
+// Huge file engine: read at offsets through a small block cache (never mapped), background line index, line-level
+// edit pieces, streaming save.
 #pragma once
 #include "findbar.h"
 #include "textio.h"
@@ -7,13 +8,14 @@ class HugeDoc {
  public:
   static std::shared_ptr<HugeDoc> Open(const wstring& path, wstring* err);
   ~HugeDoc();
-  // The same file mapped again after it grew by appends (follow mode, logview.h; the caller checked the bytes it
+  // The same file opened again after it grew by appends (follow mode, logview.h; the caller checked the bytes it
   // had did not change): a new document with this one's encoding whose index resumes from this one's last
-  // checkpoint, so only the appended part is scanned. Needs Indexed(); null when the file cannot be mapped.
+  // checkpoint, so only the appended part is scanned. Needs Indexed(); null when the file cannot be opened.
   std::shared_ptr<HugeDoc> Grown(wstring* err) const;
   // Calls fn(line, bytes) for the lines of the file from `fromLine` on, in order (bytes: the line without its end,
   // in fmt's encoding); stops when fn returns false. The lines are the ones shown while there are no edits. Safe on
-  // a worker thread: reads the mapping only (keep a reference to the document meanwhile).
+  // a worker thread: reads the file only (keep a reference to the document meanwhile). `bytes` is valid during the
+  // call only: copy what must outlive it.
   void ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t line, std::string_view bytes)>& fn) const;
 
   wstring path;
@@ -50,9 +52,40 @@ class HugeDoc {
   void FindInLine(const FindOpts& o, const wstring& text, std::vector<std::pair<uint32_t, uint32_t>>& out) const;
 
  private:
-  HANDLE file_ = INVALID_HANDLE_VALUE, map_ = nullptr;
-  const char* data_ = nullptr;
+  // The file is read with ReadFile at offsets, never mapped: a file with a mapped view cannot be truncated, so a
+  // logger rotating with copytruncate (or any writer's SetEndOfFile) would fail while it is shown, and a mapping of a
+  // file on a share that drops faults. The handle shares read, write and delete: the file can be appended to,
+  // truncated, renamed or deleted meanwhile (bytes that are gone read as zeros until it is opened again).
+  HANDLE file_ = INVALID_HANDLE_VALUE;
   uint64_t size_ = 0;
+  struct Block {
+    uint64_t start = 0;
+    string bytes;
+  };
+  // Reads for one thread / one walk: the pointer At() returns holds n bytes (zeros past the end of the file) and
+  // stays valid until the next At(). Sequential readers (the indexer, whole-file walks) read 1 MB blocks of their
+  // own; the others share the document's block cache.
+  class Reader {
+   public:
+    explicit Reader(const HugeDoc& d, bool sequential = false) : d_(d), seq_(sequential) {}
+    const char* At(uint64_t pos, size_t n);
+    // the bytes from pos on that the block holding it has (avail: how many; at least one before the end of the file)
+    const char* Peek(uint64_t pos, size_t& avail);
+    unsigned char Byte(uint64_t pos) { return (unsigned char)*At(pos, 1); }
+
+   private:
+    void Load(uint64_t pos, size_t n);
+    const HugeDoc& d_;
+    bool seq_;
+    std::shared_ptr<const Block> cur_;
+    string scratch_;
+  };
+  // [pos, pos+n) into out (zeros past the end); false when the file could not give all of them (truncated, read error)
+  bool ReadRange(uint64_t pos, size_t n, string& out) const;
+  std::shared_ptr<const Block> CachedBlock(uint64_t start) const;
+  mutable std::mutex cacheMu_;
+  mutable std::vector<std::pair<uint64_t, std::shared_ptr<const Block>>> cache_;  // (last use, block)
+  mutable uint64_t cacheTick_ = 0;
   size_t bom_ = 0;
   int unit_ = 1;  // 2 for UTF-16
   // index
@@ -85,9 +118,13 @@ class HugeDoc {
   // indexes from line `fromLine`, which starts at byte `fromPos` (checkpoints_ holds those before it)
   void StartIndexAt(uint64_t fromLine, uint64_t fromPos);
   void IndexProc(int gen, uint64_t line, uint64_t pos);
-  uint64_t NextLineStart(uint64_t pos) const;  // start of the following line (soft-breaks long lines)
-  uint64_t OrigLineStart(uint64_t line) const;
-  void OrigLineRange(uint64_t line, uint64_t& a, uint64_t& b, uint64_t& next) const;  // b excludes EOL
+  uint64_t NextLineStart(Reader& r, uint64_t pos) const;  // start of the following line (soft-breaks long lines)
+  uint64_t OrigLineStart(Reader& r, uint64_t line) const;
+  uint64_t OrigLineStart(uint64_t line) const {
+    Reader r(*this);
+    return OrigLineStart(r, line);
+  }
+  void OrigLineRange(Reader& r, uint64_t line, uint64_t& a, uint64_t& b, uint64_t& next) const;  // b excludes EOL
   wstring Decode(const char* p, size_t n) const;
   string Encode(const wstring& s) const;
   bool Locate(uint64_t line, size_t& piece, uint64_t& offset) const;

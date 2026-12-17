@@ -7,6 +7,7 @@
 #include "files.h"
 #include "foldercmp.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "scm.h"
 #include "settings.h"
 #include "chrome.h"
@@ -383,6 +384,12 @@ void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
 }  // namespace
 
 // ---------------------------------------------------------------- tree
+void ExplorerView::SetConnecting(const wstring& dir) {
+  if (connecting_ == dir) return;
+  connecting_ = dir;
+  Invalidate();
+}
+
 void ExplorerView::SetRoot(const wstring& root) {
   if (hwnd) DragAcceptFiles(hwnd, TRUE);  // files dropped from Windows Explorer are copied in (or opened, without a folder)
   if (drag_ != Drag::None) EndDrag();
@@ -394,6 +401,10 @@ void ExplorerView::SetRoot(const wstring& root) {
   anchor_.clear();
   cutSet_.clear();
   scroll_ = 0;
+  gen_++;
+  listings_ = 0;
+  net_ = !root.empty() && IsNetworkPath(root);
+  revealPath_.clear();
   if (!root.empty()) {
     root_ = std::make_unique<Node>();
     root_->path = root;
@@ -408,6 +419,7 @@ void ExplorerView::SetRoot(const wstring& root) {
 }
 
 void ExplorerView::Load(Node* n) {
+  if (Async()) return ListNet(n);
   n->kids.clear();
   n->loaded = true;
   WIN32_FIND_DATAW fd;
@@ -433,6 +445,7 @@ void ExplorerView::Load(Node* n) {
 
 // Re-reads a directory, keeping the expansion state of children that still exist.
 void ExplorerView::Reload(Node* n) {
+  if (Async()) return ListNet(n);  // (the entries shown stay until the new listing is in)
   std::unordered_map<wstring, std::unique_ptr<Node>> old;
   for (auto& k : n->kids) old[k->name] = std::move(k);
   Load(n);
@@ -447,11 +460,102 @@ void ExplorerView::Reload(Node* n) {
     if (k) dead_.push_back(std::move(k));
 }
 
+// n's entries as listed (name, folder), keeping the nodes (expansion, loaded children) of those still there
+void ExplorerView::Merge(Node* n, std::vector<std::pair<wstring, bool>>& entries) {
+  std::unordered_map<wstring, std::unique_ptr<Node>> old;
+  for (auto& k : n->kids) old[k->name] = std::move(k);
+  n->kids.clear();
+  for (auto& [name, dir] : entries) {
+    auto it = old.find(name);
+    if (it != old.end() && it->second && it->second->dir == dir) {
+      n->kids.push_back(std::move(it->second));
+      continue;
+    }
+    auto k = std::make_unique<Node>();
+    k->name = name;
+    k->path = PathJoin(n->path, name);
+    k->dir = dir;
+    k->parent = n;
+    n->kids.push_back(std::move(k));
+  }
+  for (auto& [name, k] : old)
+    if (k) dead_.push_back(std::move(k));
+  std::sort(n->kids.begin(), n->kids.end(), [](const auto& a, const auto& b) {
+    if (a->dir != b->dir) return a->dir;
+    return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0;
+  });
+}
+
+namespace {
+struct ListSync {  // listings in this scope are done right here (ExplorerView::sync_)
+  int& n;
+  explicit ListSync(int& c) : n(c) { n++; }
+  ~ListSync() { n--; }
+};
+}  // namespace
+
+// Lists n (a folder on a network path) on a worker. The tree goes on showing what it showed; the folder's row says
+// 正在加载… meanwhile. Done within 150 ms: filled in before this returns, as a local folder.
+void ExplorerView::ListNet(Node* n) {
+  if (n->listing) {  // (asked again while listing: once more when that is done, for what changed meanwhile)
+    n->relist = n->loaded;
+    return;
+  }
+  n->listing = true;
+  n->failed = false;
+  struct L {
+    wstring path;
+    std::vector<std::pair<wstring, bool>> entries;
+    bool ok = false;
+  };
+  auto l = std::make_shared<L>();
+  l->path = n->path;
+  auto late = std::make_shared<bool>(false);
+  listings_++;
+  // `late` false: done within the wait, inside this call (the caller lays out the tree: nothing else is touched)
+  auto apply = [this, l, late, gen = gen_] {
+    if (gen != gen_ || !root_) return;  // (another folder opened meanwhile)
+    listings_--;
+    Node* m = IEq(l->path, root_->path) ? root_.get() : Find(l->path, false);
+    if (!m || !m->listing) return;  // gone from the tree meanwhile (its parent re-listed without it, collapsed...)
+    m->listing = false;
+    if (l->ok) {
+      Merge(m, l->entries);
+      m->loaded = true;
+    } else {
+      m->failed = true;  // (what it showed stays; retried when expanded again or refreshed)
+      m->relist = false;
+    }
+    if (std::exchange(m->relist, false)) ListNet(m);
+    if (!*late) return;
+    Flatten();
+    if (drag_ == Drag::Active) UpdateDrag();
+    Invalidate();
+    if (!revealPath_.empty()) Reveal(std::exchange(revealPath_, L""), revealSelect_);
+  };
+  // 150 ms for a share that answers (as a local folder: no flicker); none while another listing is late already (a
+  // share that does not answer must not cost 150 ms per folder: a refresh of a deep tree)
+  *late = RunSoon([l] {
+    netio::TestDelay(l->path);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(PathJoin(l->path, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return void(l->ok = GetLastError() == ERROR_FILE_NOT_FOUND);  // (nothing in it)
+    do {
+      if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") || !wcscmp(fd.cFileName, L".git")) continue;
+      l->entries.push_back({fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    l->ok = true;
+  }, apply, listings_ > 1 ? 0 : 150);
+  if (*late) Invalidate();  // (正在加载… on its row)
+}
+
 void ExplorerView::FlattenInto(Node* n, int depth) {
   for (auto& k : n->kids) {
     rows_.push_back(k.get());
     if (k->dir && k->expanded) {
-      if (!k->loaded) Load(k.get());
+      if (!k->loaded && !k->failed) Load(k.get());  // (a failed listing: tried again when asked)
       FlattenInto(k.get(), depth + 1);
     }
   }
@@ -568,7 +672,8 @@ void ExplorerView::Paint(Canvas& c) {
   c.Fill(0, 0, W(), H(), t.sideBg);
   if (!root_) {
     c.Text(L"资源管理器", 20, 0, W() - 40, 35, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
-    c.Text(L"尚未打开文件夹。", 20, 44, W() - 40, 22, t.fg, gfx::Fmt(gfx::Role::UI));
+    c.Text(connecting_.empty() ? L"尚未打开文件夹。" : L"正在连接 " + connecting_ + L"…", 20, 44, W() - 40, 22, t.fg,
+           gfx::Fmt(gfx::Role::UI));
     float by = 76;
     c.FillRound(20, by, W() - 40, 28, 2, hover_ == -100 ? t.buttonHover : t.buttonBg);
     c.Text(L"打开文件夹", 20, by, W() - 40, 28, t.buttonFg, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -641,11 +746,19 @@ void ExplorerView::Paint(Canvas& c) {
     }
     float nx = x + 18;
     c.Text(n->name, nx, y, W() - nx - 24, rh, Alpha(nameCol, dim), gfx::Fmt(gfx::Role::UI));
+    if (n->dir && (n->listing || (n->failed && n->expanded))) {  // a folder on a network path (ListNet)
+      float lx = nx + gfx::TextWidth(n->name, gfx::Fmt(gfx::Role::UI)) + 8;
+      if (lx < W() - 40)
+        c.Text(n->listing ? L"正在加载…" : L"无法读取", lx, y, W() - lx - 24, rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+    }
     if (letter) {
       if (n->dir) c.FillRound(W() - 18, y + rh / 2 - 3, 6, 6, 3, Alpha(nameCol, 0.8f));
       else c.Text(wstring(1, letter), W() - 24, y, 16, rh, nameCol, gfx::Fmt(gfx::Role::UISmall), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
   }
+  if (rows_.empty() && (root_->listing || root_->failed))  // the folder itself on a network path (ListNet)
+    c.Text(root_->listing ? L"正在加载…" : L"无法读取此文件夹（网络位置没有响应）。可点击上方的刷新按钮重试。", 20, top + 6,
+           W() - 40, 40, t.fgMuted, gfx::Fmt(gfx::Role::UI));
   // what is being dragged, next to the cursor
   if (dragging && dragX_ >= 0 && dragX_ < W() && dragY_ >= top && dragY_ < H()) {
     wstring label = dragItems_.size() == 1 ? PathName(dragItems_[0]) : std::to_wstring(dragItems_.size()) + L" 项";
@@ -765,9 +878,7 @@ void ExplorerView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
   if (!root_) {
     if (hover_ == -100) g_wb->OpenFolderDialog();
     else if (hoverRecent_ >= 0) {
-      wstring dir = recent_[hoverRecent_];
-      if (IsDir(dir)) g_wb->OpenFolder(dir);
-      else g_wb->Notify(L"文件夹不存在: " + dir, 1);
+      g_wb->OpenFolder(recent_[hoverRecent_]);  // (says when it is not there; a share slow to answer: 正在连接…)
     }
     return;
   }
@@ -1079,19 +1190,24 @@ ExplorerView::Node* ExplorerView::Find(const wstring& path, bool load) {
     if (!cur->loaded) {
       if (!load) return nullptr;
       Load(cur);
+      if (!cur->loaded) return findWaiting_ = cur->listing, nullptr;  // (a network path: being listed)
     }
     Node* next = nullptr;
     for (auto& k : cur->kids)
       if (IEq(k->name, part)) next = k.get();
-    if (!next) return nullptr;
+    if (!next) return findWaiting_ = load && cur->listing, nullptr;  // (maybe in the listing under way)
     cur = next;
   }
   return cur;
 }
 
 void ExplorerView::Reveal(const wstring& path, bool select) {
+  findWaiting_ = false;
   Node* n = Find(path, true);
-  if (!n) return;
+  if (!n) {  // folders on its way still being listed (a network path): revealed when they are
+    if (findWaiting_) revealPath_ = path, revealSelect_ = select;
+    return;
+  }
   for (Node* p = n->parent; p && p != root_.get(); p = p->parent) {
     p->expanded = true;
     if (!p->loaded) Load(p);
@@ -1145,10 +1261,10 @@ void ExplorerView::OnFsChanged(const std::vector<wstring>& paths) {
 void ExplorerView::Refresh() {
   if (!root_) return;
   std::function<void(Node*)> rec = [&](Node* n) {
-    if (!n->loaded) return;
+    if (!n->loaded && !n->failed) return;  // (a failed listing of a network path: tried again)
     Reload(n);
     for (auto& k : n->kids)
-      if (k->dir && k->loaded) rec(k.get());
+      if (k->dir && (k->loaded || k->failed)) rec(k.get());
   };
   rec(root_.get());
   Flatten();
@@ -1208,6 +1324,11 @@ void ExplorerView::NewEntry(bool folder) {
     return;
   }
   dir->expanded = true;
+  {
+    ListSync ls(sync_);  // (created on the share right here: listed the same way, as before)
+    Reload(dir);
+    Reveal(path, true);
+  }
   Reload(dir);
   Reveal(path, true);
   if (!folder) g_wb->OpenFile(path);
@@ -1223,6 +1344,7 @@ void ExplorerView::Rename(Node* n) {
 }
 
 bool ExplorerView::RenameTo(Node* n, wstring name) {
+  ListSync ls(sync_);  // (the rename itself works on the share right here: so does the listing after it, as before)
   name = Trim(name);
   if (name.empty() || name == n->name) return false;
   if (name.find_first_of(L":*?\"<>|") != wstring::npos) {  // "sub/new.txt" (into an existing folder) stays allowed

@@ -728,7 +728,14 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
                     : Format(L"将把 %s 个文件中的 %s 处匹配项替换为 \"%s\"。", FormatCount(job.files.size()).c_str(),
                              FormatCount(count).c_str(), repl.c_str());
     if (capped_) q += L"\n\n结果过多已截断：只替换列出的匹配项。";
-    q += L"\n\n更改会直接写入磁盘，无法撤销。是否继续？";
+    // (ApplyReplace keeps each file's content in local history first, lhist::Snapshot "prereplace": text files up to
+    // [history] maxFileKB, while history is on)
+    if (lhist::Enabled() && !g_wb->root.empty()) {
+      int kb = std::clamp(settings::GetInt(L"history", L"maxFileKB", 4096), 1, 65536);
+      wstring limit = kb % 1024 == 0 ? Format(L"%d MB", kb / 1024) : Format(L"%d KB", kb);
+      q += L"\n\n更改会直接写入磁盘 (不在编辑器的撤销记录中)。替换前的内容会先保存到本地历史，可以找回：在资源管理器中右键文件 → "
+           L"查看本地历史。(大于 " + limit + L" 的文件除外。)\n\n是否继续？";
+    } else q += L"\n\n更改会直接写入磁盘，无法撤销。(本地历史已关闭，替换前的内容不会保存。)\n\n是否继续？";
     if (g_wb->Ask(q, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return L"已取消";
   }
   // Open documents with unsaved changes: never write underneath them.

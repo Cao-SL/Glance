@@ -399,7 +399,7 @@ struct Follow {
   uint64_t appliedSize = 0, appliedMtime = 0;
   TextFormat appliedFmt;
   bool wasDirty = false;
-  std::shared_ptr<HugeDoc> pending;  // a renewed mapping being indexed (large-file mode)
+  std::shared_ptr<HugeDoc> pending;  // the file opened again, being indexed (large-file mode)
   std::shared_ptr<Result> pendingResult;
   struct ViewRec {
     bool attached = false, atEnd = false;
@@ -411,7 +411,7 @@ struct Follow {
 
 std::vector<std::shared_ptr<Follow>> g_follows, g_stopping;
 std::vector<std::weak_ptr<Doc>> g_optOut;  // followed by hand and switched off: not followed again by itself
-// Dropped mappings, freed a little later: once indexed and that seen at an earlier tick (the indexer posts its last
+// Dropped documents, freed a little later: once indexed and that seen at an earlier tick (the indexer posts its last
 // callback, holding the raw document, right after it says indexed).
 struct Grave {
   uint64_t at = 0, indexedSeen = 0;
@@ -929,7 +929,7 @@ void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r) {
     FilterSourceReplaced(d.get());
     return;
   }
-  // large-file mode: a new mapping, indexed from the old one's last checkpoint (grown) or whole (replaced); shown
+  // large-file mode: the file opened again, indexed from the old one's last checkpoint (grown) or whole (replaced); shown
   // once indexed. The worker waits meanwhile (inflight).
   if (f->pending) return;  // (one at a time; the worker is waiting anyway)
   if (!d->huge->Indexed()) {
@@ -1298,15 +1298,15 @@ void JobProc(std::weak_ptr<Filter> wf, std::shared_ptr<Job> job, uint64_t gen, s
     std::string cvt;
     TextFormat fmt = huge->fmt;
     bool utf8 = fmt.enc == Enc::UTF8 || fmt.enc == Enc::UTF8BOM;
-    std::vector<string> keep(2);  // the held-back line must outlive its conversion buffer
+    // the held-back line must outlive the call that gave it (and its conversion buffer): the bytes are the reader's,
+    // valid during that call only
+    std::vector<string> keep(2);
     int k = 0;
     huge->ForEachLine(from, [&](uint64_t line, std::string_view bytes) {
-      std::string_view u = bytes;
-      if (!utf8) {
-        k ^= 1;
-        keep[k] = BytesToUtf8(bytes, fmt);
-        u = keep[k];
-      }
+      k ^= 1;
+      if (!utf8) keep[k] = BytesToUtf8(bytes, fmt);
+      else keep[k].assign(bytes.data(), bytes.size());
+      std::string_view u = keep[k];
       sink.Push(line, u);
       if ((++n & 4095) == 0) {
         job->progress = line;

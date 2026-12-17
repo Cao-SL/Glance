@@ -4,6 +4,7 @@
 #include "editor.h"
 #include "format.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "quickpick.h"
 #include "settings.h"
 #include "textio.h"
@@ -144,6 +145,11 @@ bool SaveIfDue(Doc* d, Reason r) {
   if (formatter::Busy(d)) return false;  // a format on save is running: it saves when done
   if (r == Reason::Delay && d->size > kDelayedLimit) return false;
   if (r != Reason::Close && DialogOpen()) return false;
+  // a file on a network path is looked at by the save itself, on its worker (EditorGroup::SaveNet): the same checks
+  if (IsNetworkPath(d->path)) {
+    EditorGroup* g = g_wb->ActiveGroup();
+    return g && g->Save(d, false, r == Reason::Delay ? 1 : 2);
+  }
   uint64_t t = FileTime(d->path);
   if (t == 0) return false;  // deleted on disk: not brought back behind the user's back (Ctrl+S does)
   if (d->DiskDiffers(t)) {
@@ -276,7 +282,10 @@ void WindowDeactivated() {
 void BeforeClose(const std::vector<Doc*>& docs) {
   if (GetMode() == Mode::Off) return;
   for (Doc* d : docs)
-    if (SaveIfDue(d, Reason::Close)) lhist::Saved(d->path);  // (the watcher may not get to report it)
+    if (SaveIfDue(d, Reason::Close)) {  // (the watcher may not get to report it)
+      if (netio::Saving(d)) netio::RecordHistory(d);  // (a write to a network path in flight: once written)
+      else lhist::Saved(d->path);
+    }
 }
 
 void Saved(Doc* d, const string& bytes, bool automatic, double ms) {
@@ -296,7 +305,7 @@ void Saved(Doc* d, const string& bytes, bool automatic, double ms) {
 void Failed(Doc* d, const wstring& why) {
   FileState& f = State(d->path);
   d->autoSaveFailed = d->version;  // retried after the next edit
-  DWORD attr = GetFileAttributesW(d->path.c_str());
+  DWORD attr = IsNetworkPath(d->path) ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(d->path.c_str());  // (net: said by the worker)
   wstring reason = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) ? wstring(L"文件是只读的") : why;
   if (!f.failing) g_wb->Notify(L"无法自动保存 \"" + PathName(d->path) + L"\": " + reason, 2);  // said once, not on every retry
   f.failing = true;

@@ -495,7 +495,7 @@ bool PickFolder(const wstring& title, const wstring& initial, wstring& out) {
   dlg->GetOptions(&opts);
   dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
   dlg->SetTitle(title.c_str());
-  if (!initial.empty() && IsDir(initial)) {
+  if (!initial.empty() && IsDirWithin(initial).value_or(false)) {  // (a share that does not answer: not waited for)
     ComPtr<IShellItem> folder;
     if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&folder)))) dlg->SetFolder(folder.Get());
   }
@@ -518,14 +518,39 @@ void Compare(const wstring& leftIn, const wstring& rightIn) {
   FolderCompareView* v = g_wb ? g_wb->folderCmp : nullptr;
   if (!v) return;
   wstring left = Norm(leftIn), right = Norm(rightIn);
-  for (auto* p : {&left, &right})
-    if (!IsDir(*p)) return g_wb->Notify(L"文件夹不存在: " + *p, 2);
   if (IEq(left, right)) return g_wb->Notify(L"请选择两个不同的文件夹进行比较。", 1);
   if (v->Copying()) return g_wb->Notify(L"正在复制文件，请稍候再开始新的比较。", 1);
-  settings::Set(L"folderCompare", L"lastLeft", left);
-  settings::Set(L"folderCompare", L"lastRight", right);
-  g_wb->ShowSideView(SideView::FolderCompare, false, true);
-  v->Start(left, right);
+  // Both looked for in the background: a share that is slow or offline must not hold up the window (正在连接… in
+  // the status bar, a click cancels). Only the newest request goes on.
+  static uint64_t gen = 0, wait = 0;
+  uint64_t my = ++gen;
+  g_wb->EndWait(std::exchange(wait, 0));
+  auto there = std::make_shared<std::atomic<bool>[]>(2);
+  bool pending = RunSoon([left, right, there] {
+    there[0] = IsDir(left);
+    there[1] = IsDir(right);
+  }, [left, right, there, my] {
+    if (my != gen) return;  // replaced or cancelled
+    g_wb->EndWait(std::exchange(wait, 0));
+    FolderCompareView* v = g_wb->folderCmp;
+    for (int i = 0; i < 2; i++)
+      if (!there[i]) {
+        const wstring& p = i ? right : left;
+        return g_wb->Notify((IsNetworkPath(p) ? L"无法访问文件夹: " : L"文件夹不存在: ") + p, 2);
+      }
+    if (v->Copying()) return g_wb->Notify(L"正在复制文件，请稍候再开始新的比较。", 1);
+    settings::Set(L"folderCompare", L"lastLeft", left);
+    settings::Set(L"folderCompare", L"lastRight", right);
+    g_wb->ShowSideView(SideView::FolderCompare, false, true);
+    v->Start(left, right);
+  });
+  if (!pending) return;
+  wstring slow = IsNetworkPath(right) && !IsNetworkPath(left) ? right : left;
+  wait = g_wb->BeginWait(L"正在连接 " + (slow.size() <= 40 || PathName(slow).empty() ? slow : PathName(slow)) + L"…",
+                         L"文件夹比较: 正在连接\n" + left + L"\n" + right + L"\n点击取消", [] {
+                           gen++;  // (its answer is dropped)
+                           wait = 0;
+                         });
 }
 
 void PickAndCompare(const wstring& leftIn) {
@@ -536,7 +561,7 @@ void PickAndCompare(const wstring& leftIn) {
   }
   left = Norm(left);
   wstring last = settings::Get(L"folderCompare", L"lastRight");
-  bool pre = !last.empty() && IsDir(last) && !IEq(last, left);
+  bool pre = !last.empty() && !IEq(last, left) && IsDirWithin(last).value_or(false);
   wstring right;
   if (!PickFolder(L"比较文件夹 (2/2): 选择要与“" + (PathName(left).empty() ? left : PathName(left)) + L"”比较的文件夹 (右侧)",
                   pre ? last : PathParent(left), right))

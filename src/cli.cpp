@@ -613,7 +613,11 @@ void Execute(const std::vector<wstring>& args) {
   SetForegroundWindow(hwnd);
   const wstring& op = one[L"op"];
   const wstring& cwd = one[L"cwd"];
-  if (!one[L"folder"].empty()) g_wb->OpenFolder(one[L"folder"], files.empty() && op == L"open" && one[L"stdin"].empty());
+  if (!one[L"folder"].empty()) {
+    // alone: looked for in the background when slow (正在连接…); with files to open in it: here and now
+    bool alone = files.empty() && op == L"open" && one[L"stdin"].empty();
+    g_wb->OpenFolder(one[L"folder"], alone, !alone);
+  }
   wstring hint;
   if (op == L"diff") {
     if (w) w->kind = Kind::Diff;

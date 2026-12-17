@@ -48,25 +48,34 @@ std::shared_ptr<HugeDoc> HugeDoc::Grown(wstring* err) const {
   return d;
 }
 
-void HugeDoc::ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t, std::string_view)>& fn) const {
-  if (!data_) return;
-  uint64_t pos = OrigLineStart(fromLine), line = fromLine;
-  bool endedWithEol = false;
-  auto unitAt = [&](uint64_t p) -> wchar_t {
-    unsigned char x = data_[p], y = data_[p + 1];
-    return fmt.enc == Enc::UTF16LE ? (wchar_t)(x | (y << 8)) : (wchar_t)((x << 8) | y);
+// The length of a line's bytes without its end (\n, \r\n or \r before it, in the file's code units).
+static size_t WithoutEol(const char* p, size_t n, int unit, Enc enc) {
+  if (unit == 1) {
+    if (n && p[n - 1] == '\n') n--;
+    if (n && p[n - 1] == '\r') n--;
+    return n;
+  }
+  auto unitAt = [&](size_t i) -> wchar_t {
+    unsigned char x = p[i], y = p[i + 1];
+    return enc == Enc::UTF16LE ? (wchar_t)(x | (y << 8)) : (wchar_t)((x << 8) | y);
   };
+  if (n >= 2 && unitAt(n - 2) == L'\n') n -= 2;
+  if (n >= 2 && unitAt(n - 2) == L'\r') n -= 2;
+  return n;
+}
+
+void HugeDoc::ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t, std::string_view)>& fn) const {
+  if (file_ == INVALID_HANDLE_VALUE) return;
+  Reader r(*this, true);
+  uint64_t pos = OrigLineStart(r, fromLine), line = fromLine;
+  bool endedWithEol = false;
   while (pos < size_) {
-    uint64_t next = NextLineStart(pos), b = next;
-    if (unit_ == 1) {
-      if (b > pos && data_[b - 1] == '\n') b--;
-      if (b > pos && data_[b - 1] == '\r') b--;
-    } else {
-      if (b >= pos + 2 && unitAt(b - 2) == L'\n') b -= 2;
-      if (b >= pos + 2 && unitAt(b - 2) == L'\r') b -= 2;
-    }
-    endedWithEol = b < next;
-    if (!fn(line, std::string_view(data_ + pos, (size_t)(b - pos)))) return;
+    uint64_t next = NextLineStart(r, pos);
+    size_t n = (size_t)(next - pos);
+    const char* p = r.At(pos, n);
+    size_t b = WithoutEol(p, n, unit_, fmt.enc);
+    endedWithEol = b < n;
+    if (!fn(line, std::string_view(p, b))) return;
     pos = next;
     line++;
   }
@@ -81,71 +90,153 @@ bool HugeDoc::Map(const wstring& p, wstring* err, bool detect) {
     return false;
   }
   LARGE_INTEGER sz;
-  GetFileSizeEx(file_, &sz);
+  if (!GetFileSizeEx(file_, &sz)) {
+    if (err) *err = LastErrorText();
+    Unmap();
+    return false;
+  }
   size_ = sz.QuadPart;
-  if (size_ == 0) {
-    data_ = "";
-  } else {
-    map_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!map_) {
-      if (err) *err = LastErrorText();
-      Unmap();
-      return false;
-    }
-    data_ = (const char*)MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0);
-    if (!data_) {
-      if (err) *err = LastErrorText();
-      Unmap();
-      return false;
-    }
+  {
+    std::lock_guard l(cacheMu_);
+    cache_.clear();
   }
   if (!detect) return true;
-  fmt = DetectFormat(data_, (size_t)std::min<uint64_t>(size_, 1 << 16), true);
-  DetectBom(data_, (size_t)std::min<uint64_t>(size_, 4), &bom_);
+  string head;
+  ReadRange(0, (size_t)std::min<uint64_t>(size_, 1 << 16), head);
+  fmt = DetectFormat(head.data(), head.size(), true);
+  DetectBom(head.data(), std::min<size_t>(head.size(), 4), &bom_);
   if (fmt.enc == Enc::UTF8) bom_ = 0;
   unit_ = (fmt.enc == Enc::UTF16LE || fmt.enc == Enc::UTF16BE) ? 2 : 1;
   return true;
 }
 
 void HugeDoc::Unmap() {
-  if (data_ && map_) UnmapViewOfFile(data_);
-  data_ = nullptr;
-  if (map_) CloseHandle(map_);
-  map_ = nullptr;
   if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
   file_ = INVALID_HANDLE_VALUE;
+  std::lock_guard l(cacheMu_);
+  cache_.clear();
 }
 
-uint64_t HugeDoc::NextLineStart(uint64_t pos) const {
+// ---------------------------------------------------------------- reading
+static constexpr size_t kCacheBlock = 256u << 10, kCacheBlocks = 32;  // the shared cache: 8 MB at most
+static constexpr size_t kSeqBlock = 1u << 20;                         // a sequential reader's own blocks
+
+bool HugeDoc::ReadRange(uint64_t pos, size_t n, string& out) const {
+  out.assign(n, '\0');
+  size_t got = 0;
+  while (got < n && file_ != INVALID_HANDLE_VALUE) {
+    OVERLAPPED ov{};
+    uint64_t at = pos + got;
+    ov.Offset = (DWORD)at;
+    ov.OffsetHigh = (DWORD)(at >> 32);
+    DWORD want = (DWORD)std::min<size_t>(n - got, 16u << 20), r = 0;
+    if (!ReadFile(file_, out.data() + got, want, &r, &ov) || r == 0) break;  // (the end: truncated meanwhile; an error)
+    got += r;
+  }
+  return got == n;
+}
+
+std::shared_ptr<const HugeDoc::Block> HugeDoc::CachedBlock(uint64_t start) const {
+  {
+    std::lock_guard l(cacheMu_);
+    for (auto& [tick, b] : cache_)
+      if (b->start == start) {
+        tick = ++cacheTick_;
+        return b;
+      }
+  }
+  auto b = std::make_shared<Block>();
+  b->start = start;
+  ReadRange(start, (size_t)std::min<uint64_t>(kCacheBlock, size_ > start ? size_ - start : 0), b->bytes);
+  std::lock_guard l(cacheMu_);
+  if (cache_.size() >= kCacheBlocks) {
+    auto old = std::min_element(cache_.begin(), cache_.end(), [](auto& x, auto& y) { return x.first < y.first; });
+    cache_.erase(old);
+  }
+  cache_.push_back({++cacheTick_, b});
+  return b;
+}
+
+void HugeDoc::Reader::Load(uint64_t pos, size_t n) {
+  if (seq_) {
+    auto b = std::make_shared<Block>();
+    b->start = pos & ~(uint64_t)4095;
+    uint64_t need = pos - b->start + n, len = std::max<uint64_t>(kSeqBlock, need);
+    if (b->start + len > d_.size_) len = std::max<uint64_t>(d_.size_ > b->start ? d_.size_ - b->start : 0, need);
+    d_.ReadRange(b->start, (size_t)len, b->bytes);
+    cur_ = std::move(b);
+  } else {
+    cur_ = d_.CachedBlock(pos - pos % kCacheBlock);
+  }
+}
+
+const char* HugeDoc::Reader::Peek(uint64_t pos, size_t& avail) {
+  if (!(cur_ && pos >= cur_->start && pos < cur_->start + cur_->bytes.size())) Load(pos, 1);
+  avail = pos >= cur_->start && pos < cur_->start + cur_->bytes.size() ? (size_t)(cur_->start + cur_->bytes.size() - pos) : 0;
+  return avail ? cur_->bytes.data() + (pos - cur_->start) : "";
+}
+
+const char* HugeDoc::Reader::At(uint64_t pos, size_t n) {
+  if (!n) return "";
+  auto covers = [&] { return cur_ && pos >= cur_->start && pos - cur_->start + n <= cur_->bytes.size(); };
+  if (!covers()) Load(pos, n);
+  if (covers()) return cur_->bytes.data() + (pos - cur_->start);
+  // across the end of a cached block: put together from the blocks (zeros past the end of the file)
+  scratch_.assign(n, '\0');
+  for (size_t got = 0; got < n;) {
+    uint64_t at = pos + got;
+    cur_ = d_.CachedBlock(at - at % kCacheBlock);
+    size_t off = (size_t)(at - cur_->start), take = off < cur_->bytes.size() ? std::min(n - got, cur_->bytes.size() - off) : 0;
+    if (!take) break;
+    memcpy(scratch_.data() + got, cur_->bytes.data() + off, take);
+    got += take;
+  }
+  return scratch_.data();
+}
+
+uint64_t HugeDoc::NextLineStart(Reader& r, uint64_t pos) const {
   if (pos >= size_) return size_;
   uint64_t lim = std::min(size_, pos + kSoftBreak);
+  size_t n = (size_t)(lim - pos);
+  bool more = lim < size_;
+  {  // most lines end within the block at hand
+    size_t avail;
+    const char* d = r.Peek(pos, avail);
+    size_t k = std::min(avail, n);
+    if (unit_ == 1) {
+      if (const char* p = (const char*)memchr(d, '\n', k)) return pos + (uint64_t)(p - d) + 1;
+    } else if (const wchar_t* f = wmemchr((const wchar_t*)d, fmt.enc == Enc::UTF16LE ? 0x000A : 0x0A00, k / 2)) {
+      return pos + (uint64_t)(f - (const wchar_t*)d + 1) * 2;
+    }
+  }
+  const char* d = r.At(pos, n + (more ? 1 : 0));  // (with the byte at lim: whether a UTF-8 character goes on)
   if (unit_ == 1) {
-    const char* p = (const char*)memchr(data_ + pos, '\n', (size_t)(lim - pos));
-    if (p) return (uint64_t)(p - data_) + 1;
-    if (lim >= size_) return size_;
-    uint64_t b = lim;
+    const char* p = (const char*)memchr(d, '\n', n);
+    if (p) return pos + (uint64_t)(p - d) + 1;
+    if (!more) return size_;
+    size_t b = n;
     if (fmt.cp == CP_UTF8) {
-      while (b > pos + 1 && ((unsigned char)data_[b] & 0xC0) == 0x80) b--;
+      while (b > 1 && ((unsigned char)d[b] & 0xC0) == 0x80) b--;
     } else if (fmt.cp == 936 || fmt.cp == 950 || fmt.cp == 932 || fmt.cp == 949) {
-      uint64_t q = pos;
-      while (q < lim) {
-        uint64_t step = IsDBCSLeadByteEx(fmt.cp, (BYTE)data_[q]) ? 2 : 1;
-        if (q + step > lim) break;
+      size_t q = 0;
+      while (q < n) {
+        size_t step = IsDBCSLeadByteEx(fmt.cp, (BYTE)d[q]) ? 2 : 1;
+        if (q + step > n) break;
         q += step;
       }
-      b = q > pos ? q : lim;
+      b = q > 0 ? q : n;
     }
-    return b;
+    return pos + b;
   }
   // UTF-16
   wchar_t nl = fmt.enc == Enc::UTF16LE ? 0x000A : 0x0A00;
-  const wchar_t* w = (const wchar_t*)(data_ + pos);
-  size_t n = (size_t)((lim - pos) / 2);
-  const wchar_t* f = wmemchr(w, nl, n);
+  const wchar_t* w = (const wchar_t*)d;
+  size_t units = n / 2;
+  const wchar_t* f = wmemchr(w, nl, units);
   if (f) return pos + (uint64_t)(f - w + 1) * 2;
-  if (lim >= size_) return size_;
-  uint64_t b = pos + n * 2;
-  wchar_t last = w[n - 1];
+  if (!more) return size_;
+  uint64_t b = pos + units * 2;
+  wchar_t last = w[units - 1];
   if (fmt.enc == Enc::UTF16BE) last = (wchar_t)((last >> 8) | (last << 8));
   if (last >= 0xD800 && last <= 0xDBFF && b - 2 > pos) b -= 2;
   return b;
@@ -180,13 +271,7 @@ void HugeDoc::IndexProc(int gen, uint64_t line, uint64_t pos) {
   std::vector<uint64_t> batch;
   uint64_t lastPublish = NowMs();
   bool endedWithEol = false;
-  // Pages read while indexing are dropped from the working set as we go (they stay in the OS file cache),
-  // so a multi-GB scan doesn't show up as multi-GB of memory use.
-  uint64_t trimmed = pos;
-  auto trim = [&](uint64_t upTo) {
-    if (upTo > trimmed + (1u << 20)) VirtualUnlock((LPVOID)(data_ + trimmed), (SIZE_T)(upTo - trimmed));
-    trimmed = upTo;
-  };
+  Reader r(*this, true);  // (its own 1 MB blocks: a multi-GB scan holds about a megabyte)
   auto publish = [&] {
     std::lock_guard l(mu_);
     checkpoints_.insert(checkpoints_.end(), batch.begin(), batch.end());
@@ -195,13 +280,16 @@ void HugeDoc::IndexProc(int gen, uint64_t line, uint64_t pos) {
     indexedBytes_ = pos;
   };
   while (pos < size_ && !stop_) {
-    uint64_t next = NextLineStart(pos);
-    endedWithEol = next > pos && ((unit_ == 1 && data_[next - 1] == '\n') ||
-                                  (unit_ == 2 && (data_[next - 1] == '\n' || data_[next - 2] == '\n')));
+    uint64_t next = NextLineStart(r, pos);
+    if (unit_ == 1) {
+      endedWithEol = next > pos && r.Byte(next - 1) == '\n';
+    } else {
+      const char* e = next >= pos + 2 ? r.At(next - 2, 2) : nullptr;
+      endedWithEol = e && (e[1] == '\n' || e[0] == '\n');
+    }
     pos = next;
     line++;
     if (line % kCheckpointEvery == 0) batch.push_back(pos);
-    if ((line & 0x3FFF) == 0 && pos > trimmed + (128ull << 20)) trim(pos - (1u << 20));
     if ((line & 0xFFFF) == 0 && NowMs() - lastPublish > 150) {
       publish();
       lastPublish = NowMs();
@@ -211,7 +299,6 @@ void HugeDoc::IndexProc(int gen, uint64_t line, uint64_t pos) {
     }
   }
   if (stop_) return;
-  trim(size_);
   if (size_ <= bom_ || endedWithEol) line++;  // trailing empty line
   publish();
   indexedBytes_ = size_;
@@ -234,7 +321,7 @@ uint64_t HugeDoc::LineCount() const {
   return n;
 }
 
-uint64_t HugeDoc::OrigLineStart(uint64_t line) const {
+uint64_t HugeDoc::OrigLineStart(Reader& r, uint64_t line) const {
   uint64_t cp;
   {
     std::lock_guard l(mu_);
@@ -243,25 +330,15 @@ uint64_t HugeDoc::OrigLineStart(uint64_t line) const {
     cp = checkpoints_[k];
     line -= (uint64_t)k * kCheckpointEvery;
   }
-  while (line-- > 0 && cp < size_) cp = NextLineStart(cp);
+  while (line-- > 0 && cp < size_) cp = NextLineStart(r, cp);
   return cp;
 }
 
-void HugeDoc::OrigLineRange(uint64_t line, uint64_t& a, uint64_t& b, uint64_t& next) const {
-  a = OrigLineStart(line);
-  next = a < size_ ? NextLineStart(a) : size_;
-  b = next;
-  if (unit_ == 1) {
-    if (b > a && data_[b - 1] == '\n') b--;
-    if (b > a && data_[b - 1] == '\r') b--;
-  } else {
-    auto unitAt = [&](uint64_t p) -> wchar_t {
-      unsigned char x = data_[p], y = data_[p + 1];
-      return fmt.enc == Enc::UTF16LE ? (wchar_t)(x | (y << 8)) : (wchar_t)((x << 8) | y);
-    };
-    if (b >= a + 2 && unitAt(b - 2) == L'\n') b -= 2;
-    if (b >= a + 2 && unitAt(b - 2) == L'\r') b -= 2;
-  }
+void HugeDoc::OrigLineRange(Reader& r, uint64_t line, uint64_t& a, uint64_t& b, uint64_t& next) const {
+  a = OrigLineStart(r, line);
+  next = a < size_ ? NextLineStart(r, a) : size_;
+  size_t n = (size_t)(next - a);
+  b = a + WithoutEol(r.At(a, n), n, unit_, fmt.enc);
 }
 
 uint64_t HugeDoc::OrigLineOfOffset(uint64_t pos) const {
@@ -273,8 +350,9 @@ uint64_t HugeDoc::OrigLineOfOffset(uint64_t pos) const {
     cp = checkpoints_[k];
     line = (uint64_t)k * kCheckpointEvery;
   }
+  Reader r(*this);
   for (;;) {
-    uint64_t next = NextLineStart(cp);
+    uint64_t next = NextLineStart(r, cp);
     if (next > pos || next >= size_) break;
     cp = next;
     line++;
@@ -321,7 +399,7 @@ bool HugeDoc::Locate(uint64_t line, size_t& piece, uint64_t& offset) const {
 
 bool HugeDoc::GetLine(uint64_t line, wstring& out) const {
   out.clear();
-  if (!data_) return false;
+  if (file_ == INVALID_HANDLE_VALUE) return false;
   uint64_t orig = line;
   if (indexed_) {
     size_t pi;
@@ -337,8 +415,9 @@ bool HugeDoc::GetLine(uint64_t line, wstring& out) const {
     return false;
   }
   uint64_t a, b, next;
-  OrigLineRange(orig, a, b, next);
-  out = Decode(data_ + a, (size_t)(b - a));
+  Reader r(*this);
+  OrigLineRange(r, orig, a, b, next);
+  out = Decode(r.At(a, (size_t)(b - a)), (size_t)(b - a));
   return true;
 }
 
@@ -353,7 +432,8 @@ bool HugeDoc::LineHasEol(uint64_t line) const {
     orig = p.first + off;
   }
   uint64_t a, b, next;
-  OrigLineRange(orig, a, b, next);
+  Reader r(*this);
+  OrigLineRange(r, orig, a, b, next);
   return next > b;
 }
 
@@ -479,7 +559,21 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
         buf.append(p, n);
         if (buf.size() >= (4 << 20)) flush();
       };
-      if (bom_) put(data_, bom_);
+      // the file's own bytes, read as they are copied (4 MB at a time)
+      string chunk;
+      auto copy = [&](uint64_t a, uint64_t e) {
+        for (uint64_t at = a; ok && at < e;) {
+          size_t n = (size_t)std::min<uint64_t>(e - at, 4u << 20);
+          if (!ReadRange(at, n, chunk)) {
+            err = L"读取原文件失败（文件在保存期间被其他程序截断或无法读取）";
+            ok = false;
+            break;
+          }
+          put(chunk.data(), n);
+          at += n;
+        }
+      };
+      if (bom_) copy(0, bom_);
       string eol = fmt.eol == 0 ? "\r\n" : fmt.eol == 1 ? "\r" : "\n";
       if (unit_ == 2) eol = Encode(Widen(eol, CP_ACP));
       for (auto& p : *pieces) {
@@ -489,7 +583,7 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
           uint64_t a = OrigLineStart(p.first);
           uint64_t e = OrigLineStart(p.first + p.count);
           // the trailing empty line has no bytes; an orig line without EOL at EOF is handled by the range itself
-          if (e > a) put(data_ + a, (size_t)(e - a));
+          if (e > a) copy(a, e);
         } else {
           for (auto& l : *p.added) {
             string s = Encode(l.text);
@@ -586,16 +680,20 @@ bool HugeDoc::FindRaw(const string& needle, bool icase, bool, uint64_t from, uin
   for (size_t i = 0; i + 1 < m; i++) shift[(unsigned char)nd[i]] = m - 1 - i;
   if (icase)
     for (int c = 'A'; c <= 'Z'; c++) shift[c] = shift[c + 32];
+  string buf;  // the chunk being scanned (read from the file: 16 MB at most)
   auto scan = [&](uint64_t a, uint64_t b, bool last, uint64_t& res) -> bool {
-    const unsigned char* d = (const unsigned char*)data_;
+    ReadRange(a, (size_t)(b - a), buf);
+    const unsigned char* d = (const unsigned char*)buf.data();
+    size_t n = buf.size();
     bool found = false;
-    uint64_t i = a, counter = 0;
-    while (i + m <= b) {
+    uint64_t counter = 0;
+    size_t i = 0;
+    while (i + m <= n) {
       size_t j = m - 1;
       bool matched = true;
       while (fold[d[i + j]] != (unsigned char)nd[j] ? (matched = false) : j > 0) j--;
       if (matched) {
-        res = i;
+        res = a + i;
         found = true;
         if (!last) return true;
         i++;
@@ -607,12 +705,11 @@ bool HugeDoc::FindRaw(const string& needle, bool icase, bool, uint64_t from, uin
     return found;
   };
   if (forward) {
-    const uint64_t chunk = 64ull << 20;
+    const uint64_t chunk = 16ull << 20;
     for (uint64_t a = from; a < to; a += chunk) {
       if (cancel) return false;
       uint64_t b = std::min(to, a + chunk + m - 1);
       if (scan(a, b, false, hit)) return true;
-      VirtualUnlock((LPVOID)(data_ + a), (SIZE_T)(b - a));  // drop scanned pages from the working set
     }
     return false;
   }
@@ -622,7 +719,6 @@ bool HugeDoc::FindRaw(const string& needle, bool icase, bool, uint64_t from, uin
     if (cancel) return false;
     uint64_t a = b > from + chunk ? b - chunk : from;
     if (scan(a, std::min(to, b + m - 1), true, hit) && hit < b) return true;
-    VirtualUnlock((LPVOID)(data_ + a), (SIZE_T)(b - a));
     b = a;
   }
   return false;

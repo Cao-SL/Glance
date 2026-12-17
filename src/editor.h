@@ -15,6 +15,7 @@ class HexView;
 class DiffView;
 class Breadcrumbs;
 class StickyScroll;
+class CsvView;
 struct Lang;
 
 // Size thresholds
@@ -24,6 +25,8 @@ constexpr uint64_t kHugeLimit = 64ull << 20;  // above: HugeDoc engine
 Sci& HelperSci();                    // hidden view used to read/modify documents not shown
 string DocText(Doc* d);              // UTF-8 contents of a Text/Diff doc
 bool LoadDoc(const DocPtr& d, wstring* err);  // fills sdoc (sync or background) or opens HugeDoc
+// The same from the file's bytes read already (a file on a network path, read on a worker; below kHugeLimit)
+bool LoadDocBytes(const DocPtr& d, std::shared_ptr<string> data, wstring* err);
 DocPtr MakeTextDoc(const wstring& title, const string& utf8, const Lang* lang, bool readOnly);
 void ReleaseDoc(Doc* d);
 bool Previewable(const Doc* d);      // Markdown or SVG text document
@@ -75,6 +78,7 @@ class EditorGroup : public Pane {
   std::unique_ptr<DiffView> diff;  // side-by-side / inline diff of DocKind::Diff docs with sideBySide
   std::unique_ptr<Breadcrumbs> crumbs;  // the bar under the tabs (breadcrumbs.h)
   std::unique_ptr<StickyScroll> sticky;  // pinned scope headers at the top of the text (stickyscroll.h)
+  std::unique_ptr<CsvView> table;       // CSV / TSV table documents (csvview.h)
   void UpdateCrumbs();  // shown or hidden (the setting): the layout again
 
   void ShowDoc(const DocPtr& d, bool focus, bool preview = false);
@@ -203,6 +207,11 @@ class EditorGroup : public Pane {
   void FocusChanged(bool f) override;
 
  private:
+  // saves to / reloads from a network path (netio.h): the I/O on a worker
+  struct NetSave;
+  bool SaveNet(Doc* d, std::shared_ptr<NetSave> s);
+  static bool NetSaveDone(const std::shared_ptr<NetSave>& s);
+  void ReloadWith(Doc* d, uint64_t t, const string& data);  // the text read from disk at time stamp t into d
   // problems in the text: the hover (a call tip, like the definition tip) and the gutter
   uint64_t diagIcon_ = 0;  // look (size, theme, gutter color) of the gutter icons defined in this view, 0 none
   wstring diagTip_;                      // what the last problem tip said (test hook)

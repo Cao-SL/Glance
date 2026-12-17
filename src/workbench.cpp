@@ -26,11 +26,13 @@
 #include "format.h"
 #include "fswatch.h"
 #include "hexview.h"
+#include "csvview.h"
 #include "hugedoc.h"
 #include "imageview.h"
 #include "languages.h"
 #include "localhistory.h"
 #include "logview.h"
+#include "netio.h"
 #include "proc.h"
 #include "quickpick.h"
 #include "review.h"
@@ -48,7 +50,7 @@
 Workbench* g_wb = nullptr;
 void DrainUIQueue();
 
-enum { TIMER_GIT = 101, TIMER_INDEX = 102, TIMER_AUTOSAVE = 103, TIMER_REVIEW = 104, TIMER_BACKUP = 105, TIMER_COMPARE = 106 };
+enum { TIMER_GIT = 101, TIMER_INDEX = 102, TIMER_AUTOSAVE = 103, TIMER_REVIEW = 104, TIMER_BACKUP = 105, TIMER_COMPARE = 106, TIMER_ROOT = 107 };
 constexpr float kActW = 48, kStatusH = 22, kSashW = 4;
 
 // ---------------------------------------------------------------- dark mode (undocumented uxtheme ordinals)
@@ -603,11 +605,14 @@ void Workbench::ForgetDoc(Doc* d) {
 
 Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, bool focus) {
   wstring path = NormPath(FullPath(rawPath));
-  if (IsDir(path)) {
+  // on a network path the file is looked at and read on a worker (OpenNetFile); open already: only shown
+  bool net = IsNetworkPath(path);
+  EditorGroup* g = group >= 0 && group < (int)groups_.size() ? groups_[group].get() : ActiveGroup();
+  if (net && !FindDoc(path)) return OpenNetFile(path, line, col, g, focus);
+  if (!net && IsDir(path)) {
     OpenFolder(path);
     return nullptr;
   }
-  EditorGroup* g = group >= 0 && group < (int)groups_.size() ? groups_[group].get() : ActiveGroup();
   DocPtr d = FindDoc(path);
   if (!d) {
     if (!IsFile(path)) {
@@ -645,6 +650,154 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
   g->ShowDoc(d, focus, preview);
   if (line > 0) g->GotoLine(line, col, 0, focus);
   quick->AddRecentFile(path);
+  return d.get();
+}
+
+namespace {
+// What a worker found out about a file on a network path before it is opened (OpenNetFile)
+struct NetOpen {
+  wstring path;
+  DWORD attr = INVALID_FILE_ATTRIBUTES, error = 0;
+  wstring err;
+  uint64_t size = 0, mtime = 0;
+  bool image = false, binary = false, huge = false, readOk = false;
+  std::shared_ptr<string> data;
+
+  void Run() {
+    netio::TestDelay(path);
+    attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+      error = GetLastError();
+      err = LastErrorText();
+      return;
+    }
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return;
+    size = FileSize(path);
+    mtime = FileTime(path);
+    if ((image = IsImagePath(path))) return;
+    if ((binary = hexview::SniffBinary(path))) return;
+    if ((huge = size >= kHugeLimit)) return;
+    data = std::make_shared<string>();
+    if (!(readOk = ReadAll(path, *data))) err = LastErrorText();
+  }
+  bool Missing() const { return attr == INVALID_FILE_ATTRIBUTES && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND); }
+};
+
+// d (path set) as what r found; false with *err when it cannot be opened
+bool FillNetDoc(Doc* d, const DocPtr& keep, NetOpen& r, wstring* err) {
+  d->size = r.size;
+  d->mtime = r.mtime;
+  d->loading = false;
+  auto hex = [d] {  // (hexview::InitDoc without looking at the file again)
+    d->kind = DocKind::Hex;
+    d->binary = true;
+    d->readOnly = true;
+    d->lang = PlainLang();
+    d->title = PathName(d->path);
+    d->tip = d->path;
+  };
+  if (r.image) {
+    d->kind = DocKind::Image;
+    d->readOnly = true;
+    d->lang = PlainLang();
+    return true;
+  }
+  if (r.binary) return hex(), true;
+  if (r.huge) {  // (maps the file here: see DESIGN, what is left for network paths)
+    d->kind = DocKind::Huge;
+    d->huge = HugeDoc::Open(d->path, err);
+    if (!d->huge) return false;
+    d->fmt = d->huge->fmt;
+    d->lang = LangForPath(d->path);
+    return true;
+  }
+  if (!r.readOk) return *err = r.err, false;
+  if (!LoadDocBytes(keep, std::move(r.data), err)) return false;
+  if (d->binary && d->kind == DocKind::Text) hex();
+  return true;
+}
+}  // namespace
+
+// A file on a network path that is not open yet. Looked at and read on a worker: done within the wait, it opens
+// like a local file; else its tab is shown at once (正在打开…) and filled when the read is done, or closed with
+// the reason when it cannot be opened. Closing the tab meanwhile drops the result.
+Doc* Workbench::OpenNetFile(const wstring& path, int line, int col, EditorGroup* g, bool focus) {
+  auto r = std::make_shared<NetOpen>();
+  r->path = path;
+  auto tab = std::make_shared<std::weak_ptr<Doc>>();  // the placeholder, once late
+  bool quiet = restoring;
+  auto opened = [this, path](const DocPtr& d) {
+    if (d->kind == DocKind::Text) lhist::FileOpened(path);
+    if (d->kind == DocKind::Huge) Notify(L"以大文件模式打开 (" + FormatSize(d->size) + L")：后台建立行索引，可浏览、搜索和少量编辑。");
+    else if (d->plain) Notify(L"文件较大 (" + FormatSize(d->size) + L")，已关闭语法高亮和折叠。");
+    quick->AddRecentFile(path);
+  };
+  auto failed = [this, path, quiet](const NetOpen& r, const wstring& err) {
+    if (r.Missing()) {
+      if (!quiet) Notify(L"文件不存在: " + path, 2);
+    } else Notify(L"无法打开 " + path + L": " + err, 2);
+  };
+  bool late = RunSoon([r] { r->Run(); }, [this, r, tab, opened, failed] {
+    DocPtr d = tab->lock();
+    if (!d) return;
+    netio::OpenEnd(d.get());
+    if (std::find(docs_.begin(), docs_.end(), d) == docs_.end()) return;  // the tab was closed meanwhile
+    auto close = [&] {
+      for (auto& g : groups_)
+        if (int i = g->IndexOf(d.get()); i >= 0) g->CloseTab(i, false);
+      // a restored unsaved text that was waiting for this file: comes back untitled instead
+      for (auto& p : backupPending_)
+        if (!p.applied && p.doc.lock() == d) p.doc = BackupUntitled(p.path, p.lang), p.mtime.clear();
+      UpdateStatus();
+    };
+    bool dir = r->attr != INVALID_FILE_ATTRIBUTES && (r->attr & FILE_ATTRIBUTE_DIRECTORY);
+    if (dir) {
+      close();
+      OpenFolder(r->path);
+      return;
+    }
+    wstring err = r->err;
+    if (r->attr == INVALID_FILE_ATTRIBUTES || !FillNetDoc(d.get(), d, *r, &err)) {
+      close();
+      failed(*r, err);
+      return;
+    }
+    opened(d);
+    for (auto& g : groups_) g->DocLoaded(d.get());  // (now its view: text, image, hex or huge)
+    UpdateTitle();
+    UpdateStatus();
+  }, netio::WaitMs(false));
+  if (!late) {  // answered at once: as a local file
+    if (r->attr != INVALID_FILE_ATTRIBUTES && (r->attr & FILE_ATTRIBUTE_DIRECTORY)) {
+      OpenFolder(path);
+      return nullptr;
+    }
+    auto d = std::make_shared<Doc>();
+    d->path = path;
+    d->title = PathName(path);
+    d->tip = path;
+    wstring err = r->err;
+    if (r->attr == INVALID_FILE_ATTRIBUTES || !FillNetDoc(d.get(), d, *r, &err)) {
+      failed(*r, err);
+      return nullptr;
+    }
+    docs_.push_back(d);
+    opened(d);
+    g->ShowDoc(d, focus, !focus && settings::GetBool(L"workbench", L"previewTabs", true) && !restoring);
+    if (line > 0) g->GotoLine(line, col, 0, focus);
+    return d.get();
+  }
+  auto d = std::make_shared<Doc>();  // 正在打开…: an empty tab that takes nothing (not saved, not edited)
+  d->path = path;
+  d->title = PathName(path);
+  d->tip = path;
+  d->lang = PlainLang();
+  d->loading = true;
+  docs_.push_back(d);
+  *tab = d;
+  netio::OpenBegin(d);
+  g->ShowDoc(d, focus, !focus && settings::GetBool(L"workbench", L"previewTabs", true) && !restoring);
+  if (line > 0) g->GotoLine(line, col, 0, focus);  // (kept for when it is loaded)
   return d.get();
 }
 
@@ -1219,7 +1372,7 @@ void Workbench::OpenPreview(DocPtr src, bool beside) {
   if (!src) return;
   DocPtr pv;
   for (auto& d : docs_)
-    if (d->kind == DocKind::Preview && d->source.lock() == src) pv = d;
+    if (d->kind == DocKind::Preview && !d->csvTable && d->source.lock() == src) pv = d;
   if (!pv) {
     pv = std::make_shared<Doc>();
     pv->kind = DocKind::Preview;
@@ -1258,7 +1411,8 @@ bool Workbench::SaveAll() {
   bool ok = true;
   std::vector<DocPtr> list = docs_;
   for (auto& d : list)
-    if (d->dirty && (d->kind == DocKind::Text || d->kind == DocKind::Huge)) ok &= ActiveGroup()->Save(d.get(), false);
+    if (d->dirty && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Hex))
+      ok &= ActiveGroup()->Save(d.get(), false);
   return ok;
 }
 
@@ -1274,6 +1428,8 @@ bool Workbench::BackgroundWorkBlocks(const wchar_t* what) {
 
 bool Workbench::ConfirmClose(std::vector<Doc*> docs) {
   autosave::BeforeClose(docs);  // (auto-save on: what it may write is saved instead of asked about)
+  // saves of these files to a network path still being written: how they end decides what is left to ask about
+  if (!netio::WaitSaves(&docs)) return false;
   std::vector<Doc*> dirty;
   for (Doc* d : docs)
     if (d->dirty) dirty.push_back(d);
@@ -1288,18 +1444,25 @@ bool Workbench::ConfirmClose(std::vector<Doc*> docs) {
   q += L"\n\n如果不保存，你的更改将丢失。";
   // (what auto-save held back: the file changed on disk, and saving now overwrites that version)
   int changed = 0;
-  for (Doc* d : dirty)
-    if (uint64_t t = d->path.empty() ? 0 : FileTime(d->path); d->diskConflict || (t && d->DiskDiffers(t))) changed++;
+  for (Doc* d : dirty) {
+    if (d->diskConflict) changed++;  // (a file on a network path is not looked at here: the share may not answer)
+    else if (uint64_t t = d->path.empty() || IsNetworkPath(d->path) ? 0 : FileTime(d->path); t && d->DiskDiffers(t)) changed++;
+  }
   if (changed)
     q += dirty.size() == 1 ? wstring(L"\n\n注意: 此文件已被其他程序修改，保存会覆盖磁盘上的那个版本。")
                            : Format(L"\n\n注意: 其中 %d 个文件已被其他程序修改，保存会覆盖磁盘上的那些版本。", changed);
   int r = Ask(q, MB_YESNOCANCEL | MB_ICONWARNING);
   if (r == IDCANCEL) return false;
   if (r == IDYES) {
+    std::vector<Doc*> net;  // being written to a network path: closed only once written
     for (Doc* d : dirty) {
       if (!ActiveGroup()->Save(d, false)) return false;
-      if (!d->path.empty()) lhist::Saved(d->path);  // (the window may close before the watcher reports it)
+      if (netio::Saving(d)) net.push_back(d), netio::RecordHistory(d);  // (local history: once it is written)
+      else if (!d->path.empty()) lhist::Saved(d->path);  // (the window may close before the watcher reports it)
     }
+    if (!net.empty() && !netio::WaitSaves(&net)) return false;
+    for (Doc* d : net)
+      if (d->dirty) return false;  // not written (said in the status bar): the edits stay
   }
   return true;
 }
@@ -1311,10 +1474,30 @@ void Workbench::DocChanged(Doc* d) {
   UpdateStatus();
 }
 
-void Workbench::ReloadIfChanged(Doc* d, bool force) {
+void Workbench::ReloadIfChanged(Doc* d, bool force, const uint64_t* knownTime, const uint64_t* knownSize) {
   if (!d || d->path.empty() || d->loading) return;
   if (d->kind != DocKind::Text && d->kind != DocKind::Huge && d->kind != DocKind::Image && d->kind != DocKind::Hex) return;
-  uint64_t t = FileTime(d->path);
+  if (netio::Saving(d)) {  // our own write of it is in flight: looked at once that has ended
+    netio::Recheck(d);
+    return;
+  }
+  if (!knownTime && IsNetworkPath(d->path)) {  // (a share can take long to answer: looked at on a worker)
+    auto st = std::make_shared<std::pair<uint64_t, uint64_t>>();
+    wstring path = d->path;
+    std::weak_ptr<Doc> wd = Share(d);
+    RunSoon([st, path] {
+      netio::TestDelay(path);
+      st->first = FileTime(path);
+      st->second = st->first ? FileSize(path) : 0;
+    }, [this, st, wd, path, force] {
+      DocPtr p = wd.lock();
+      if (p && std::find(docs_.begin(), docs_.end(), p) != docs_.end() && IEq(p->path, path))
+        ReloadIfChanged(p.get(), force, &st->first, &st->second);
+    }, 100);
+    return;
+  }
+  auto diskSize = [&] { return knownSize ? *knownSize : FileSize(d->path); };
+  uint64_t t = knownTime ? *knownTime : FileTime(d->path);
   if (t == 0) {
     if (!d->deleted) {
       d->deleted = true;
@@ -1326,7 +1509,7 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
     d->deleted = false;
     DocChanged(d);
   }
-  if (!d->DiskDiffers(t) && !force) return;
+  if (!(knownSize ? d->DiskDiffers(t, *knownSize) : d->DiskDiffers(t)) && !force) return;
   if (!force && logview::DiskChanged(d)) return;  // a followed log: read in the background (appends only)
   if (d->diskAsking) {  // one question per document: this change is looked at once the open one is answered
     d->diskRecheck = true;
@@ -1334,14 +1517,18 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
   }
   if (d->kind == DocKind::Image) {
     d->mtime = t;
-    d->size = FileSize(d->path);
+    d->size = diskSize();
     for (auto& g : groups_)
       if (g->img->Current() == d) g->img->Reload();
     return;
   }
   if (d->kind == DocKind::Hex) {  // re-read where it is shown (the scroll position stays)
+    if (d->dirty && !d->diskConflict) {  // bytes typed over stay; Ctrl+S asks before overwriting this version
+      d->diskConflict = true;
+      Notify(L"“" + d->title + L"” 已被其他程序修改。你修改的字节仍保留，保存时会先询问是否覆盖。", 1);
+    }
     d->mtime = t;
-    d->size = FileSize(d->path);
+    d->size = diskSize();
     for (auto& g : groups_)
       if (g->hex->Current() == d) g->hex->Reload();
     DocChanged(d);
@@ -1356,7 +1543,7 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
   }
   if (d->dirty) {
     d->mtime = t;  // ask once per external change
-    d->size = FileSize(d->path);
+    d->size = diskSize();
     d->diskConflict = true;  // auto-save never overwrites it (also while asking); cleared by a reload or Ctrl+S
     UpdateStatus();
     DocPtr keep = Share(d);  // (the dialog's message loop may close the tab)
@@ -1378,7 +1565,39 @@ void Workbench::ReloadIfChanged(Doc* d, bool force) {
 
 void Workbench::CheckFilesOnDisk() {
   std::vector<DocPtr> list = docs_;
-  for (auto& d : list) ReloadIfChanged(d.get());
+  struct Item {
+    std::weak_ptr<Doc> doc;
+    wstring path;
+    uint64_t time = 0, size = 0;
+  };
+  auto remote = std::make_shared<std::vector<Item>>();
+  for (auto& d : list) {
+    if (!d->path.empty() && IsNetworkPath(d->path)) {
+      if (!diskCheckBusy_) remote->push_back({d, d->path});
+      continue;
+    }
+    ReloadIfChanged(d.get());
+  }
+  if (diskCheckBusy_) {  // (a look at them still running: once more when it is done)
+    diskCheckAgain_ = true;
+    return;
+  }
+  if (remote->empty()) return;
+  diskCheckBusy_ = true;
+  RunSoon([remote] {
+    for (auto& it : *remote) {
+      netio::TestDelay(it.path);
+      it.time = FileTime(it.path);
+      it.size = it.time ? FileSize(it.path) : 0;
+    }
+  }, [this, remote] {
+    diskCheckBusy_ = false;
+    for (auto& it : *remote) {
+      DocPtr d = it.doc.lock();
+      if (d && std::find(docs_.begin(), docs_.end(), d) != docs_.end() && IEq(d->path, it.path)) ReloadIfChanged(d.get(), false, &it.time, &it.size);
+    }
+    if (std::exchange(diskCheckAgain_, false)) CheckFilesOnDisk();
+  }, 100);
 }
 
 // ---------------------------------------------------------------- code navigation
@@ -1469,6 +1688,47 @@ void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstri
 }
 
 void Workbench::OnFsChanged(const std::vector<wstring>& paths) {
+  // the folder itself, from a watcher that went with it: the folder (or its share) may be gone. Looked at in the
+  // background first: on a share that dropped, every look into it would hold up the window for its timeout
+  if (!root.empty() && watcher_ && !watcher_->Alive())
+    for (auto& p : paths)
+      if (IEq(p, root)) return ProbeRoot(true);
+  OnFsChangedNow(paths);
+}
+
+void Workbench::ProbeRoot(bool lost) {
+  if (root.empty() || rootProbing_) return;
+  rootProbing_ = true;
+  wstring dir = root;
+  auto there = std::make_shared<std::atomic<bool>>(false);
+  auto late = std::make_shared<bool>(false);
+  *late = RunSoon([dir, there] { *there = IsDir(dir); }, [this, dir, there, late, lost] {
+    rootProbing_ = false;
+    if (!IEq(dir, root)) return;  // (another folder since)
+    if (*there) {
+      bool was = rootLost_;
+      rootLost_ = false;
+      KillTimer(hwnd, TIMER_ROOT);
+      watcher_ = std::make_unique<FsWatcher>(root, [this](std::vector<wstring> v) { OnFsChanged(v); });
+      if (was) UpdateStatus();
+      if (was) Notify(L"已重新连接到 " + root + L"。");
+      OnFsChangedNow({root});  // (everything again: what changed meanwhile was not seen)
+      CheckFilesOnDisk();
+      return;
+    }
+    // not there: answered at once (deleted, or the share says so) — shown as it is; or no answer (the share is
+    // offline) — nothing in it is touched. Looked for again every few seconds either way.
+    if (!*late && lost) OnFsChangedNow({root});
+    if (*late && !rootLost_) Notify(L"无法访问文件夹 " + root + L"（网络已断开？）。恢复访问后会自动重新连接。", 1);
+    if (!rootLost_) {
+      rootLost_ = true;
+      UpdateStatus();
+    }
+    SetTimer(hwnd, TIMER_ROOT, 5000, nullptr);
+  });
+}
+
+void Workbench::OnFsChangedNow(const std::vector<wstring>& paths) {
   explorer->OnFsChanged(paths);
   bool work = false;
   for (auto& p : paths) {
@@ -1476,7 +1736,9 @@ void Workbench::OnFsChanged(const std::vector<wstring>& paths) {
     if (!git::IsInternalPath(p)) {
       work = true;
       // a save of ours leaves the document's time stamp equal to the file's
-      bool own = d && d->kind == DocKind::Text && d->mtime && !d->DiskDiffers(FileTime(p));
+      bool own = d && d->kind == DocKind::Text && d->mtime &&
+                 (IsNetworkPath(p) ? netio::Saving(d.get()) || netio::WroteRecently(p)  // (not looked at: the share may not answer)
+                                   : !d->DiskDiffers(FileTime(p)));
       auto st = git::RepoFor(p);
       review::FileChanged(p, st->repo ? st->top : L"", own);
       if (!own) autosave::BeforeExternal(p);  // (a held auto-save version is recorded before the other program's)
@@ -1506,13 +1768,90 @@ void Workbench::RecordRecentFolder(const wstring& dir) {
   settings::SetList(L"recent", L"folder", list);
 }
 
-void Workbench::OpenFolder(const wstring& dirIn, bool restoreSession) {
+void Workbench::OpenFolder(const wstring& dirIn, bool restoreSession, bool wait) {
   wstring dir = NormPath(FullPath(dirIn));
-  if (!IsDir(dir)) {
-    Notify(L"文件夹不存在: " + dir, 2);
+  if (!wait) return ConnectFolder(dir, restoreSession, nullptr);
+  if (!IsDir(dir)) return Notify(L"文件夹不存在: " + dir, 2);
+  OpenFolderNow(dir, restoreSession);
+}
+
+uint64_t Workbench::BeginWait(const wstring& text, const wstring& tip, std::function<void()> cancel) {
+  wait_ = {++waitSeq_, text, tip, std::move(cancel)};
+  UpdateStatus();
+  return wait_.token;
+}
+
+void Workbench::EndWait(uint64_t token) {
+  if (!token || wait_.token != token) return;
+  wait_ = {};
+  UpdateStatus();
+}
+
+std::function<void(bool)> Workbench::StopConnecting() {
+  connectGen_++;  // (the answer of the one being looked for is dropped)
+  if (!connecting_.empty()) {
+    connecting_.clear();
+    EndWait(std::exchange(connectWait_, 0));
+    explorer->SetConnecting(L"");
+  }
+  return std::exchange(connectAfter_, nullptr);
+}
+
+void Workbench::ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool)> after) {
+  bool quiet = (bool)after;  // (the last folder at startup: not there is no news)
+  // a newer request replaces one still waiting; what was to follow that one (at startup) follows this one
+  if (auto prev = StopConnecting()) {
+    after = [after, prev](bool opened) {
+      if (after) after(opened);
+      prev(opened);
+    };
+  }
+  if (IEq(dir, root)) {
+    if (after) after(true);
     return;
   }
+  uint64_t gen = connectGen_;
+  auto attr = std::make_shared<std::atomic<DWORD>>(INVALID_FILE_ATTRIBUTES);
+  auto late = std::make_shared<bool>(false);
+  bool pending = RunSoon([dir, attr] { *attr = GetFileAttributesW(dir.c_str()); }, [this, gen, dir, attr, late, restoreSession, quiet, after] {
+    if (gen != connectGen_) return;  // replaced or cancelled
+    std::function<void(bool)> then = StopConnecting();
+    if (!*late) then = after;  // (answered at once: connectAfter_ was not set)
+    DWORD a = *attr;
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+      if (a != INVALID_FILE_ATTRIBUTES && !quiet) OpenFile(dir, -1, -1, -1, true);  // (a file, given on the command line)
+      else if (!quiet) Notify((IsNetworkPath(dir) ? L"无法访问文件夹: " : L"文件夹不存在: ") + dir, 2);
+      if (then) then(false);
+      return;
+    }
+    // the last folder, reopened at startup, came late: the files the user opened meanwhile are not closed for it
+    if (quiet && *late && !docs_.empty()) {
+      Notify(L"上次的文件夹 " + dir + L" 现在可以访问了。已打开了其他文件，因此没有自动切换；可从“打开最近的文件夹”中打开。", 1);
+      if (then) then(false);
+      return;
+    }
+    OpenFolderNow(dir, restoreSession);
+    if (then) then(IEq(root, dir));
+  });
+  *late = pending;
+  if (!pending) return;
+  connecting_ = dir;
+  connectAfter_ = after;
+  explorer->SetConnecting(dir);
+  wstring name = dir.size() <= 40 || PathName(dir).empty() ? dir : PathName(dir);
+  connectWait_ = BeginWait(L"正在连接 " + name + L"…", L"正在连接 " + dir + L"\n点击取消", [this] {
+    connectWait_ = 0;  // (its status item is gone already)
+    if (auto a = StopConnecting()) a(false);
+  });
+}
+
+void Workbench::OpenFolderNow(const wstring& dir, bool restoreSession) {
   if (IEq(dir, root)) return;
+  // another folder still being looked for: this newer request replaces it (what was to follow it, follows this)
+  std::function<void(bool)> then = connecting_.empty() ? nullptr : StopConnecting();
+  ScopeExit followUp{[&] {
+    if (then) then(IEq(root, dir));
+  }};
   if (BackgroundWorkBlocks(L"切换文件夹")) return;
   // close current documents
   std::vector<Doc*> all;
@@ -1528,6 +1867,8 @@ void Workbench::OpenFolder(const wstring& dirIn, bool restoreSession) {
   BackupClear();
   root = dir;
   untitledCounter_ = 0;
+  rootLost_ = false;
+  KillTimer(hwnd, TIMER_ROOT);
   watcher_.reset();
   watcher_ = std::make_unique<FsWatcher>(root, [this](std::vector<wstring> v) { OnFsChanged(v); });
   explorer->SetRoot(root);
@@ -1557,7 +1898,7 @@ void Workbench::OpenFolder(const wstring& dirIn, bool restoreSession) {
       if (parts.size() < 3) continue;
       int gi = std::clamp(_wtoi(parts[0].c_str()), 0, (int)groups_.size() - 1);
       bool wanted = entry[gi]++ == settings::GetInt(sec.c_str(), Format(L"active%d", gi).c_str(), 0);
-      if (!IsFile(parts[1])) continue;
+      if (!IsNetworkPath(parts[1]) && !IsFile(parts[1])) continue;  // (a network path: looked at by OpenFile, on a worker)
       Doc* d = OpenFile(parts[1], -1, -1, gi, false);
       int line = _wtoi(parts[2].c_str());
       if (d && line > 1) groups_[gi]->GotoLine(line, -1, 0, false);
@@ -1590,6 +1931,8 @@ void Workbench::CloseFolder() {
   groups_[0]->CloseAll(false);
   BackupClear();
   root.clear();
+  rootLost_ = false;
+  KillTimer(hwnd, TIMER_ROOT);
   watcher_.reset();
   explorer->SetRoot(L"");
   search->Clear();
@@ -1855,18 +2198,21 @@ void Workbench::BackupAdopt() {
       wstring path = fi != info.end() ? fi->second[1] : L"", mtime = fi != info.end() ? fi->second[3] : L"";
       wstring lang = fi != info.end() && fi->second.size() > 4 ? fi->second[4] : L"";
       DocPtr doc;
-      if (!path.empty() && IsFile(path)) {
+      wstring deferred;
+      if (!path.empty() && (IsNetworkPath(path) || IsFile(path))) {
         Doc* d = OpenFile(path, -1, -1, 0, true);
         if (d && d->kind == DocKind::Text && !d->binary && !d->readOnly) {
           // the file changed after the backup: auto-save must not write the older text over it (saved by hand
-          // after comparing, or reverted; the status bar says auto-save is paused for it)
-          if (std::to_wstring(d->mtime) != mtime) moved++, d->diskConflict = true;
+          // after comparing, or reverted; the status bar says auto-save is paused for it). A file on a network
+          // path still being read: compared once it is (BackupApplyPending).
+          if (d->loading && IsNetworkPath(path)) deferred = mtime;
+          else if (std::to_wstring(d->mtime) != mtime) moved++, d->diskConflict = true;
           doc = FindDoc(path);
         }
       }
       // never saved, the file is gone, or it can no longer be edited in place: the text comes back untitled
       if (!doc) doc = BackupUntitled(path, lang);
-      backupPending_.push_back({doc, std::move(text), file, path, lang});
+      backupPending_.push_back({doc, std::move(text), file, path, lang, false, deferred});
       restored++;
     }
   }
@@ -1901,6 +2247,11 @@ bool Workbench::BackupApplyPending() {
     }
     // loaded as something that cannot take the text (binary, read-only, too large): untitled instead
     if (d->kind != DocKind::Text || !d->sdoc || d->binary || d->readOnly) d = BackupUntitled(p.path, p.lang);
+    else if (!p.mtime.empty() && std::to_wstring(d->mtime) != p.mtime) {  // (BackupAdopt: read from a network path)
+      d->diskConflict = true;
+      Notify(L"“" + d->title + L"” 在上次未保存的更改之后被改动过，保存前请先比较。", 1);
+    }
+    p.mtime.clear();
     if (DocText(d.get()) != p.text) {
       // through the editor the document is shown in, so the change is undoable and marks the tab unsaved
       EditorGroup* g = nullptr;
@@ -1977,6 +2328,14 @@ void Workbench::Restore(const std::vector<wstring>& args) {
   }
   if (!args.empty()) {
     HandleArgs(args, L"");
+    if (!connecting_.empty()) {  // (a share slow to answer: 正在连接…; what a start without a folder does, after)
+      connectAfter_ = [this](bool) {
+        status->noFolder = root.empty();
+        UpdateStatus();
+        if (root.empty()) BackupAdopt();
+      };
+      return;
+    }
     if (!root.empty() || !docs_.empty()) {
       if (root.empty()) BackupAdopt();
       return;
@@ -1985,12 +2344,15 @@ void Workbench::Restore(const std::vector<wstring>& args) {
   // "新建窗口" asks for a window with no folder, rather than a second one on the last folder
   bool empty = std::find(args.begin(), args.end(), L"--empty") != args.end();
   wstring last = empty ? L"" : settings::Get(L"app", L"lastFolder");
-  if (!last.empty() && IsDir(last)) OpenFolder(last, true);
-  else {
+  // (looked for in the background: a share that is offline or slow must not hold up the window at startup; until
+  // it answers, the window works without a folder and says 正在连接…)
+  auto noFolder = [this] {
     status->noFolder = root.empty();
     UpdateStatus();
-  }
-  if (root.empty()) BackupAdopt();  // OpenFolder did it for a workspace
+    if (root.empty()) BackupAdopt();  // OpenFolder did it for a workspace
+  };
+  if (last.empty()) return noFolder();
+  ConnectFolder(NormPath(FullPath(last)), true, [noFolder](bool) { noFolder(); });
 }
 
 bool Workbench::ParsePathArg(const wstring& arg, const wstring& cwd, wstring& path, int& line) {
@@ -2010,19 +2372,42 @@ bool Workbench::ParsePathArg(const wstring& arg, const wstring& cwd, wstring& pa
 
 void Workbench::HandleArgs(const std::vector<wstring>& args, const wstring& cwd) {
   std::vector<wstring> files;
-  wstring folder;
+  wstring folder, slow;
+  int paths = 0;
   for (auto& a : args) {
     wstring p;
     int line = -1;
     if (!ParsePathArg(a, cwd, p, line)) continue;
+    paths++;
+    // a path on a share that does not answer at once, given alone: looked for in the background (正在连接…), and
+    // opened as what it turns out to be (ConnectFolder opens a file as a file)
+    if (paths == 1 && IsNetworkPath(p) && line <= 0) {
+      std::optional<bool> dir = IsDirWithin(p);
+      if (!dir) {
+        slow = p;
+        continue;
+      }
+      if (*dir) folder = p;
+      else files.push_back(p);
+      continue;
+    }
+    if (IsNetworkPath(p) && (line > 0 || paths > 1)) {  // (not looked at here: OpenFile does, on a worker; a folder
+      files.push_back(line > 0 ? p + L"\t" + std::to_wstring(line) : p);  // then opens as the folder)
+      continue;
+    }
     if (IsDir(p)) folder = p;
     else files.push_back(line > 0 ? p + L"\t" + std::to_wstring(line) : p);
   }
-  if (!folder.empty()) OpenFolder(folder, files.empty());
+  if (!slow.empty()) {
+    if (paths == 1) ConnectFolder(NormPath(FullPath(slow)), true, nullptr);
+    else if (IsDir(slow)) folder = slow;  // (with others: waited for, as before)
+    else files.insert(files.begin(), slow);
+  }
+  if (!folder.empty()) OpenFolder(folder, files.empty(), true);  // (IsDir answered: the files opened next go in it)
   for (auto& f : files) {
     auto parts = Split(f, L'\t');
     int line = parts.size() > 1 ? _wtoi(parts[1].c_str()) : -1;
-    if (!IsFile(parts[0])) {
+    if (!IsNetworkPath(parts[0]) && !IsFile(parts[0])) {  // (a network path: looked at by OpenFile, on a worker)
       // create on save: open an empty document bound to the path
       Notify(L"文件不存在: " + parts[0], 1);
       continue;
@@ -2053,6 +2438,27 @@ void Workbench::UpdateStatus() {
   auto& R = status->right;
   L.clear();
   R.clear();
+  if (wait_.token) {  // a path slow to answer (正在连接…): click cancels
+    StatusItem w;
+    w.icon = ic::Sync;
+    w.text = wait_.text;
+    w.tip = wait_.tip;
+    w.onClick = [this] {
+      auto c = std::move(wait_.cancel);
+      wait_ = {};
+      UpdateStatus();
+      if (c) c();
+    };
+    L.push_back(w);
+  }
+  if (rootLost_) {
+    StatusItem w;
+    w.icon = ic::Warning;
+    w.text = L"无法访问文件夹";
+    w.tip = L"无法访问 " + root + L"（网络已断开？）\n每隔几秒会重试，恢复后自动重新连接。点击立即重试";
+    w.onClick = [this] { ProbeRoot(false); };
+    L.push_back(w);
+  }
   // the selected repository follows the active editor, as in VS Code
   Doc* ad = ActiveDoc();
   static wstring followed;
@@ -2094,6 +2500,7 @@ void Workbench::UpdateStatus() {
     };
     L.push_back(sync);
   }
+  netio::AddStatusItems(L);  // files being opened from / saved to a network path
   tasks::AddStatusItems(L);  // running tasks
   submodule::AddStatusItems(L);  // a submodule command running (cancellable)
   formatter::AddStatusItems(L);  // a format running, the last one failing
@@ -2153,7 +2560,7 @@ void Workbench::UpdateStatus() {
       hm.icon = ic::Database;
       if (d->huge->Indexed()) hm.text = L"大文件 · " + FormatCount(d->huge->LineCount()) + L" 行";
       else hm.text = Format(L"正在索引 %d%%", (int)(d->huge->Progress() * 100));
-      hm.tip = L"大文件模式：" + FormatSize(d->size) + L"，内存映射，按需解码";
+      hm.tip = L"大文件模式：" + FormatSize(d->size) + L"，按需读取和解码（不锁定文件）";
       R.push_back(hm);
     }
     if (d->kind == DocKind::Text && !d->binary) {
@@ -2186,6 +2593,7 @@ void Workbench::UpdateStatus() {
   }
   autosave::AddStatusItems(R, d);  // (auto-save on: a quiet icon; paused or failing: a warning)
   logview::AddStatusItems(L, R, d);  // following the end of a log; a line filter running / shown
+  csvview::AddStatusItems(L, R, d);  // CSV: the caret column, the delimiter; a table: row / column
   if (editorZoom != 0) {
     StatusItem z;
     z.icon = ic::TextSize;
@@ -2431,10 +2839,14 @@ struct PromptState {
   bool done = false, ok = false;
   HWND edit = nullptr;
   wstring value;
+  DlgScale scale;
 };
 LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   auto* st = (PromptState*)GetWindowLongPtrW(h, GWLP_USERDATA);
   switch (m) {
+    case WM_DPICHANGED:
+      if (st) st->scale.OnDpiChanged(h, w, l);
+      return 0;
     case WM_COMMAND:
       if (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) {
         if (st) {
@@ -2493,33 +2905,31 @@ bool Workbench::Prompt(const wstring& title, const wstring& label, wstring& valu
     RegisterClassW(&wc);
     reg = true;
   }
-  float s = dpi / 96.f;
-  auto P = [s](int v) { return (int)(v * s); };
+  PromptState st;
+  st.value = value;
+  st.scale.dpi = dpi;
+  auto P = [&](int v) { return st.scale.P(v); };
   RECT wr;
   GetWindowRect(hwnd, &wr);
   RECT rc{0, 0, P(420), P(132)};
-  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, (UINT)dpi);
+  // (the frame is the monitor's: with --test-dpi only the contents follow the test scale)
+  AdjustWindowRectExForDpi(&rc, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, GetDpiForWindow(hwnd));
   int w = rc.right - rc.left, h = rc.bottom - rc.top;
   int x = wr.left + (wr.right - wr.left - w) / 2, y = wr.top + P(120);
-  PromptState st;
-  st.value = value;
   HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"GlancePrompt", title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w,
                              h, hwnd, nullptr, g_hInst, nullptr);
   SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
   ApplyWindowDark(dlg, g_theme.dark);
-  HFONT font = UiHFont(dpi);
-  HWND lbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE, P(16), P(14), P(388), P(20), dlg, nullptr,
-                             g_hInst, nullptr);
-  st.edit = CreateWindowExW(0, L"EDIT", value.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, P(16),
-                            P(40), P(388), P(26), dlg, (HMENU)100, g_hInst, nullptr);
-  HWND ok = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, P(224), P(86),
-                            P(86), P(28), dlg, (HMENU)IDOK, g_hInst, nullptr);
-  HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP, P(318), P(86), P(86), P(28), dlg,
-                                (HMENU)IDCANCEL, g_hInst, nullptr);
-  for (HWND c : {lbl, st.edit, ok, cancel}) {
-    SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+  auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+    return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, dlg, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+  };
+  HWND lbl = st.scale.Add(make(L"STATIC", label.c_str(), 0, 0), 16, 14, 388, 20);
+  st.edit = st.scale.Add(make(L"EDIT", value.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 100), 16, 40, 388, 26, false, 4);
+  CentreEditLine(st.edit, true);
+  HWND ok = st.scale.Add(make(L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK), 224, 86, 86, 28);
+  HWND cancel = st.scale.Add(make(L"BUTTON", L"取消", WS_TABSTOP, IDCANCEL), 318, 86, 86, 28);
+  for (HWND c : {lbl, st.edit, ok, cancel})
     if (g_theme.dark) SetWindowTheme(c, L"DarkMode_Explorer", nullptr);
-  }
   // select the name part (before the extension) like VSCode's rename
   size_t dot = value.rfind(L'.');
   SendMessageW(st.edit, EM_SETSEL, 0, dot != wstring::npos && dot > 0 ? (LPARAM)dot : -1);
@@ -2676,6 +3086,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"workbench.gotoLine", L"转到行/列...", L"Ctrl+G", [this] {
     Doc* d = ActiveDoc();
     if (d && d->kind == DocKind::Hex && ActiveGroup()->hex->Current() == d) return ActiveGroup()->hex->PromptGoto();  // 转到偏移量
+    if (csvview::GotoPrompt(ActiveGroup())) return;  // 转到行 (a table)
     quick->Open(L":");
   }, hasDoc);
   cmds::Add(L"file.new", L"新建文本文件", L"Ctrl+N", [this] { NewFile(); });
@@ -2865,6 +3276,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.toggleFormatOnSave", L"切换保存时格式化", L"", [] { formatter::ToggleOnSave(); });
   texttools::RegisterCommands();  // 文本工具: JSON / lines / encode-decode / insert (texttools.h)
   logview::RegisterCommands();    // 日志: 跟随文件末尾 / 筛选行 (logview.h)
+  csvview::RegisterCommands();   // CSV: 以表格查看 / 设置分隔符 / 按 CSV 查看 (csvview.h)
   cli::RegisterCommands();        // 设置 Glance 为 Git 的编辑器和比较工具 (cli.h)
   cmds::Add(L"editor.toggleWordWrap", L"切换自动换行", L"Alt+Z", [this] {
     bool on = !settings::GetBool(L"editor", L"wordWrap", false);
@@ -3296,6 +3708,8 @@ wstring Workbench::StateDump() {
                             d->lang ? d->lang->id : L"-", EncName(d->fmt).c_str(), EolName(d->fmt.eol));
       if (d->dirty) info += L" dirty";
       if (d->loading) info += L" loading";
+      if (netio::Opening(d)) info += L" opening";
+      if (netio::Saving(d)) info += L" saving";
       if (d->plain) info += L" plain";
       if (d->kind == DocKind::Huge && d->huge)
         info += Format(L" lines=%llu indexed=%d", (unsigned long long)d->huge->LineCount(), (int)d->huge->Indexed());
@@ -3317,6 +3731,8 @@ wstring Workbench::StateDump() {
   auto idx = fileindex::Get();
   kv(L"indexedFiles", std::to_wstring(idx ? idx->size() : 0));
   kv(L"status", status->message);
+  if (wait_.token) kv(L"waiting", wait_.text);  // (正在连接…)
+  if (rootLost_) kv(L"rootLost", L"1");
   wchar_t title[256];
   GetWindowTextW(hwnd, title, 256);
   kv(L"title", title);
@@ -3384,6 +3800,29 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
       SendMessageW(cur, WM_MOUSEMOVE, 0, MAKELPARAM(c.x, c.y));
       last = cur;
     } else HideTip();
+  } else if (cmd == L"dlgdpi") {  // dlgdpi <dpi>: the open prompt dialog is told it moved to a monitor with that DPI
+    struct Find {
+      HWND found = nullptr;
+    } f;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM p) -> BOOL {
+      wchar_t cls[32] = {};
+      GetClassNameW(h, cls, 32);
+      if (IsWindowVisible(h) && wcsncmp(cls, L"GlancePrompt", 12) == 0) return ((Find*)p)->found = h, FALSE;
+      return TRUE;
+    }, (LPARAM)&f);
+    UINT nd = (UINT)_wtoi(arg.c_str());
+    if (!f.found || nd < 96) out = L"error: no prompt dialog, or a bad DPI";
+    else {
+      static HWND lastDlg;
+      static UINT lastDpi;
+      if (lastDlg != f.found) lastDlg = f.found, lastDpi = GetDpiForWindow(f.found);
+      RECT r;
+      GetWindowRect(f.found, &r);
+      UINT od = lastDpi;
+      lastDpi = nd;
+      RECT s{r.left, r.top, r.left + MulDiv(r.right - r.left, nd, od), r.top + MulDiv(r.bottom - r.top, nd, od)};
+      SendMessageW(f.found, WM_DPICHANGED, MAKEWPARAM(nd, nd), (LPARAM)&s);
+    }
   } else if (cmd == L"patch") {  // patch <file>: applies the patch text in a file, as if it were on the clipboard
     string raw;
     if (ReadAll(arg, raw, 64u << 20)) patch::Apply(Widen(raw));
@@ -3483,6 +3922,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     else if (name == L"scm") out = scm->Remote(op, oparg);
     else if (name == L"outline") out = outline->Remote(op, oparg);
     else if (name == L"editor" && ActiveGroup()) out = ActiveGroup()->Remote(op, oparg);
+    else if (name == L"csv") out = csvview::Remote(op, oparg);  // the CSV table (csvview.h)
     else out = L"error: view explorer|search|scm|outline|editor <op> [arg]";
   }
   else if (cmd == L"termlink") {  // termlink <x> <y>: Ctrl+click at a point of the terminal (DIPs)
@@ -3525,6 +3965,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     out = lhist::Remote(arg.substr(0, s1), s1 == wstring::npos ? L"" : Trim(arg.substr(s1 + 1)));
   }
   else if (cmd == L"autosave") out = autosave::Remote(arg);
+  else if (cmd == L"net") out = netio::Remote(arg);  // net state|delay <ms> (netio.h; the delay is a test hook)
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
   else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
   else if (cmd == L"quit") PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -3587,6 +4028,8 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
         RefreshBufferCompares();
       } else if (wp == TIMER_BACKUP) {
         BackupUnsaved();
+      } else if (wp == TIMER_ROOT) {
+        ProbeRoot(false);
       } else if (wp == TIMER_REVIEW) {
         KillTimer(hwnd, TIMER_REVIEW);
         ReconcileReview();
@@ -3648,6 +4091,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       std::vector<Doc*> all;
       for (auto& d : docs_) all.push_back(d.get());
       if (!ConfirmClose(all)) return 0;
+      if (!netio::WaitSaves(nullptr)) return 0;  // (writes of tabs closed before: the process must not cut them off)
       SaveSession();
       for (auto& d : docs_) d->dirty = false;
       BackupClear();

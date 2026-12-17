@@ -285,6 +285,45 @@ void ResetThemeBrushes() {
 
 void ApplyDarkScrollbars(HWND h) { SetWindowTheme(h, g_theme.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr); }
 
+// ---------------------------------------------------------------- DlgScale
+DlgScale::~DlgScale() {
+  if (mono_) DeleteObject(mono_);
+}
+
+HFONT DlgScale::Mono() {
+  if (mono_ && monoDpi_ == dpi) return mono_;
+  if (mono_) DeleteObject(mono_);
+  monoDpi_ = dpi;
+  mono_ = CreateFontW(-P(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                      CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+  return mono_;
+}
+
+void DlgScale::PlaceOne(const Item& it) {
+  MoveWindow(it.h, P(it.x), P(it.y), P(it.w), P(it.hgt), TRUE);
+  SendMessageW(it.h, WM_SETFONT, (WPARAM)(it.mono ? Mono() : UiHFont(dpi)), TRUE);
+  if (it.margin) SendMessageW(it.h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(P(it.margin), P(it.margin)));
+}
+
+HWND DlgScale::Add(HWND h, int x, int y, int w, int hgt, bool mono, int margin) {
+  if (!h) return h;
+  items.push_back({h, x, y, w, hgt, mono, margin});
+  PlaceOne(items.back());
+  return h;
+}
+
+void DlgScale::Place() {
+  for (auto& it : items) PlaceOne(it);
+}
+
+void DlgScale::OnDpiChanged(HWND dlg, WPARAM wp, LPARAM lp) {
+  dpi = g_testDpi > 0 ? g_testDpi : (float)HIWORD(wp);
+  const RECT* r = (const RECT*)lp;
+  SetWindowPos(dlg, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+  Place();
+  InvalidateRect(dlg, nullptr, TRUE);
+}
+
 TextInput::~TextInput() {
   if (hwnd && IsWindow(hwnd)) DestroyWindow(hwnd);
 }
@@ -295,6 +334,7 @@ void TextInput::Create(HWND parent, bool multiline, const wchar_t* cue) {
   if (multiline) style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
   hwnd = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, parent, nullptr, g_hInst, nullptr);
   SetWindowSubclass(hwnd, &TextInput::SubProc, 1, (DWORD_PTR)this);
+  if (!multiline) CentreEditLine(hwnd);
   fontDpi_ = 0;  // (a new window: no font yet)
   ApplyFont(WindowDpi(hwnd));
   if (cue) SetCue(cue);
@@ -328,6 +368,113 @@ void TextInput::ApplyFont(float dpi) {
   SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(m, m));
 }
 
+// ---------------------------------------------------------------- CentreEditLine
+namespace {
+struct LinePad {
+  int ascent = 0, height = 0, em = 0, pad = 0;
+  bool border = false;
+};
+
+void MeasureLine(HWND h, LinePad& lp) {
+  TEXTMETRICW tm{};
+  if (HDC dc = GetDC(h)) {
+    HFONT f = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
+    HGDIOBJ old = SelectObject(dc, f ? (HGDIOBJ)f : GetStockObject(SYSTEM_FONT));
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(h, dc);
+  }
+  lp.ascent = tm.tmAscent, lp.height = tm.tmHeight, lp.em = tm.tmHeight - tm.tmInternalLeading;
+}
+
+int PadFor(const LinePad& lp, int boxH) {
+  if (lp.height <= 0) return 0;
+  // The visual centre of a line (between Latin capitals' and CJK ideographs' middles) is ~0.35 em above the baseline.
+  float centre = lp.ascent - 0.35f * lp.em;
+  int pad = (int)std::floor(boxH / 2.f - centre + 0.5f);
+  return std::clamp(pad, 0, std::max(0, boxH - lp.height));
+}
+
+void Reframe(HWND h) {
+  SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// The non-client part, in window coordinates: the border, and the strip in the box's background.
+void PaintFrame(HWND h, HDC dc, const LinePad& lp) {
+  RECT wr, cr;
+  GetWindowRect(h, &wr);
+  GetClientRect(h, &cr);
+  POINT o{0, 0};
+  ClientToScreen(h, &o);
+  int cx = o.x - wr.left, cy = o.y - wr.top;
+  if (lp.border) {
+    RECT all{0, 0, wr.right - wr.left, wr.bottom - wr.top};
+    HBRUSH b = CreateSolidBrush(CR(GetFocus() == h ? g_theme.focusBorder : g_theme.inputBorder));
+    FrameRect(dc, &all, b);
+    DeleteObject(b);
+  }
+  if (lp.pad <= 0) return;
+  RECT strip{cx, cy - lp.pad, cx + cr.right, cy};
+  HBRUSH br = (HBRUSH)SendMessageW(GetParent(h), WM_CTLCOLOREDIT, (WPARAM)dc, (LPARAM)h);
+  FillRect(dc, &strip, br ? br : InputBrush());
+}
+
+LRESULT CALLBACK CentreProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
+  auto* lp = (LinePad*)ref;
+  switch (m) {
+    case WM_SETFONT: {
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      MeasureLine(h, *lp);
+      Reframe(h);
+      return r;
+    }
+    case WM_NCCALCSIZE: {
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      RECT* rc = (RECT*)l;  // (with wParam TRUE: rgrc[0] of NCCALCSIZE_PARAMS, its first member)
+      if (lp->border) InflateRect(rc, -1, -1);
+      lp->pad = PadFor(*lp, rc->bottom - rc->top);
+      rc->top += lp->pad;
+      return r;
+    }
+    case WM_NCPAINT: {
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      if (HDC dc = GetWindowDC(h)) {
+        PaintFrame(h, dc, *lp);
+        ReleaseDC(h, dc);
+      }
+      return r;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+      if (lp->border) RedrawWindow(h, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+      break;
+    case WM_PRINT: {  // (PrintWindow, screenshots)
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      if (l & PRF_NONCLIENT) PaintFrame(h, (HDC)w, *lp);
+      return r;
+    }
+    case WM_NCHITTEST: {  // the strip is part of the box: a click there places the caret like one on the text
+      LRESULT r = DefSubclassProc(h, m, w, l);
+      return r == HTNOWHERE || r == HTBORDER ? HTCLIENT : r;
+    }
+    case WM_NCDESTROY:
+      RemoveWindowSubclass(h, &CentreProc, 2);
+      delete lp;
+      break;
+  }
+  return DefSubclassProc(h, m, w, l);
+}
+}  // namespace
+
+void CentreEditLine(HWND edit, bool border) {
+  if (!edit) return;
+  auto* lp = new LinePad;
+  lp->border = border;
+  MeasureLine(edit, *lp);
+  SetWindowSubclass(edit, &CentreProc, 2, (DWORD_PTR)lp);
+  Reframe(edit);
+}
+
 wstring TextInput::Text() const {
   int n = GetWindowTextLengthW(hwnd);
   wstring s(n, 0);
@@ -344,7 +491,17 @@ void TextInput::SelectAll() { SendMessageW(hwnd, EM_SETSEL, 0, -1); }
 void TextInput::Focus() { SetFocus(hwnd); }
 void TextInput::Move(int x, int y, int w, int h) {
   ApplyFont(WindowDpi(hwnd));  // (after a move to a monitor with another scale: the font follows the box)
+  RECT old{};
+  GetWindowRect(hwnd, &old);
   MoveWindow(hwnd, x, y, std::max(0, w), std::max(0, h), TRUE);
+  if (!multiline_ && old.right - old.left != std::max(0, w)) {
+    // A single-line box keeps its horizontal scroll when it widens: text set while it was still narrow (before the
+    // first layout) would stay scrolled out of view. Scroll home, then just far enough to show the caret again.
+    DWORD s = 0, e = 0;
+    SendMessageW(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+    SendMessageW(hwnd, EM_SETSEL, 0, 0);
+    SendMessageW(hwnd, EM_SETSEL, s, e);
+  }
 }
 void TextInput::Show(bool on) { ShowWindow(hwnd, on ? SW_SHOWNA : SW_HIDE); }
 

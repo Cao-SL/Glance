@@ -187,6 +187,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
-  // Process teardown frees everything; skip destructors so exit is instant even with huge files mapped.
+  // Process teardown frees everything; skip destructors so exit is instant even with huge files open.
   ExitProcess((UINT)msg.wParam);
 }

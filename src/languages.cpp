@@ -156,6 +156,9 @@ static std::vector<Lang> BuildLangs() {
   auto add = [&](Lang l) { v.push_back(std::move(l)); };
   add({L"plaintext", L"纯文本", nullptr, L"txt text", L"", {}, nullptr, nullptr, nullptr, {}, false, {}});
   add({L"log", L"Log", nullptr, L"log out", L"", {}, nullptr, nullptr, nullptr, {}, false, {}});
+  // (no lexer: the columns are coloured by csv::StyleNeeded)
+  add({L"csv", L"CSV", nullptr, L"csv psv", L"", {}, nullptr, nullptr, nullptr, {}, false, {}});
+  add({L"tsv", L"TSV", nullptr, L"tsv tab", L"", {}, nullptr, nullptr, nullptr, {}, false, {}});
   add({L"cpp", L"C++", "cpp", L"cpp cc cxx c++ hpp hh hxx h++ h inl ipp ixx cppm tpp", L"",
        {kCppCtrl, kCppKw}, "//", "/*", "*/", CPPMAP, false, kFoldProps});
   add({L"c", L"C", "cpp", L"c", L"", {kCppCtrl, kCppKw}, "//", "/*", "*/", CPPMAP, false, kFoldProps});

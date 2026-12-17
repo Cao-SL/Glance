@@ -4,11 +4,13 @@
 #include "blame.h"
 #include "bookmarks.h"
 #include "breadcrumbs.h"
+#include "csvview.h"
 #include "stickyscroll.h"
 #include "droptarget.h"
 #include "hexview.h"
 #include "localhistory.h"
 #include "logview.h"
+#include "netio.h"
 
 #include <ILoader.h>
 #include <chrono>
@@ -155,6 +157,10 @@ bool LoadDoc(const DocPtr& d, wstring* err) {
     if (err) *err = LastErrorText();
     return false;
   }
+  return LoadDocBytes(d, std::move(data), err);
+}
+
+bool LoadDocBytes(const DocPtr& d, std::shared_ptr<string> data, wstring* err) {
   if (LooksBinary(data->data(), data->size())) {
     d->binary = true;
     d->readOnly = true;
@@ -245,6 +251,7 @@ bool EditorGroup::CreateGroup(HWND parent) {
     if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
   };
   hex->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  table.reset(csvview::Create(this));
   diff = std::make_unique<DiffView>();
   diff->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   diff->onState = [this] {
@@ -381,6 +388,7 @@ void EditorGroup::ApplyTheme() {
   md->ApplyZoom(g_wb->editorZoom);
   diff->ApplyZoom(g_wb->editorZoom);
   hex->ApplyZoom(g_wb->editorZoom);
+  table->ApplyZoom(g_wb->editorZoom);
   UpdateConflictActions();  // (zoom)
   crumbs->Invalidate();
   if (sticky) sticky->StylesChanged();
@@ -394,6 +402,7 @@ void EditorGroup::ApplyDocLang(Doc* d) {
   SetupDiagStyles();
   blame::SetupStyles(sci);
   sci(SCI_SETCARETLINEVISIBLEALWAYS, 1);
+  csvview::SetupEditor(this, d);  // (CSV: the column colours)
   // `$` is part of identifiers in some languages (double click, word highlight, go to definition)
   static const char kWord[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
   const wchar_t* id = d->lang ? d->lang->id : L"";
@@ -449,6 +458,10 @@ void EditorGroup::RestoreState(Doc* d) {
   if (it == states_.end() || !it->second.valid) return;
   ViewState& s = it->second;
   if (d->kind == DocKind::Huge) {
+    if (s.gotoLine > 0) {  // (asked while the file was still being read: a network file found to be huge)
+      s.hugeLine = s.gotoLine - 1, s.hugeCol = std::max(0, s.gotoCol - 1);
+      s.gotoLine = 0;
+    }
     huge->GotoLine(s.hugeLine, s.hugeCol);
   } else if (d->kind == DocKind::Hex) {
     hex->RestoreView(s.hexTop, s.hexCaret, s.hexAnchor);
@@ -464,12 +477,13 @@ void EditorGroup::RestoreState(Doc* d) {
 }
 
 void EditorGroup::Attach(Doc* d) {
-  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false;
+  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false;
   if (d) {
     if (d->kind == DocKind::Diff && d->sideBySide) showDiff = true;  // its (empty) sdoc is never attached
     else if (d->kind == DocKind::Huge) showHuge = true;
     else if (d->kind == DocKind::Hex) showHex = true;
     else if (d->kind == DocKind::Image || (d->kind == DocKind::Preview && d->svgPreview)) showImg = true;
+    else if (d->kind == DocKind::Preview && d->csvTable) showCsv = true;
     else if (d->kind == DocKind::Preview) showMd = true;
     else if (!d->binary && !d->loading && d->sdoc) showSci = true;
   }
@@ -508,6 +522,10 @@ void EditorGroup::Attach(Doc* d) {
     if (md->Current() != d) md->SetDoc(g_wb->Share(d));
   }
   if (showImg && img->Current() != d) img->SetDoc(g_wb->Share(d));
+  if (showCsv) {
+    table->ApplyZoom(g_wb->editorZoom);
+    table->SetDoc(g_wb->Share(d));
+  }
   if (showHex && hex->Current() != d) {
     hex->SetDoc(g_wb->Share(d));
     RestoreState(d);
@@ -520,6 +538,8 @@ void EditorGroup::Attach(Doc* d) {
   img->Show(showImg);
   hex->Show(showHex);
   diff->Show(showDiff);
+  table->Show(showCsv);
+  if (!showCsv) table->SetDoc(nullptr);
   if (find->IsOpen() && !(showSci || showHuge || sameDiff)) find->Close();
   if (!showDiff) find->SetCanReplace(true);
   LayoutContent();
@@ -644,6 +664,7 @@ bool EditorGroup::CloseTab(int i, bool ask) {
   if (md->Current() == d.get()) md->SetDoc(nullptr);
   if (img->Current() == d.get()) img->SetDoc(nullptr);
   if (hex->Current() == d.get()) hex->SetDoc(nullptr);
+  if (table->Current() == d.get()) table->SetDoc(nullptr);
   diff->Forget(d.get());
   if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
   if (tabs.empty()) {
@@ -709,6 +730,7 @@ void EditorGroup::FocusEditor() {
   else if (d->kind == DocKind::Hex) hex->Focus();
   else if (img->Current() == d && img->Visible()) img->Focus();
   else if (diff->Current() == d && diff->Visible()) diff->Focus();
+  else if (table->Current() == d && table->Visible()) table->Focus();
   else if (d->kind == DocKind::Preview) md->Focus();
   else if (attached_ == d) SetFocus(sci.hwnd);
   else SetFocus(hwnd);
@@ -716,7 +738,7 @@ void EditorGroup::FocusEditor() {
 
 bool EditorGroup::EditorFocused() const {
   HWND f = GetFocus();
-  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == diff->hwnd || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
+  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == diff->hwnd || f == table->hwnd || IsChild(table->hwnd, f) || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
 }
 
 // ---------------------------------------------------------------- layout & tabs
@@ -746,6 +768,7 @@ void EditorGroup::LayoutContent() {
   md->Move(0, y, w, h);
   img->Move(0, y, w, h);
   hex->Move(0, y, w, h);
+  table->Move(0, y, w, h);
   diff->Move(0, y, w, h);
   if (find->IsOpen()) {
     float fw = std::min(find->Width(), std::max(90.f, W() - 24));  // (the bar drops parts of itself when narrow)
@@ -758,12 +781,14 @@ void EditorGroup::LayoutContent() {
 static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   wstring e = PathExt(d->path);
   col = g_theme.fgMuted;
+  if (d->kind == DocKind::Preview && d->csvTable) return col = Hex(0x89D185), (wchar_t)0xEBB7;  // (codicon table)
   if (d->kind == DocKind::Preview) return col = Hex(0x519ABA), ic::OpenPreview;
   if (d->kind == DocKind::Diff) return col = Hex(0xE2C08D), ic::Diff;
   if (d->kind == DocKind::Huge) return col = Hex(0xCBCB41), ic::Database;
   if (d->kind == DocKind::Hex) return col = Hex(0x8DA1B9), ic::FileBinary;
   if (d->kind == DocKind::Image || e == L"svg") return col = Hex(0xA074C4), ic::FileMedia;
   if (e == L"md" || e == L"markdown") return col = Hex(0x519ABA), ic::Markdown;
+  if (e == L"csv" || e == L"tsv" || e == L"tab" || e == L"psv") return col = Hex(0x89D185), (wchar_t)0xEBB7;  // (codicon table)
   if (e == L"json" || e == L"jsonc") return col = Hex(0xCBCB41), ic::Json;
   if (e == L"cpp" || e == L"cc" || e == L"cxx" || e == L"c" || e == L"h" || e == L"hpp") return col = Hex(0x519ABA), ic::FileCode;
   if (e == L"js" || e == L"mjs" || e == L"ts" || e == L"tsx" || e == L"jsx") return col = Hex(0xCBCB41), ic::FileCode;
@@ -836,6 +861,7 @@ void EditorGroup::Paint(Canvas& c) {
   };
   action(0, ic::Split);
   if (isMd) action(1, ic::OpenPreview);
+  else if (wchar_t tg = csvview::TitleAction(cur, nullptr)) action(1, tg);  // 以表格查看 / 显示源文本
   // content placeholder
   float cy = th + CrumbsH();  // (under the breadcrumbs)
   if (!cur) {
@@ -857,7 +883,9 @@ void EditorGroup::Paint(Canvas& c) {
     }
   } else if (cur->kind != DocKind::Hex && (cur->binary || cur->loading || (cur->kind == DocKind::Text && !cur->sdoc))) {
     c.Fill(0, cy, W(), H() - cy, g_theme.editorBg);
-    wstring msg = cur->loading ? L"正在加载 " + FormatSize(cur->size) + L"..." : L"此文件是二进制文件或使用了不受支持的文本编码，因此不在编辑器中显示。";
+    wstring msg = netio::Opening(cur) ? L"正在打开 " + cur->path + L"…（网络位置）"
+                  : cur->loading       ? L"正在加载 " + FormatSize(cur->size) + L"..."
+                                       : L"此文件是二进制文件或使用了不受支持的文本编码，因此不在编辑器中显示。";
     c.Text(msg, 20, cy + 20, W() - 40, 30, g_theme.fgMuted, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
   }
 }
@@ -880,7 +908,7 @@ int EditorGroup::HitAction(float x, float y) const {
   Doc* cur = Current();
   bool isMd = Previewable(cur);
   if (idx == 0) return 0;
-  if (idx == 1 && isMd) return 1;
+  if (idx == 1 && (isMd || csvview::TitleAction(cur, nullptr))) return 1;
   return -1;
 }
 
@@ -910,7 +938,11 @@ void EditorGroup::MouseMove(float x, float y, unsigned) {
       HideTip();
       if (t >= 0) ShowTip(hwnd, tabs[t]->tip.empty() ? tabs[t]->DisplayPath() : tabs[t]->tip);
     }
-    if (a != hoverAction_ && a >= 0) ShowTip(hwnd, a == 0 ? L"向右拆分编辑器 (Ctrl+\\)" : L"打开侧边预览 (Ctrl+K V)");
+    if (a != hoverAction_ && a >= 0) {
+      wstring csvTip;
+      csvview::TitleAction(Current(), &csvTip);
+      ShowTip(hwnd, a == 0 ? L"向右拆分编辑器 (Ctrl+\\)" : !csvTip.empty() ? csvTip : L"打开侧边预览 (Ctrl+K V)");
+    }
     hoverTab_ = t, hoverClose_ = oc, hoverAction_ = a;
     Invalidate();
   }
@@ -954,6 +986,7 @@ void EditorGroup::MouseDown(float x, float y, int b, unsigned, bool dbl) {
     return;
   }
   if (a == 1 && b == 0) {
+    if (!Previewable(Current()) && csvview::TitleAction(Current(), nullptr)) return csvview::RunTitleAction(this);
     g_wb->OpenPreview(CurrentPtr(), true);
     return;
   }
@@ -1001,6 +1034,7 @@ void EditorGroup::ShowTabMenu(int i) {
     if (d->kind != DocKind::Hex) AppendMenuW(m, MF_STRING, 12, L"以十六进制打开");
   }
   logview::AddTabMenu(m, d.get());  // 跟随文件末尾 / 筛选行... (ids 70, 71)
+  csvview::AddTabMenu(m, d.get());  // 以表格查看 / 设置 CSV 分隔符... (ids 80..)
   POINT p;
   GetCursorPos(&p);
   int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
@@ -1022,7 +1056,9 @@ void EditorGroup::ShowTabMenu(int i) {
     case 10: PinPreview(); break;
     case 11: lhist::ShowTimeline(d->path); break;
     case 12: hexview::OpenAsHex(d->path); break;
-    default: logview::TabMenuPick(cmd, d); break;
+    default: logview::TabMenuPick(cmd, d);
+      csvview::TabMenuPick(cmd, d);
+      break;
   }
 }
 
@@ -1173,6 +1209,7 @@ void EditorGroup::OnNotify(void* p) {
   auto* n = (SCNotification*)p;
   Doc* d = attached_;
   logview::EditorNotify(this, n);  // log colors of the visible lines; a filter view's double click
+  csvview::EditorNotify(this, n);  // CSV column colours (SCN_STYLENEEDED)
   switch (n->nmhdr.code) {
     case SCN_SAVEPOINTLEFT:
     case SCN_SAVEPOINTREACHED:
@@ -1282,12 +1319,12 @@ void EditorGroup::Timer(UINT_PTR id) {
 
 void EditorGroup::RefreshPreviews(Doc* src) {
   Doc* cur = Current();
-  if (cur && cur->kind == DocKind::Preview && cur->source.lock().get() == src) SetTimer(hwnd, TIMER_MDREFRESH, 250, nullptr);
+  if (cur && cur->kind == DocKind::Preview && !cur->csvTable && cur->source.lock().get() == src) SetTimer(hwnd, TIMER_MDREFRESH, 250, nullptr);
 }
 
 void EditorGroup::SyncPreview(Doc* src, int line) {
   Doc* cur = Current();
-  if (cur && cur->kind == DocKind::Preview && cur->source.lock().get() == src) md->ScrollToSourceLine(line);
+  if (cur && cur->kind == DocKind::Preview && !cur->csvTable && cur->source.lock().get() == src) md->ScrollToSourceLine(line);
 }
 
 void EditorGroup::UpdateMargin(bool force) {
@@ -1479,6 +1516,7 @@ wstring EditorGroup::WordOrSelection() const {
 
 void EditorGroup::Find(bool replace) {
   Doc* d = Current();
+  if (csvview::Find(this)) return;  // (a table: its filter box)
   if (DiffActive()) {  // find only, seeded with the selection
     find->SetCanReplace(false);
     find->Open(false, WordOrSelection());
@@ -2108,6 +2146,58 @@ int EditorGroup::LineCount() const {
   return 0;
 }
 
+// A save to a network path (netio.h): the text is taken here, on the UI thread; the worker looks at the file (the
+// overwrite question, an auto-save's check) and writes it. Marked saved only when the document is still the version
+// that was written.
+struct EditorGroup::NetSave {
+  enum Outcome { Written, Failed, Changed, Ask };
+  std::weak_ptr<Doc> doc;
+  wstring target;
+  string text, bytes;  // UTF-8, and as written
+  Enc savedEnc = Enc::UTF8;
+  uint64_t version = 0, mtime = 0, size = 0;  // the document's when the text was taken
+  bool conflict = false;  // d->diskConflict then
+  int autoSave = 0;
+  bool check = false;     // a save by hand over the document's own file: asked first when it changed on disk
+  bool asked = false;     // 覆盖 was answered about the version on disk at okTime / okSize: written while it is that one
+  uint64_t okTime = 0, okSize = 0;
+  std::chrono::steady_clock::time_point started;
+  bool late = false;      // not done within the wait: registered (netio), the status bar says 正在保存…
+  uint64_t token = 0;
+  // worker results
+  Outcome outcome = Failed;
+  uint64_t diskTime = 0, diskSize = 0, after = 0;
+  wstring err;
+  bool readOnly = false;
+
+  void Run() {
+    netio::TestDelay(target);
+    if (autoSave || check) {
+      uint64_t t = FileTime(target), sz = t ? FileSize(target) : 0;
+      bool differs = t && (t != mtime || sz != size);
+      // an automatic save never writes over a file another program changed (or brings back a deleted one)
+      if (autoSave && (!t || differs)) return outcome = Changed, diskTime = t, diskSize = sz, void();
+      if (check && t && (asked ? t != okTime || sz != okSize : conflict || differs))
+        return outcome = Ask, diskTime = t, diskSize = sz, void();
+    }
+    if (!WriteAtomic(target, bytes, &err)) {
+      DWORD a = GetFileAttributesW(target.c_str());
+      readOnly = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY);
+      outcome = Failed;
+      return;
+    }
+    after = FileTime(target);
+    outcome = Written;
+  }
+};
+// 覆盖 was answered for this document's save to a network path, about the file at that time stamp and size: the next
+// save writes over that version (and asks again if it changed once more)
+struct NetOverwriteOk {
+  Doc* doc = nullptr;
+  uint64_t time = 0, size = 0;
+};
+static NetOverwriteOk g_netOverwriteOk;
+
 // The file on disk is not the version d was loaded from or last saved as (or a change was kept instead of
 // reloaded): 覆盖 / 比较 / 取消 (IDYES / IDNO / IDCANCEL relabelled; 比较 is the default, Esc cancels). True: write.
 static HHOOK g_overwriteHook = nullptr;
@@ -2125,9 +2215,11 @@ static LRESULT CALLBACK OverwriteHook(int code, WPARAM wp, LPARAM lp) {
   }
   return CallNextHookEx(nullptr, code, wp, lp);
 }
-static bool ConfirmOverwrite(Doc* d) {
-  uint64_t t = FileTime(d->path);
-  if (!t || (!d->diskConflict && !d->DiskDiffers(t))) return true;
+// `known`: a save to a network path looked at the file on its worker and found it changed (nothing is read here);
+// the file changed once more while asking and 覆盖 was answered: *redo (the save starts over and looks again).
+static bool ConfirmOverwrite(Doc* d, const uint64_t* known = nullptr, bool* redo = nullptr) {
+  uint64_t t = known ? *known : FileTime(d->path);
+  if (!known && (!t || (!d->diskConflict && !d->DiskDiffers(t)))) return true;
   if (d->diskAsking) return false;  // (a question about this file is open already)
   DocPtr keep = g_wb->Share(d);
   if (!keep) return false;
@@ -2142,6 +2234,7 @@ static bool ConfirmOverwrite(Doc* d) {
   bool again = std::exchange(d->diskRecheck, false);  // changed once more while asking
   auto& docs = g_wb->Docs();
   if (std::find(docs.begin(), docs.end(), keep) == docs.end()) return false;  // closed meanwhile
+  if (r == IDYES && again && known) return *redo = true, false;
   if (r == IDYES) return again ? ConfirmOverwrite(d) : true;  // (the answer was about the earlier version)
   if (r == IDNO) g_wb->CompareWithSaved(d, true);
   if (d->dirty) d->diskConflict = true;  // kept: auto-save does not write it either, the next Ctrl+S asks again
@@ -2151,9 +2244,24 @@ static bool ConfirmOverwrite(Doc* d) {
 
 bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   if (!d) return false;
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->kind == DocKind::Hex || d->binary)
+  if (d->kind == DocKind::Hex) {  // the bytes typed over, in place (never under another name, never auto-saved)
+    if (saveAs) g_wb->Notify(L"十六进制视图不能另存为；Ctrl+S 把修改的字节写回原文件。", 1);
+    return !saveAs && !autoSave && hexview::Save(d);
+  }
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->binary)
     return false;
   if (autoSave && (saveAs || d->path.empty() || d->kind != DocKind::Text)) return false;  // (never asks for a name)
+  if (d->loading) {  // its text is not there yet (still being read): nothing to write (never an empty file)
+    if (!autoSave) g_wb->Notify(L"“" + d->title + L"” 仍在加载，加载完成后再保存。", 1);
+    return false;
+  }
+  if (netio::Saving(d)) {  // one write of a file at a time: this save follows once the one in flight has ended
+    if (saveAs) return g_wb->Notify(L"“" + d->title + L"” 正在保存，请等保存完成后再另存为。", 1), false;
+    netio::SaveAgain(d, autoSave);
+    return true;
+  }
+  NetOverwriteOk ok = std::exchange(g_netOverwriteOk, {});  // (覆盖 answered for this save to a network path)
+  bool asked = ok.doc == d;
   auto started = std::chrono::steady_clock::now();
   wstring target = d->path;
   if (saveAs || target.empty()) {
@@ -2171,8 +2279,10 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
     target = buf;
   }
   // saved by hand over a file another program changed since it was loaded or last saved: asked first (auto-save
-  // pauses instead; a file deleted on disk is simply written again)
-  if (!autoSave && !saveAs && d->kind == DocKind::Text && !d->path.empty() && !ConfirmOverwrite(d)) return false;
+  // pauses instead; a file deleted on disk is simply written again). To a network path the file is looked at on the
+  // worker that writes it, right before (SaveNet), and the question comes from there.
+  bool net = d->kind == DocKind::Text && IsNetworkPath(target);
+  if (!autoSave && !saveAs && d->kind == DocKind::Text && !d->path.empty() && !net && !ConfirmOverwrite(d)) return false;
   started = std::chrono::steady_clock::now();  // (the cost of the write, for auto-save: not the time spent in a dialog)
   if (d->kind == DocKind::Huge) {
     if (!d->huge->Edited() && target == d->path) return true;
@@ -2245,6 +2355,24 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
     }
     if (lossy) started = std::chrono::steady_clock::now();
   }
+  if (net) {
+    auto s = std::make_shared<NetSave>();
+    s->target = target;
+    s->text = std::move(text);
+    s->bytes = std::move(bytes);
+    s->savedEnc = savedEnc;
+    s->version = d->version;
+    s->mtime = d->mtime;
+    s->size = d->size;
+    s->conflict = d->diskConflict;
+    s->autoSave = autoSave;
+    s->check = !autoSave && !saveAs && !d->path.empty();
+    s->asked = asked;
+    s->okTime = ok.time;
+    s->okSize = ok.size;
+    s->started = started;
+    return SaveNet(d, std::move(s));
+  }
   // an automatic save checks again right before writing: another program may have written the file meanwhile (the
   // watcher, or the next auto-save, then brings up the usual question)
   if (autoSave) {
@@ -2284,13 +2412,141 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   return true;
 }
 
+// Starts the write of a save to a network path. Done within the wait: as a local save (the result returned, any
+// question asked before this returns); else true (going on: 正在保存… in the status bar, the tab stays unsaved until it
+// is done; NetSaveDone then reports a failure and leaves the edits unsaved).
+bool EditorGroup::SaveNet(Doc* d, std::shared_ptr<NetSave> s) {
+  DocPtr keep = g_wb->Share(d);
+  if (!keep) return false;
+  s->doc = keep;
+  // (an auto-save comes while typing pauses: it may not hold the editor up for long; its 正在保存… still shows only
+  // once it has taken 150 ms)
+  DWORD wait = netio::WaitMs(true);
+  if (s->autoSave && wait > 30) wait = 30;
+  if (!RunSoon([s] { s->Run(); }, [s] {
+        if (s->late) NetSaveDone(s);
+      }, wait))
+    return NetSaveDone(s);
+  s->late = true;
+  s->token = netio::SaveBegin(keep, s->target, wait);
+  return true;
+}
+
+bool EditorGroup::NetSaveDone(const std::shared_ptr<NetSave>& s) {
+  netio::SaveEnded e;
+  if (s->late) e = netio::SaveEnd(s->token);
+  DocPtr d = s->doc.lock();
+  auto& docs = g_wb->Docs();
+  if (s->outcome == NetSave::Written) netio::Wrote(s->target);  // (the watcher reports it: ours)
+  if (!d || std::find(docs.begin(), docs.end(), d) == docs.end()) {  // closed meanwhile (its write went on)
+    if (s->outcome == NetSave::Failed) g_wb->Notify(L"无法保存 \"" + PathName(s->target) + L"\": " + s->err, 2);
+    else if (s->outcome == NetSave::Written && e.history) lhist::Saved(s->target);
+    return s->outcome == NetSave::Written;
+  }
+  bool ok = false;
+  switch (s->outcome) {
+    case NetSave::Changed:  // (an auto-save) changed or deleted on disk: the usual question decides, as for a local file
+      if (netio::Waiting()) {  // closing: the close's own question says it (保存会覆盖磁盘上的那个版本)
+        if (s->diskTime) d->diskConflict = true;
+        else d->deleted = true;
+        g_wb->DocChanged(d.get());
+      } else g_wb->ReloadIfChanged(d.get(), false, &s->diskTime, &s->diskSize);
+      break;
+    case NetSave::Ask: {  // saved by hand over a file another program changed
+      bool redo = false;
+      if (ConfirmOverwrite(d.get(), &s->diskTime, &redo) || redo) {
+        // the version asked about may be written over; changed once more meanwhile: the worker asks again
+        g_netOverwriteOk = {d.get(), s->diskTime, s->diskSize};
+        if (EditorGroup* g = g_wb->ActiveGroup()) ok = g->Save(d.get(), false);
+        g_netOverwriteOk = {};
+      }
+      break;
+    }
+    case NetSave::Failed:
+      if (s->autoSave) autosave::Failed(d.get(), s->readOnly ? L"文件是只读的" : s->err);  // (said once)
+      else g_wb->Notify(L"无法保存 \"" + PathName(s->target) + L"\": " + s->err, 2);
+      break;
+    case NetSave::Written: {
+      ok = true;
+      bool renamed = s->target != d->path;
+      d->path = s->target;
+      d->title = PathName(s->target);
+      d->tip = s->target;
+      d->mtime = s->after;
+      d->size = s->bytes.size();
+      d->deleted = false;
+      d->untitled = 0;
+      if (renamed) {
+        const Lang* nl = LangForPath(s->target, std::string_view(s->text).substr(0, std::min<size_t>(s->text.find('\n'), 200)));
+        if (nl != d->lang) {
+          d->lang = nl;
+          for (int g = 0; g < g_wb->GroupCount(); g++)
+            if (g_wb->Group(g)->attached_ == d.get()) g_wb->Group(g)->ApplyDocLang(d.get());
+        }
+      }
+      // edited while it was written: unsaved still, unless the edits came back to the written text. No undo step is
+      // the written text then, so none may make the tab look saved (the save point is dropped).
+      // (the text compared too while it is not large: the version is what changes with every edit, the text the truth)
+      bool same = d->version == s->version && s->text.size() > (16u << 20) ? true : DocText(d.get()) == s->text;
+      Sci& h = HelperSci();
+      h(SCI_SETDOCPOINTER, 0, d->sdoc);
+      if (same) h(SCI_SETSAVEPOINT);
+      else h(SCI_SETUNDOSAVEPOINT, (uptr_t)-1);
+      h(SCI_SETDOCPOINTER, 0, 0);
+      d->dirty = !same;
+      if (renamed || d->fmt.enc != s->savedEnc) blame::Reloaded(d.get());
+      autosave::Saved(d.get(), s->bytes, s->autoSave != 0,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s->started).count());
+      if (e.history) lhist::Saved(s->target);
+      g_wb->DocChanged(d.get());
+      break;
+    }
+  }
+  if (e.recheck && !netio::Saving(d.get())) g_wb->ReloadIfChanged(d.get());  // (seen on disk meanwhile: ours or not)
+  if (e.again >= 0 && d->dirty && !netio::Saving(d.get()))
+    if (EditorGroup* g = g_wb->ActiveGroup()) g->Save(d.get(), false, e.again);
+  g_wb->UpdateStatus();
+  return ok;
+}
+
 void EditorGroup::Reload(Doc* d) {
   if (!d || d->path.empty() || d->kind != DocKind::Text) return;
+  if (IsNetworkPath(d->path)) {  // read on a worker; put in once read, unless the document was edited meanwhile
+    struct R {
+      wstring path;
+      uint64_t t = 0;
+      string data;
+      bool ok = false;
+    };
+    auto r = std::make_shared<R>();
+    r->path = d->path;
+    std::weak_ptr<Doc> wd = g_wb->Share(d);
+    uint64_t version = d->version;
+    RunSoon([r] {
+      netio::TestDelay(r->path);
+      r->t = FileTime(r->path);
+      r->ok = ReadAll(r->path, r->data);
+    }, [r, wd, version] {
+      DocPtr p = wd.lock();
+      auto& docs = g_wb->Docs();
+      if (!p || std::find(docs.begin(), docs.end(), p) == docs.end() || !IEq(p->path, r->path) || !r->ok) return;
+      if (p->version != version || netio::Saving(p.get())) return g_wb->ReloadIfChanged(p.get());  // (decided again)
+      EditorGroup* g = g_wb->ActiveGroup();
+      for (int i = 0; i < g_wb->GroupCount(); i++)
+        if (g_wb->Group(i)->attached_ == p.get()) g = g_wb->Group(i);
+      if (g) g->ReloadWith(p.get(), r->t, r->data);
+    }, 100);
+    return;
+  }
   // the time stamp before the read: another write during the read then shows as a change (read again), never as
   // the version we hold (which auto-save would write back over it)
   uint64_t t = FileTime(d->path);
   string data;
   if (!ReadAll(d->path, data)) return;
+  ReloadWith(d, t, data);
+}
+
+void EditorGroup::ReloadWith(Doc* d, uint64_t t, const string& data) {
   if (data.size() >= kHugeLimit) return;
   TextFormat f = DetectFormat(data.data(), data.size(), false);
   string u = ToUtf8(data.data(), data.size(), f);

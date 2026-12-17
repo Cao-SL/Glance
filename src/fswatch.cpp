@@ -2,43 +2,79 @@
 
 #include <set>
 
-// Shared so a callback queued on the UI thread never runs after the watcher is gone.
-struct WatchSink {
-  std::function<void(std::vector<wstring>)> fn;
+// Shared by the watcher (UI thread) and its worker: the worker holds it to the end, so the watcher never waits for
+// the worker (stuck opening a folder on an offline share) and a callback queued on the UI thread never runs after the
+// watcher is gone (fn is cleared on destruction, on the UI thread).
+struct WatchState {
+  wstring dir;
+  std::function<void(std::vector<wstring>)> fn;  // UI thread only
+  HANDLE stop = nullptr, opened = nullptr, finished = nullptr;  // manual-reset events
+  std::atomic<bool> alive{true};
+  ~WatchState() {
+    for (HANDLE h : {stop, opened, finished})
+      if (h) CloseHandle(h);
+  }
 };
 
-FsWatcher::FsWatcher(const wstring& dir, std::function<void(std::vector<wstring>)> onChange)
-    : dir_(dir), sink_(std::make_shared<WatchSink>(WatchSink{std::move(onChange)})) {
-  handle_ = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-  if (handle_ == INVALID_HANDLE_VALUE) return;
-  stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  alive_ = true;
-  thread_ = std::thread([this] { Run(); });
+namespace {
+void Run(std::shared_ptr<WatchState> st);
+}
+
+FsWatcher::FsWatcher(const wstring& dir, std::function<void(std::vector<wstring>)> onChange, DWORD openWaitMs)
+    : st_(std::make_shared<WatchState>()) {
+  st_->dir = dir;
+  st_->fn = std::move(onChange);
+  st_->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  st_->opened = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  st_->finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!st_->stop || !st_->opened || !st_->finished) {
+    st_->alive = false;
+    return;
+  }
+  std::thread([st = st_] { Run(st); }).detach();
+  // a local folder opens at once: Alive() tells right away whether it could be opened
+  WaitForSingleObject(st_->opened, openWaitMs);
 }
 
 FsWatcher::~FsWatcher() {
-  sink_->fn = nullptr;
-  if (stopEvent_) SetEvent(stopEvent_);
-  if (thread_.joinable()) thread_.join();
-  if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-  if (stopEvent_) CloseHandle(stopEvent_);
+  st_->fn = nullptr;
+  if (!st_->stop) return;
+  SetEvent(st_->stop);
+  // the directory handle closes in a moment (a folder that is deleted or renamed next is not held up); a worker still
+  // opening a folder on an unreachable share is not waited for
+  WaitForSingleObject(st_->finished, 200);
 }
 
+bool FsWatcher::Alive() const { return st_->alive; }
 
-void FsWatcher::Run() {
+namespace {
+void Run(std::shared_ptr<WatchState> st) {
+  ScopeExit fin{[&] { SetEvent(st->finished); }};
+  HANDLE handle = CreateFileW(st->dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    st->alive = false;
+    SetEvent(st->opened);
+    return;
+  }
+  SetEvent(st->opened);
+  if (WaitForSingleObject(st->stop, 0) == WAIT_OBJECT_0) {  // (gone while the folder was being opened)
+    CloseHandle(handle);
+    return;
+  }
+  const wstring& dir_ = st->dir;
+  HANDLE stopEvent_ = st->stop;
   std::vector<BYTE> buf(64 * 1024);
   OVERLAPPED ov{};
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   std::set<wstring> pending;
   uint64_t lastEvent = 0;
-  auto sink = sink_;
   auto flush = [&] {
     if (pending.empty()) return;
     std::vector<wstring> v(pending.begin(), pending.end());
     pending.clear();
-    RunOnUI([sink, v = std::move(v)]() mutable {
-      if (sink->fn) sink->fn(std::move(v));
+    RunOnUI([st, v = std::move(v)]() mutable {
+      if (st->fn) st->fn(std::move(v));
     });
   };
   const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
@@ -48,7 +84,7 @@ void FsWatcher::Run() {
   for (;;) {
     if (!armed) {
       ResetEvent(ov.hEvent);
-      if (!ReadDirectoryChangesW(handle_, buf.data(), (DWORD)buf.size(), TRUE, filter, nullptr, &ov, nullptr)) break;
+      if (!ReadDirectoryChangesW(handle, buf.data(), (DWORD)buf.size(), TRUE, filter, nullptr, &ov, nullptr)) break;
       armed = true;
     }
     HANDLE hs[2] = {ov.hEvent, stopEvent_};
@@ -64,7 +100,7 @@ void FsWatcher::Run() {
     }
     armed = false;
     DWORD bytes = 0;
-    if (!GetOverlappedResult(handle_, &ov, &bytes, FALSE)) {
+    if (!GetOverlappedResult(handle, &ov, &bytes, FALSE)) {
       if (GetLastError() != ERROR_NOTIFY_ENUM_DIR) break;  // (an overflow, as network shares report it)
       bytes = 0;
     }
@@ -97,18 +133,17 @@ void FsWatcher::Run() {
     if (pending.size() > 5000) flush();
   }
   if (armed) {
-    CancelIoEx(handle_, &ov);
+    CancelIoEx(handle, &ov);
     DWORD b;
-    GetOverlappedResult(handle_, &ov, &b, TRUE);
+    GetOverlappedResult(handle, &ov, &b, TRUE);
   }
-  CloseHandle(ov.hEvent);
   if (!stopped) {
     // the folder went (deleted, renamed, the share dropped) or cannot be read: told once, as a change of the folder
-    // itself; the handle goes now (it would keep a deleted folder pending)
-    alive_ = false;
+    // itself
+    st->alive = false;
     pending.insert(dir_);
     flush();
-    CloseHandle(handle_);
-    handle_ = INVALID_HANDLE_VALUE;  // (read by the destructor after the join)
   }
+  CloseHandle(handle);  // (now: it would keep a deleted folder pending)
 }
+}  // namespace

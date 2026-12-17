@@ -1330,7 +1330,7 @@ bool SaveFormatted(const DocPtr& d) {
 void SaveAll() {
   std::vector<DocPtr> list = g_wb->Docs();
   for (auto& d : list)
-    if (d->dirty && (d->kind == DocKind::Text || d->kind == DocKind::Huge))
+    if (d->dirty && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Hex))
       if (!SaveFormatted(d)) SaveNow(d);
 }
 
