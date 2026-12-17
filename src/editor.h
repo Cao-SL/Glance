@@ -1,7 +1,9 @@
 // Editor group: a tab strip plus one Scintilla view (documents switched via SCI_SETDOCPOINTER),
 // a huge-file view, a Markdown preview and a find bar.
 #pragma once
+#include "conflict.h"
 #include "doc.h"
+#include "hunk.h"
 #include "pane.h"
 #include "sci.h"
 
@@ -9,6 +11,10 @@ class HugeView;
 class MarkdownView;
 class FindBar;
 class ImageView;
+class HexView;
+class DiffView;
+class Breadcrumbs;
+class StickyScroll;
 struct Lang;
 
 // Size thresholds
@@ -21,6 +27,35 @@ bool LoadDoc(const DocPtr& d, wstring* err);  // fills sdoc (sync or background)
 DocPtr MakeTextDoc(const wstring& title, const string& utf8, const Lang* lang, bool readOnly);
 void ReleaseDoc(Doc* d);
 bool Previewable(const Doc* d);      // Markdown or SVG text document
+
+// Problems found in the tasks' output (tasks.h), shown in the text of every open document of the files they
+// name: a squiggle under the reported range, an icon in the gutter and the messages on hover. They are placed
+// from line / column when applied (a document opened later gets them when it is first shown), then move with
+// the edits (Scintilla indicators and markers live in the document, so split views share them) until their
+// owner publishes again.
+struct Diagnostic {
+  int line = 0, col = 0;        // 1-based; col in UTF-16 code units (a tab counts 1), 0: none (the line's text)
+  int endLine = 0, endCol = 0;  // end (exclusive) when the tool printed a range, else 0: the token at col
+  int sev = 0;                  // 0 error, 1 warning, 2 info
+  wstring code, message;
+  bool operator==(const Diagnostic&) const = default;
+};
+namespace diag {
+// Replaces all problems of `owner` (a task), by file (full paths). They show while `root` is the open folder;
+// `label` names the task in the hover; `since` (FILETIME): when the task started reading the files — a file
+// changed on disk after that keeps its marks where the change moved them when it is reloaded (else they are
+// placed again from line / column: the task saw that text).
+void Publish(const wstring& owner, const wstring& root, const wstring& label, uint64_t since,
+             std::unordered_map<wstring, std::vector<Diagnostic>> files);
+bool Enabled();            // setting problems.showInEditor (问题: 在编辑器中显示问题)
+void SetEnabled(bool on);  // hidden marks keep following the edits
+void Show(Doc* d);         // applies what was published since d last got its marks (cheap when nothing was)
+// The whole text of d is about to be replaced (reload from disk, reopen with another encoding) / was replaced.
+void TextReplacing(Doc* d, std::string_view newText);
+void TextReplaced(Doc* d);
+// Where a published problem is now in its open document (moved by the edits): false when it is not shown there.
+bool Locate(const wstring& path, const wstring& owner, const Diagnostic& p, int& line, int& col);
+}  // namespace diag
 
 class EditorGroup : public Pane {
  public:
@@ -36,8 +71,20 @@ class EditorGroup : public Pane {
   std::unique_ptr<MarkdownView> md;
   std::unique_ptr<FindBar> find;
   std::unique_ptr<ImageView> img;
+  std::unique_ptr<HexView> hex;    // DocKind::Hex docs (hexview.h)
+  std::unique_ptr<DiffView> diff;  // side-by-side / inline diff of DocKind::Diff docs with sideBySide
+  std::unique_ptr<Breadcrumbs> crumbs;  // the bar under the tabs (breadcrumbs.h)
+  std::unique_ptr<StickyScroll> sticky;  // pinned scope headers at the top of the text (stickyscroll.h)
+  void UpdateCrumbs();  // shown or hidden (the setting): the layout again
 
   void ShowDoc(const DocPtr& d, bool focus, bool preview = false);
+  // Test hook (remote command "view editor <op> [arg]"): returns "ok", a result, or "error: ...".
+  wstring Remote(const wstring& op, const wstring& arg);
+  // side-by-side diff documents (DiffView)
+  bool DiffActive() const;     // the current tab is a side-by-side diff shown in the DiffView
+  void DiffNav(int dir);       // next (+1) / previous (-1) change
+  void DiffToggleInline();     // switch between side by side and inline (remembered)
+  void DiffRefresh(Doc* d);    // d's texts were replaced: re-diff now if it is shown here (else when next shown)
   void ActivateTab(int i, bool focus = true);
   bool CloseTab(int i, bool ask = true);
   bool CloseDoc(Doc* d, bool ask = true);
@@ -50,7 +97,7 @@ class EditorGroup : public Pane {
   Doc* Current() const { return active >= 0 && active < (int)tabs.size() ? tabs[active].get() : nullptr; }
   DocPtr CurrentPtr() const { return active >= 0 && active < (int)tabs.size() ? tabs[active] : nullptr; }
   void DocLoaded(Doc* d);      // background load finished
-  void DocTitleChanged() { Invalidate(); }
+  void DocTitleChanged();  // (the tab, the breadcrumbs)
 
   // editor operations (act on the current document)
   void FocusEditor();
@@ -60,7 +107,9 @@ class EditorGroup : public Pane {
   int LineCount() const;
   void Find(bool replace);
   void FindNext(int dir);
-  bool Save(Doc* d, bool saveAs);
+  // autoSave (autosave.h): 0 by hand, 1 after a delay (the text is written as it is: no save-time fixes), 2 on a
+  // focus / window change or a close (fixes apply). An auto-save never asks: a problem is reported once.
+  bool Save(Doc* d, bool saveAs, int autoSave = 0);
   void Reload(Doc* d);
   void SetLanguage(const Lang* l);
   void SetEol(int eol);
@@ -90,9 +139,40 @@ class EditorGroup : public Pane {
   void SortLines(bool desc);
   void ShiftLines(bool out);
   void RenameSymbol();
+  // uncommitted changes of the current document (against the git index)
+  void GoToChange(int dir);  // next (+1) / previous (-1) change, showing the lines it replaced
+  void RevertChange();       // puts back the original lines of the change at the caret
+  bool OnChange() const;     // the caret is on a changed line
+  // Stages the changed lines of the selection (whole: the change at the caret) into the index, computed in the
+  // background from the index and the file on disk (refused while the document has unsaved edits: what is staged
+  // is the saved file). The picking follows the markers: hunk::PickEditorLines.
+  void StageChangeLines(bool whole);
+  void RevertChangeLines();  // puts back the index's lines for the changed lines of the selection (one undo step)
+  // the changed lines of the selection (or of the caret's line), against the index; hasSel: there is a selection
+  std::vector<hunk::Block> ChangePicks(bool whole, bool* hasSel = nullptr) const;
+  wstring GitRemote(const wstring& op, const wstring& arg);  // test hook ops git.*
+  bool SelectionLines(int& first, int& last) const;  // 1-based; false when nothing is selected
+  wstring SelectedText() const;
   void TriggerSuggest(bool manual);
   void RefreshGitBase(Doc* d);  // re-read the index version of d (change markers)
   void UpdateChangeMarkers();
+  void ClearChangePeek();
+  sptr_t peekLine_ = -1;  // caret line of the change whose original lines are shown
+
+  // full-file blame (blame.h): the document shown in the Scintilla view, and the margin width for it
+  Doc* Attached() const { return attached_; }
+  void UpdateBlameMargin();
+  int BlameHovered() const { return blameHover_; }  // first line of the entry under the mouse, -1 none
+  int blameClicked_ = -1;  // test hook: line of the blame entry the last WM_LBUTTONDOWN opened, -1 none
+
+  // git merge conflicts (<<<<<<< / ||||||| / ======= / >>>>>>>) in the current text document
+  int ConflictCount() const;         // well-formed conflict blocks (0 when none, or not an editable text doc)
+  int ConflictIndexAtCaret() const;  // 0-based index of the conflict containing the caret line, -1 none
+  bool ConflictNav(int dir);         // caret to the next (+1) / previous (-1) conflict (wraps); false if none
+  // Resolves the conflict at the caret (all: every conflict of the file) keeping the current (0), incoming (1)
+  // or both (2: current then incoming) lines. One undo step. False (with a notification) when nothing was done.
+  bool ConflictAccept(int which, bool all);
+  bool ConflictCompare();  // side-by-side comparison of the two sides of the conflict at the caret
 
   // code intelligence (current document)
   bool GoToDefinition();             // at the caret; false when nothing was found
@@ -105,6 +185,10 @@ class EditorGroup : public Pane {
     int64_t line = 0, col = 0, sel = 0, selLines = 0, carets = 1;
   };
   Cursor GetCursor() const;
+
+  // problems in the text (diag::): looks of this view (theme, DPI, zoom, shown or hidden) and the gutter's width
+  void SetupDiagStyles();
+  void UpdateDiagMargin();
 
  protected:
   void Paint(Canvas& c) override;
@@ -119,10 +203,21 @@ class EditorGroup : public Pane {
   void FocusChanged(bool f) override;
 
  private:
+  // problems in the text: the hover (a call tip, like the definition tip) and the gutter
+  uint64_t diagIcon_ = 0;  // look (size, theme, gutter color) of the gutter icons defined in this view, 0 none
+  wstring diagTip_;                      // what the last problem tip said (test hook)
+  bool DiagDwell(int x, int y);          // the mouse rests on a squiggle or a gutter icon: shows the line's problems
+  wstring DiagHoverText(sptr_t line) const;  // "error C2065: … · 任务 build" per problem of the line, "" none
+  void ShowDiagTip(sptr_t line, sptr_t pos);
+  void DiagGutterClick(sptr_t line);     // caret to the line's first problem, with its messages
+  bool DiagRange(sptr_t line, sptr_t& a, sptr_t& b) const;  // squiggle of the line's first problem
+  wstring DiagRemote(const wstring& op, const wstring& arg);  // test hook ops diag*
+
   struct ViewState {
     sptr_t first = 0, anchor = 0, caret = 0, xoff = 0;
     uint64_t hugeTop = 0, hugeLine = 0;
     uint32_t hugeCol = 0;
+    uint64_t hexTop = 0, hexCaret = 0, hexAnchor = 0;
     int gotoLine = 0, gotoCol = -1, gotoLen = 0;  // pending GotoLine while loading
     bool valid = false;
   };
@@ -144,6 +239,26 @@ class EditorGroup : public Pane {
   bool identStyles_[256] = {};
   sptr_t linkStart_ = -1, linkEnd_ = -1;  // Ctrl+hover link range
 
+  // merge conflicts (see ConflictCount)
+  std::vector<conflict::Block> conflicts_;  // of attached_, as of the last scan
+  int conflictHover_ = -1;                  // inline action under the mouse: block * 8 + action, -1 none
+  bool conflictScanDue_ = false;            // text changed since the last scan (TIMER_CONFLICT pending)
+  void ScanConflicts();                     // re-detects and re-decorates now
+  void SetupConflictStyles();               // marker / indicator / annotation looks of this view (theme)
+  void UpdateConflictActions();             // full or compact inline actions for the current view width
+  bool ConflictResolve(int idx, int which, bool notify);  // idx -1: all; scans first
+  int ConflictActionAt(int x, int y, int* block) const;   // inline action under a client point, -1 none
+  bool ConflictActionRect(int block, int action, RECT& r) const;
+  bool ConflictClick(int x, int y);  // left click on an inline action: performs it (true when it hit one)
+  wstring ConflictRemote(const wstring& op, const wstring& arg);  // test hook ops conflict.*
+  bool conflictClicked_ = false;     // test hook: the last WM_LBUTTONDOWN hit an inline action
+
+  // blame margin under the mouse: first line of the hovered entry (-1 none); its tooltip is shown after a pause
+  int blameHover_ = -1;
+  bool blameTip_ = false;  // the shared tooltip shows our entry
+  void BlameHover(int x, int y, bool buttons);
+  void BlameHideTip();
+
   const sym::DocSymbols* EnsureSyms(Doc* d);
   void UpdateSemantic();
   bool WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const;
@@ -158,6 +273,7 @@ class EditorGroup : public Pane {
   static LRESULT CALLBACK SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
 
   float TabsH() const { return 35; }
+  float CrumbsH() const;  // the breadcrumbs bar under the tabs (0: not shown)
   void Attach(Doc* d);
   void SaveState();
   void RestoreState(Doc* d);

@@ -105,6 +105,13 @@ class TextInput {
 };
 
 HFONT UiHFont(float dpi, int sizeDip = 13);
+// The DPI a window lays out for: its monitor's, or the value of --test-dpi=N (to check scaled layouts on a 96 DPI
+// screen; Scintilla keeps using the real DPI, so only the app's own drawing and metrics follow it).
+extern float g_testDpi;
+// Test hook (remote op `hover`): mouse moves are posted by a test, so panes do not ask Windows for leave
+// notifications and tooltips are recorded (see CurrentTip) instead of shown at the user's real cursor.
+extern bool g_testHover;
+float WindowDpi(HWND hwnd);
 HBRUSH InputBrush();
 void ResetThemeBrushes();
 void ApplyDarkScrollbars(HWND h);

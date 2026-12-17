@@ -13,6 +13,7 @@ FsWatcher::FsWatcher(const wstring& dir, std::function<void(std::vector<wstring>
                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
   if (handle_ == INVALID_HANDLE_VALUE) return;
   stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  alive_ = true;
   thread_ = std::thread([this] { Run(); });
 }
 
@@ -43,6 +44,7 @@ void FsWatcher::Run() {
   const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
                        FILE_NOTIFY_CHANGE_SIZE;
   bool armed = false;
+  bool stopped = false;
   for (;;) {
     if (!armed) {
       ResetEvent(ov.hEvent);
@@ -52,14 +54,20 @@ void FsWatcher::Run() {
     HANDLE hs[2] = {ov.hEvent, stopEvent_};
     DWORD timeout = pending.empty() ? INFINITE : 150;
     DWORD r = WaitForMultipleObjects(2, hs, FALSE, timeout);
-    if (r == WAIT_OBJECT_0 + 1) break;
+    if (r == WAIT_OBJECT_0 + 1) {
+      stopped = true;
+      break;
+    }
     if (r == WAIT_TIMEOUT) {
       if (NowMs() - lastEvent >= 150) flush();
       continue;
     }
     armed = false;
     DWORD bytes = 0;
-    if (!GetOverlappedResult(handle_, &ov, &bytes, FALSE)) break;
+    if (!GetOverlappedResult(handle_, &ov, &bytes, FALSE)) {
+      if (GetLastError() != ERROR_NOTIFY_ENUM_DIR) break;  // (an overflow, as network shares report it)
+      bytes = 0;
+    }
     lastEvent = NowMs();
     if (bytes == 0) {  // overflow: report the root
       pending.insert(dir_);
@@ -75,6 +83,12 @@ void FsWatcher::Run() {
       if (g != wstring::npos) {
         wstring tail = rel.substr(g + (g ? 6 : 5));
         skip = !(IEq(tail, L"index") || IEq(tail, L"HEAD") || IStarts(tail, L"refs\\"));
+        // a submodule's git directory (.git\modules\<name>[\modules\<name>...]): its index, HEAD and refs too
+        if (skip && IStarts(tail, L"modules\\")) {
+          wstring last = tail.substr(tail.rfind(L'\\') + 1), l = Lower(tail);
+          skip = !(IEq(last, L"index") || (IEq(last, L"HEAD") && l.find(L"\\logs\\") == wstring::npos) ||
+                   l.find(L"\\refs\\") != wstring::npos);
+        }
       }
       if (!skip) pending.insert(PathJoin(dir_, rel));
       if (!p->NextEntryOffset) break;
@@ -88,4 +102,13 @@ void FsWatcher::Run() {
     GetOverlappedResult(handle_, &ov, &b, TRUE);
   }
   CloseHandle(ov.hEvent);
+  if (!stopped) {
+    // the folder went (deleted, renamed, the share dropped) or cannot be read: told once, as a change of the folder
+    // itself; the handle goes now (it would keep a deleted folder pending)
+    alive_ = false;
+    pending.insert(dir_);
+    flush();
+    CloseHandle(handle_);
+    handle_ = INVALID_HANDLE_VALUE;  // (read by the destructor after the join)
+  }
 }

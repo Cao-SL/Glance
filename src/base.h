@@ -75,6 +75,8 @@ wstring GetClipboardText(HWND owner);
 
 void OpenUrl(const wstring& url);            // http/https/mailto only
 void RevealInExplorer(const wstring& path);  // explorer /select
+// Into the Recycle Bin, never deleted for good: false (and the item left in place) where the volume has none
+// (network shares, subst drives) or the shell would not recycle it. Any thread; blocks while the shell works.
 bool MoveToRecycleBin(const wstring& path);
 
 template <class F>

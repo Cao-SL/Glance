@@ -25,11 +25,14 @@ class Sash : public Pane {
   POINT start_{};
 };
 
+void HideTip();
+
 class ActivityBar : public Pane {
  public:
   int selected = 0;
   bool sidebarVisible = true;
-  int scmBadge = 0;
+  int scmBadge = 0, reviewBadge = 0;
+  bool folderCompare = false;  // a folder comparison exists: its item (SideView::FolderCompare) is shown (foldercmp.h)
   std::function<void(int)> onSelect;
   std::function<void(float x, float y)> onMenu;  // DIPs, screen-relative handled by owner
 
@@ -39,12 +42,14 @@ class ActivityBar : public Pane {
   void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
   void MouseLeave() override {
     hover_ = -1;
+    HideTip();  // (the mouse can leave straight out of the window: nothing else would take the tip down)
     Invalidate();
   }
 
  private:
   int hover_ = -1;
   int HitItem(float x, float y);
+  int Count() const;
 };
 
 struct StatusItem {
@@ -72,6 +77,7 @@ class StatusBar : public Pane {
   void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
   void MouseLeave() override {
     hover_ = nullptr;
+    HideTip();
     Invalidate();
   }
   void Timer(UINT_PTR id) override;
@@ -84,3 +90,4 @@ class StatusBar : public Pane {
 // Shows a small tooltip window near the cursor (shared, one at a time).
 void ShowTip(HWND owner, const wstring& text);
 void HideTip();
+wstring CurrentTip();  // text of the tooltip that is up, or empty

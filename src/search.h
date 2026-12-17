@@ -1,5 +1,7 @@
-// Find in files: background search over the workspace with a streamed results tree.
+// Find in files: background search over the workspace with a streamed results tree, and replace in files.
 #pragma once
+#include <regex>
+
 #include "findbar.h"
 #include "pane.h"
 
@@ -9,9 +11,17 @@ class SearchView : public Pane {
   ~SearchView();
   bool CreateView(HWND parent);
   void FocusInput(const wstring& seed = L"");
+  void ShowReplace(bool on, bool focus = true);  // shows/hides the replace input (Ctrl+Shift+H style)
   void Clear();
   void Start();  // runs the current query
   void SearchWord(const wstring& word);  // whole word, case sensitive (find references)
+  // A multi-file replace is running on a worker thread (UI thread only).
+  bool Replacing() const { return replacing_; }
+  // Asks a running replace to stop after the file it is writing (never mid-file). The worker still reports back: the
+  // files done so far are reflected in the list and Replacing() turns false then.
+  void CancelReplace();
+  // Test hook (remote command "view search <op> [arg]"): returns "ok", a result, or "error: ...".
+  wstring Remote(const wstring& op, const wstring& arg);
 
   struct Match {
     int line = 0;  // 1-based
@@ -19,6 +29,8 @@ class SearchView : public Pane {
     int len = 0;
     wstring preview;  // trimmed line
     int pvStart = 0;  // match offset in preview
+    wstring text;     // the matched text (verified again before replacing)
+    std::vector<wstring> groups;  // regex capture groups 1..n ("" when a group did not participate)
   };
   struct FileResult {
     wstring path;
@@ -39,9 +51,9 @@ class SearchView : public Pane {
   void FocusChanged(bool f) override { Invalidate(); }
 
  private:
-  std::unique_ptr<TextInput> query_, include_, exclude_;
+  std::unique_ptr<TextInput> query_, replace_, include_, exclude_;
   FindOpts opts_;
-  bool showFilters_ = false;
+  bool showFilters_ = false, showReplace_ = false;
   std::vector<FileResult> results_;
   struct Row {
     int file, match;  // match -1 = file header
@@ -51,18 +63,47 @@ class SearchView : public Pane {
   bool searching_ = false, capped_ = false;
   wstring error_;
   std::shared_ptr<std::atomic<bool>> cancel_;
-  int hover_ = -1, sel_ = -1, hoverToggle_ = -1, hoverAction_ = -1;
+  int hover_ = -1, sel_ = -1, hoverToggle_ = -1, hoverAction_ = -1, hoverRowAct_ = -1;
   float scroll_ = 0;
   ScrollBar vbar_;
+  // what the current results were searched with: replace re-matches with exactly this
+  wstring searchedText_, searchedInclude_, searchedExclude_, searchedRoot_;
+  FindOpts searchedOpts_;
+  std::shared_ptr<std::wregex> searchedRe_;
+  int searchGen_ = 0;  // bumped whenever results_ is cleared: a replace finishing later must not merge into a new list
+  std::shared_ptr<int> life_ = std::make_shared<int>(0);  // expires with the view (worker callbacks check it)
+  // replace in progress (results_ stay owned by the UI thread; the worker gets a copy)
+  bool replacing_ = false, pendingSearch_ = false;
+  int replaceTotal_ = 0;
+  std::shared_ptr<std::atomic<int>> replaceDone_;
+  std::shared_ptr<std::atomic<bool>> replaceCancel_;
+  wstring status_;  // outcome of the last replace
+  bool statusBad_ = false;
+
+  enum class DirtyMode { Ask, Save, Skip };
+  enum RowAct { ACT_REPLACE, ACT_DISMISS };
 
   float RowH() const { return 22; }
+  float Off() const { return showReplace_ ? 34.f : 0.f; }  // extra height of the replace row
   float ListTop() const;
   void Flatten();
   int HitRow(float y) const;
   int HitToggle(float x, float y) const;
   int HitAction(float x, float y) const;
+  std::vector<int> RowActs(int row) const;
+  int HitRowAct(float x, float y) const;
+  bool CanReplace() const { return showReplace_ && !replacing_ && !results_.empty(); }
   void Open(int row, bool focus);
   void EnsureVisible(int row);
   void Layout();
   void Schedule();
+  void TabFrom(TextInput* in, bool back);
+  wstring Expanded(const Match& m) const;  // the replacement for one match (preview)
+  void Dismiss(int row);
+  bool InputsChanged() const;  // query, options, filters or folder differ from what the results were searched with
+  // The row of a file (match null) or of a match (same line, column and text) in the current results, or -1.
+  int FindRow(const wstring& path, const Match* match) const;
+  // file < 0: every result; match < 0: every match of the file. Returns "" or why nothing was started.
+  wstring Replace(int file, int match, DirtyMode dirty, bool confirm);
+  void ReplaceAllInteractive();
 };

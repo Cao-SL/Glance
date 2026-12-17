@@ -91,10 +91,22 @@ const wchar_t* KindName(Kind k) {
 }
 
 wchar_t KindIcon(Kind k) {
-  if (k == Kind::Function || k == Kind::Method) return ic::Method;
-  if (IsTypeKind(k)) return ic::Class;
-  if (k == Kind::Macro || k == Kind::Constant) return ic::Key;
-  return ic::Variable;
+  // codicon symbol-* glyphs
+  switch (k) {
+    case Kind::Function:
+    case Kind::Method: return ic::Method;
+    case Kind::Class:
+    case Kind::Type: return ic::Class;
+    case Kind::Struct: return 0xEA91;     // symbol-structure
+    case Kind::Interface: return 0xEB61;  // symbol-interface
+    case Kind::Enum: return 0xEA95;       // symbol-enum
+    case Kind::Namespace: return 0xEA8B;  // symbol-namespace
+    case Kind::Constant: return 0xEB5D;   // symbol-constant
+    case Kind::Macro: return ic::Key;
+    case Kind::Field: return 0xEB5F;      // symbol-field
+    case Kind::Param: return 0xEA92;      // symbol-parameter
+    default: return ic::Variable;
+  }
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -185,6 +197,7 @@ class Parser {
     int paren = 0;
     int pstack = 0;
     int indent = -1;
+    int sym = -1;  // the definition whose body this frame is (its bodyEnd is set when the frame closes)
     std::vector<int> locals;
   };
   struct Pending {
@@ -209,6 +222,7 @@ class Parser {
   int handled_ = -1;
   Kind goGroupKind_ = Kind::Variable;
   int goGroupParen_ = -1;
+  int fnVal_ = -1, fnValParen_ = -1;  // JS: a variable / field just declared with a function value (owns its body)
 
   void Lex();
   void Pair();
@@ -781,6 +795,7 @@ void Parser::OpenBrace(int i) {
   if (pend_.on && pend_.paren == paren_ && !initList) {
     fr.k = pend_.k;
     fr.name = pend_.name;
+    fr.sym = pend_.sym;
     fr.locals = std::move(pend_.params);
     pend_ = Pending{};
   } else {
@@ -797,6 +812,7 @@ void Parser::CloseBrace(int i) {
   Frame& fr = frames_.back();
   for (int idx : fr.locals)
     if (idx >= 0 && idx < (int)syms_.size()) syms_[idx].scopeEnd = toks_[i].pos;
+  if (fr.sym >= 0 && fr.sym < (int)syms_.size()) syms_[fr.sym].bodyEnd = toks_[i].pos + 1;
   paren_ = fr.paren;
   if ((int)parenStack_.size() > fr.pstack) parenStack_.resize(fr.pstack);
   frames_.pop_back();
@@ -816,6 +832,8 @@ int Parser::StatementEnd(int i) const {
 }
 
 void Parser::Arrow(int i) {
+  int owner = fnVal_ >= 0 && paren_ == fnValParen_ ? fnVal_ : -1;  // const f = (...) => { ... }
+  fnVal_ = -1;
   std::vector<int> params;
   int b = i - 1;
   PMode mode = f_ == F_JS ? PMode::NameFirst : PMode::TypeFirst;
@@ -842,17 +860,19 @@ void Parser::Arrow(int i) {
     int si = AddSym(b, Kind::Param, false, true, {}, nullptr, false);
     if (si >= 0) params.push_back(si);
   }
-  if (params.empty()) return;
+  if (params.empty() && owner < 0) return;
   if (P(i + 1, '{')) {
     if (pend_.on) DropPending();
     pend_.on = true;
     pend_.k = FFunc;
     pend_.paren = paren_;
+    pend_.sym = owner;
     pend_.params = std::move(params);
     pend_.line = toks_[i].line;
   } else {
     int end = StatementEnd(i);
     for (int p : params) syms_[p].scopeEnd = end;
+    if (owner >= 0 && end > 0) syms_[owner].bodyEnd = end;
   }
 }
 
@@ -881,6 +901,7 @@ void Parser::Punct(int i) {
     case '{': OpenBrace(i); break;
     case '}': CloseBrace(i); break;
     case ';':
+      fnVal_ = -1;
       if (pend_.on && pend_.paren == paren_) DropPending(true);
       if (paren_ == 0 && f_ == F_JAVA && frames_.back().k == FEnum) frames_.back().k = FType;
       break;
@@ -1148,7 +1169,7 @@ bool Parser::ClassRule(int i) {
     return true;
   }
   if (!Id(j)) {
-    if (P(j, '{') && BraceFam(f_)) SetPending(k == Kind::Enum ? FEnum : FType, "", -1);
+    if (P(j, '{') && BraceFam(f_)) SetPending(k == Kind::Enum ? FEnum : k == Kind::Namespace ? FNs : FType, "", -1);
     handled_ = i;
     return true;
   }
@@ -1175,6 +1196,7 @@ bool Parser::ClassRule(int i) {
   }
   int si = AddSym(name, k, fwd, false);
   handled_ = name;
+  if (fwd && k == Kind::Namespace && f_ == F_CS && si >= 0) syms_[si].bodyEnd = (int)s_.size();  // namespace N;
   if (!fwd && BraceFam(f_)) {
     bool body = !(f_ == F_GO && k == Kind::Type) && !(k == Kind::Type && (f_ == F_RUST || f_ == F_KOTLIN || f_ == F_SWIFT));
     if (body) SetPending(k == Kind::Enum ? FEnum : k == Kind::Namespace ? FNs : FType, T(name), si);
@@ -1205,10 +1227,12 @@ bool Parser::FuncKwRule(int i) {
     if (m > 0) j = m + 1;
   }
   if (!Id(j)) {  // anonymous function
+    int owner = fnVal_ >= 0 && paren_ == fnValParen_ ? fnVal_ : -1;  // const f = function (...) { ... }
+    fnVal_ = -1;
     if (P(j, '(') && M(j) > 0) {
       ParseParams(j, params, ParamMode());
       handled_ = M(j);
-      if (BraceFam(f_)) SetPending(FFunc, "", -1, std::move(params));
+      if (BraceFam(f_)) SetPending(FFunc, "", owner, std::move(params));
     }
     return true;
   }
@@ -1309,7 +1333,11 @@ bool Parser::VarKwRule(int i) {
         return true;
       }
     }
-    if (f_ == F_JS && !local && IsFunctionValue(v)) syms_[si].kind = Top() == FType ? Kind::Method : Kind::Function;
+    if (f_ == F_JS && !local && IsFunctionValue(v)) {
+      syms_[si].kind = Top() == FType ? Kind::Method : Kind::Function;
+      fnVal_ = si;
+      fnValParen_ = paren_;
+    }
     if (f_ == F_JS && Is(v, "class")) syms_[si].kind = Kind::Class;
   }
   MoreNames(j, k, local);
@@ -1514,15 +1542,15 @@ bool Parser::CFunction(int i) {
                 "__attribute__", "requires"}))
     return false;
   int b = i - 1;
+  bool dtor = false;
+  if (P(b, '~')) {  // ~A() / A::~A()
+    dtor = true;
+    b--;
+  }
   string container;
   while (P2(b, "::") && Id(b - 1)) {
     container = container.empty() ? string(T(b - 1)) : string(T(b - 1)) + "::" + container;
     b -= 2;
-  }
-  bool dtor = false;
-  if (P(b, '~')) {
-    dtor = true;
-    b--;
   }
   bool ctor = top == FType && T(i) == frames_.back().name;
   bool typeBefore = false;
@@ -1647,7 +1675,8 @@ bool Parser::TypeChainBefore(int b) const {
   int ids = 0;
   for (int guard = 0; k >= 0 && guard < 48; guard++) {
     if (Id(k)) {
-      if (InList(k, kNotType)) return false;
+      if (InList(k, kNotType))  // (C#, Java: "private double r;" -- a modifier ends the type)
+        return ids > 0 && f_ != F_C && IsAny(k, {"public", "private", "protected"});
       ids++;
       k--;
       continue;
@@ -1767,7 +1796,11 @@ bool Parser::FieldRule(int i) {
   if (!colon && !jsInit) return false;
   Kind k = Kind::Field;
   if (f_ == F_JS && P(i + 1, '=') && IsFunctionValue(i + 2)) k = Kind::Method;
-  AddSym(i, k, false, false);
+  int si = AddSym(i, k, false, false);
+  if (k == Kind::Method && si >= 0) {
+    fnVal_ = si;
+    fnValParen_ = paren_;
+  }
   handled_ = i;
   return true;
 }
@@ -1849,6 +1882,7 @@ void Parser::RunIndent() {
     if (t.bol && paren_ == 0) {
       while (frames_.size() > 1 && t.indent <= frames_.back().indent) {
         for (int idx : frames_.back().locals) syms_[idx].scopeEnd = t.lineStart;
+        if (int si = frames_.back().sym; si >= 0 && i > 0) syms_[si].bodyEnd = toks_[i - 1].pos + toks_[i - 1].len;
         frames_.pop_back();
       }
       if (pend_.on && t.line > pend_.line) DropPending();
@@ -1864,6 +1898,7 @@ void Parser::RunIndent() {
         fr.k = pend_.k;
         fr.name = pend_.name;
         fr.indent = pend_.indent;
+        fr.sym = pend_.sym;
         fr.locals = std::move(pend_.params);
         pend_ = Pending{};
         frames_.push_back(std::move(fr));
@@ -2078,6 +2113,8 @@ std::vector<Symbol> Parser::Run() {
   if (IndentFam(f_)) RunIndent();
   else if (BraceFam(f_)) RunBrace();
   else RunFlat();
+  for (auto& fr : frames_)  // bodies still open at the end of the text
+    if (fr.sym >= 0 && fr.sym < (int)syms_.size() && syms_[fr.sym].bodyEnd < 0) syms_[fr.sym].bodyEnd = (int)s_.size();
   for (auto& m : macros_) syms_.push_back(std::move(m));
   std::erase_if(syms_, [](const Symbol& s) { return s.name.empty(); });
   std::stable_sort(syms_.begin(), syms_.end(), [](const Symbol& a, const Symbol& b) { return a.pos < b.pos; });

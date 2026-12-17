@@ -2,6 +2,8 @@
 #pragma once
 #include "pane.h"
 
+void HideTip();  // chrome.h
+
 struct FindOpts {
   wstring text;
   bool matchCase = false, word = false, regex = false;
@@ -19,8 +21,10 @@ class FindBar : public Pane {
   FindOpts Opts() const;
   wstring ReplaceText() const;
   void SetCount(int cur, int total, bool capped = false);
+  void SetCanReplace(bool on);                      // false: find only (no replace toggle), e.g. in a diff
+  void SetOptions(bool matchCase, bool word, bool regex);  // as clicking the toggles (test hooks)
   float Height() const { return replace_ ? 66.f : 36.f; }
-  float Width() const { return 440.f; }
+  float Width() const { return 460.f; }
   bool HasFocusWithin() const;
 
   std::function<void(int dir)> onFind;      // 0 = incremental (text/options changed), 1 next, -1 previous
@@ -35,12 +39,13 @@ class FindBar : public Pane {
   void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
   void MouseLeave() override {
     hover_ = -1;
+    HideTip();
     Invalidate();
   }
 
  private:
   std::unique_ptr<TextInput> find_, repl_;
-  bool open_ = false, replace_ = false;
+  bool open_ = false, replace_ = false, canReplace_ = true;
   bool matchCase_ = false, word_ = false, regex_ = false;
   int cur_ = 0, total_ = 0;
   bool capped_ = false;

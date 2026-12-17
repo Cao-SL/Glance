@@ -55,6 +55,7 @@ bool FindBar::OnKey(UINT vk, unsigned mods, bool inReplace) {
 }
 
 void FindBar::Open(bool replace, const wstring& seed) {
+  if (!canReplace_) replace = false;
   bool layoutChanged = !open_ || replace != replace_;
   open_ = true;
   replace_ = replace;
@@ -98,32 +99,70 @@ void FindBar::SetCount(int cur, int total, bool capped) {
   Invalidate();
 }
 
+void FindBar::SetCanReplace(bool on) {
+  if (on == canReplace_) return;
+  canReplace_ = on;
+  if (!on && replace_ && open_) {  // drop the replace row
+    replace_ = false;
+    repl_->Show(false);
+    if (onLayout) onLayout();
+    Resized();
+  }
+  Invalidate();
+}
+
+void FindBar::SetOptions(bool matchCase, bool word, bool regex) {
+  matchCase_ = matchCase, word_ = word, regex_ = regex;
+  Invalidate();
+  if (onFind) onFind(0);
+}
+
+// The bar adapts to a narrow editor group: first the count label goes, then the option toggles, then the
+// previous / next buttons (Enter and Shift+Enter still work), so the input box always keeps room for text.
+struct BarMetrics {
+  float inputX = 26, inputW, replW;  // replW: the replace box (its two buttons sit right of it)
+  bool label, toggles, nav;
+  explicit BarMetrics(float w) {
+    label = w >= 340;
+    toggles = w >= 230;
+    nav = w >= 150;
+    inputW = std::max(24.f, w - inputX - (label ? 170.f : nav ? 80.f : 32.f));
+    replW = nav ? inputW : std::max(20.f, inputW - 24);
+  }
+};
+
 void FindBar::LayoutButtons() {
   btns_.clear();
   float w = W();
-  float inputX = 26, inputW = w - 26 - 150;
+  BarMetrics m(w);
+  float inputX = m.inputX, inputW = m.inputW;
   // inside-input toggles
   float tx = inputX + inputW - 3 * 22 - 2;
-  btns_.push_back({B_TOGGLE, 3, 5, 18, replace_ ? 56.f : 26.f, replace_ ? ic::ChevronDown : ic::ChevronRight, L"切换替换"});
-  btns_.push_back({B_CASE, tx, 7, 20, 20, ic::CaseSensitive, L"区分大小写 (Alt+C)"});
-  btns_.push_back({B_WORD, tx + 22, 7, 20, 20, ic::WholeWord, L"全字匹配 (Alt+W)"});
-  btns_.push_back({B_REGEX, tx + 44, 7, 20, 20, ic::Regex, L"使用正则表达式 (Alt+R)"});
+  if (canReplace_)
+    btns_.push_back({B_TOGGLE, 3, 5, 18, replace_ ? 56.f : 26.f, replace_ ? ic::ChevronDown : ic::ChevronRight, L"切换替换"});
+  if (m.toggles) {
+    btns_.push_back({B_CASE, tx, 7, 20, 20, ic::CaseSensitive, L"区分大小写 (Alt+C)"});
+    btns_.push_back({B_WORD, tx + 22, 7, 20, 20, ic::WholeWord, L"全字匹配 (Alt+W)"});
+    btns_.push_back({B_REGEX, tx + 44, 7, 20, 20, ic::Regex, L"使用正则表达式 (Alt+R)"});
+  }
   float bx = w - 76;
-  btns_.push_back({B_PREV, bx, 7, 22, 22, ic::ArrowUp, L"上一个匹配项 (Shift+Enter)"});
-  btns_.push_back({B_NEXT, bx + 24, 7, 22, 22, ic::ArrowDown, L"下一个匹配项 (Enter)"});
+  if (m.nav) {
+    btns_.push_back({B_PREV, bx, 7, 22, 22, ic::ArrowUp, L"上一个匹配项 (Shift+Enter)"});
+    btns_.push_back({B_NEXT, bx + 24, 7, 22, 22, ic::ArrowDown, L"下一个匹配项 (Enter)"});
+  }
   btns_.push_back({B_CLOSE, bx + 48, 7, 22, 22, ic::Close, L"关闭 (Escape)"});
   if (replace_) {
-    btns_.push_back({B_REPL1, inputX + inputW + 6, 37, 22, 22, ic::Replace, L"替换 (Enter)"});
-    btns_.push_back({B_REPLALL, inputX + inputW + 30, 37, 22, 22, ic::ReplaceAll, L"全部替换 (Ctrl+Alt+Enter)"});
+    btns_.push_back({B_REPL1, inputX + m.replW + 6, 37, 22, 22, ic::Replace, L"替换 (Enter)"});
+    btns_.push_back({B_REPLALL, inputX + m.replW + 30, 37, 22, 22, ic::ReplaceAll, L"全部替换 (Ctrl+Alt+Enter)"});
   }
 }
 
 void FindBar::Resized() {
   if (!find_) return;
-  float w = W();
-  float inputX = 26, inputW = w - 26 - 150;
-  find_->Move(Px(inputX + 4), Px(9), Px(inputW - 3 * 22 - 10), Px(18));
-  repl_->Move(Px(inputX + 4), Px(41), Px(inputW - 8), Px(18));
+  BarMetrics m(W());
+  float inputX = m.inputX, inputW = m.inputW;
+  find_->Move(Px(inputX + 4), Px(9), Px(m.toggles ? inputW - 3 * 22 - 10 : inputW - 8), Px(18));
+  repl_->Move(Px(inputX + 4), Px(41), Px(m.replW - 8), Px(18));
   LayoutButtons();
   Invalidate();
 }
@@ -133,21 +172,23 @@ void FindBar::Paint(Canvas& c) {
   c.Fill(0, 0, W(), H(), g_theme.menuBg);
   c.Fill(0, 0, 3, H(), g_theme.border);
   c.Line(0, H() - 0.5f, W(), H() - 0.5f, g_theme.border);
-  float inputX = 26, inputW = W() - 26 - 150;
-  auto box = [&](float y, bool focus) {
-    c.Fill(inputX, y, inputW, 24, g_theme.inputBg);
-    c.Stroke(inputX + 0.5f, y + 0.5f, inputW - 1, 23, focus ? g_theme.focusBorder : g_theme.inputBorder);
+  BarMetrics m(W());
+  float inputX = m.inputX, inputW = m.inputW;
+  auto box = [&](float y, float bw, bool focus) {
+    c.Fill(inputX, y, bw, 24, g_theme.inputBg);
+    c.Stroke(inputX + 0.5f, y + 0.5f, bw - 1, 23, focus ? g_theme.focusBorder : g_theme.inputBorder);
   };
   HWND f = GetFocus();
-  box(6, f == find_->hwnd);
-  if (replace_) box(38, f == repl_->hwnd);
+  box(6, inputW, f == find_->hwnd);
+  if (replace_) box(38, m.replW, f == repl_->hwnd);
   // count label
   wstring label;
   if (find_->Text().empty()) label = L"无结果";
   else if (total_ == 0) label = L"无结果";
-  else label = Format(L"第 %d 项, 共 %d%s 项", cur_, total_, capped_ ? L"+" : L"");
-  c.Text(label, inputX + inputW + 4, 6, W() - 80 - (inputX + inputW + 4), 24,
-         (total_ == 0 && !find_->Text().empty()) ? Hex(0xF48771) : g_theme.fgMuted, gfx::Fmt(gfx::Role::UISmall));
+  else label = Format(L"%d / %d%s", cur_, total_, capped_ ? L"+" : L"");
+  if (m.label)
+    c.Text(label, inputX + inputW + 4, 6, W() - 80 - (inputX + inputW + 4), 24,
+           (total_ == 0 && !find_->Text().empty()) ? Hex(0xF48771) : g_theme.fgMuted, gfx::Fmt(gfx::Role::UISmall));
   for (auto& b : btns_) {
     bool on = (b.id == B_CASE && matchCase_) || (b.id == B_WORD && word_) || (b.id == B_REGEX && regex_);
     if (on) {
@@ -187,6 +228,7 @@ void FindBar::MouseDown(float x, float y, int b, unsigned, bool) {
 void FindBar::Click(int id) {
   switch (id) {
     case B_TOGGLE:
+      if (!canReplace_) break;
       replace_ = !replace_;
       repl_->Show(replace_);
       if (onLayout) onLayout();

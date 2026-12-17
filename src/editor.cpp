@@ -1,13 +1,27 @@
 #include "editor.h"
 
+#include "autosave.h"
+#include "blame.h"
+#include "bookmarks.h"
+#include "breadcrumbs.h"
+#include "stickyscroll.h"
+#include "droptarget.h"
+#include "hexview.h"
+#include "localhistory.h"
+#include "logview.h"
+
 #include <ILoader.h>
+#include <chrono>
 #include <commctrl.h>
+#include <wincodec.h>
 #include <windowsx.h>
 
 #include "files.h"
 #include "chrome.h"
+#include "diffview.h"
 #include "commands.h"
 #include "findbar.h"
+#include "format.h"
 #include "hugeview.h"
 #include "imageview.h"
 #include "languages.h"
@@ -18,12 +32,28 @@
 #include "scm.h"
 #include "settings.h"
 #include "textio.h"
+#include "texttools.h"
 #include "workbench.h"
 
-enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3, TIMER_SEMANTIC = 4, TIMER_GITDIFF = 5 };
+enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3, TIMER_SEMANTIC = 4, TIMER_GITDIFF = 5, TIMER_CONFLICT = 6,
+       TIMER_BLAMETIP = 7 };
 constexpr int kIndSem = 11;   // 11..15 semantic colors
 constexpr int kIndLink = 16;  // Ctrl+hover underline
+// merge conflicts: line background markers 14..18 (translucent, under the text), muted marker-line text,
+// and the inline actions as an end-of-line annotation on each <<<<<<< line
+constexpr int kMkCurHdr = 14, kMkCur = 15, kMkBase = 16, kMkInc = 17, kMkIncHdr = 18;
+constexpr int kConflictMarkMask = (1 << kMkCurHdr) | (1 << kMkCur) | (1 << kMkBase) | (1 << kMkInc) | (1 << kMkIncHdr);
+constexpr int kIndConflict = 17;
+constexpr int kStyleConflictAct = 251, kStyleConflictLabel = 252;
 constexpr sptr_t kSymsLimit = 4 << 20;  // above: no symbols / semantic colors
+// problems from the tasks' output (diag::): squiggles = indicators 18 info, 19 warning, 20 error; gutter icons =
+// markers 9 info, 10 warning, 11 error (higher numbers are drawn on top) in their own margin
+constexpr int kIndDiag = 18, kMkDiag = 9;
+constexpr int kDiagIndMask = 7 << kIndDiag, kDiagMarkMask = 7 << kMkDiag;
+inline int DiagSlot(int sev) { return 2 - std::clamp(sev, 0, 2); }  // indicator / marker offset of a severity
+// margins: blame (blame::kMargin = 0, hidden until switched on), problem icons (hidden while there are none),
+// line numbers, change markers, folding
+constexpr int kMarginDiag = 1, kMarginNumber = 2, kMarginChange = 3, kMarginFold = 4;
 
 // Markdown and SVG text documents can be shown in a preview tab.
 bool Previewable(const Doc* d) {
@@ -54,6 +84,7 @@ string DocText(Doc* d) {
 }
 
 void ReleaseDoc(Doc* d) {
+  bookmarks::Release(d);  // (its bookmarks into the store while the text is there)
   if (d->sdoc) {
     HelperSci()(SCI_RELEASEDOCUMENT, 0, d->sdoc);
     d->sdoc = 0;
@@ -192,8 +223,10 @@ EditorGroup::~EditorGroup() {
 bool EditorGroup::CreateGroup(HWND parent) {
   if (!Create(parent)) return false;
   sci.Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  InstallFileDrop(sci.hwnd);  // files dragged from Explorer onto the text are opened
   ConfigureSci();
   SetWindowSubclass(sci.hwnd, &EditorGroup::SciSubclass, 1, (DWORD_PTR)this);
+  sticky = std::make_unique<StickyScroll>(this);
   huge = std::make_unique<HugeView>();
   huge->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   huge->onState = [this] { g_wb->UpdateStatus(); };
@@ -206,6 +239,20 @@ bool EditorGroup::CreateGroup(HWND parent) {
     if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
   };
   img->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  hex = std::make_unique<HexView>();
+  hex->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  hex->onState = [this] {
+    if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
+  };
+  hex->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  diff = std::make_unique<DiffView>();
+  diff->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  diff->onState = [this] {
+    if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
+  };
+  diff->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  crumbs = std::make_unique<Breadcrumbs>(this);
+  crumbs->Create(hwnd, WS_CHILD | WS_CLIPSIBLINGS);
   find =std::make_unique<FindBar>();
   find->CreateBar(hwnd);
   find->onFind = [this](int dir) { OnFind(dir); };
@@ -214,9 +261,14 @@ bool EditorGroup::CreateGroup(HWND parent) {
     sci(SCI_SETINDICATORCURRENT, 8);
     sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
     huge->SetHighlight({});
+    diff->FindClose();
     FocusEditor();
   };
   find->onLayout = [this] { LayoutContent(); };
+  diff->findBar = find.get();
+  diff->onFindCount = [this](int cur, int total, bool capped) {
+    if (find->IsOpen()) find->SetCount(cur, total, capped);
+  };
   wrap_ = settings::GetBool(L"editor", L"wordWrap", false);
   SetWrap(wrap_);
   return true;
@@ -229,15 +281,30 @@ void EditorGroup::ConfigureSci() {
   sci(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED);
   sci.S(SCI_SETFONTLOCALE, 0, "zh-CN");
   sci(SCI_USEPOPUP, SC_POPUP_NEVER);
-  sci(SCI_SETMARGINS, 3);
-  sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
-  sci(SCI_SETMARGINTYPEN, 1, SC_MARGIN_SYMBOL);
-  sci(SCI_SETMARGINMASKN, 1, (1 << 20) | (1 << 21) | (1 << 22));
-  sci(SCI_SETMARGINWIDTHN, 1, 6);
-  sci(SCI_SETMARGINTYPEN, 2, SC_MARGIN_SYMBOL);
-  sci(SCI_SETMARGINMASKN, 2, SC_MASK_FOLDERS);
-  sci(SCI_SETMARGINWIDTHN, 2, 16);
-  sci(SCI_SETMARGINSENSITIVEN, 2, 1);
+  // margins: blame (0, hidden until switched on), problem icons (hidden while there are none), line numbers,
+  // change markers, folding
+  sci(SCI_SETMARGINS, 5);
+  sci(SCI_SETMARGINTYPEN, blame::kMargin, SC_MARGIN_TEXT);
+  sci(SCI_SETMARGINMASKN, blame::kMargin, 0);
+  sci(SCI_SETMARGINWIDTHN, blame::kMargin, 0);
+  sci(SCI_SETMARGINCURSORN, blame::kMargin, SC_CURSORARROW);
+  sci(SCI_MARGINSETSTYLEOFFSET, sci(SCI_ALLOCATEEXTENDEDSTYLES, blame::kStyleCount));
+  sci(SCI_SETMARGINTYPEN, kMarginDiag, SC_MARGIN_SYMBOL);
+  sci(SCI_SETMARGINMASKN, kMarginDiag, kDiagMarkMask | (1 << bookmarks::kMarker));  // problems, bookmarks
+  sci(SCI_SETMARGINWIDTHN, kMarginDiag, 0);
+  sci(SCI_SETMARGINCURSORN, kMarginDiag, SC_CURSORARROW);
+  sci(SCI_SETMARGINSENSITIVEN, kMarginDiag, 1);  // a click puts the caret on the line's problem
+  sci(SCI_SETMARGINTYPEN, kMarginNumber, SC_MARGIN_NUMBER);
+  sci(SCI_SETMARGINMASKN, kMarginNumber, 0);
+  sci(SCI_SETMARGINTYPEN, kMarginChange, SC_MARGIN_SYMBOL);
+  // (the conflict background markers draw nothing in a margin; being in a margin's mask lets them be drawn
+  // translucently over the text area, layer SC_LAYER_UNDER_TEXT)
+  sci(SCI_SETMARGINMASKN, kMarginChange, (1 << 20) | (1 << 21) | (1 << 22) | kConflictMarkMask);
+  sci(SCI_SETMARGINWIDTHN, kMarginChange, 6);
+  sci(SCI_SETMARGINTYPEN, kMarginFold, SC_MARGIN_SYMBOL);
+  sci(SCI_SETMARGINMASKN, kMarginFold, SC_MASK_FOLDERS);
+  sci(SCI_SETMARGINWIDTHN, kMarginFold, 16);
+  sci(SCI_SETMARGINSENSITIVEN, kMarginFold, 1);
   sci(SCI_SETMARGINLEFT, 0, 4);
   sci(SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE);
   sci(SCI_SETMULTIPLESELECTION, 1);
@@ -292,23 +359,40 @@ void EditorGroup::ConfigureSci() {
   sci(SCI_SETMOUSEDWELLTIME, 600);
   sci(SCI_CALLTIPSETPOSITION, 1);  // above the text
   sci(SCI_SETVIEWWS, settings::GetBool(L"editor", L"renderWhitespace", false) ? SCWS_VISIBLEONLYININDENT : SCWS_INVISIBLE);
+  sci(SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_STANDARD);
   ApplyDarkScrollbars(sci.hwnd);
   ApplyEditorTheme(sci, g_wb->editorZoom);
+  SetupConflictStyles();
+  SetupDiagStyles();
+  blame::SetupStyles(sci);
 }
 
 void EditorGroup::ApplyTheme() {
   ApplyDarkScrollbars(sci.hwnd);
   if (attached_) ApplyDocLang(attached_);
-  else ApplyEditorTheme(sci, g_wb->editorZoom);
+  else {
+    ApplyEditorTheme(sci, g_wb->editorZoom);
+    SetupConflictStyles();
+    SetupDiagStyles();
+    blame::SetupStyles(sci);
+  }
   UpdateMargin(true);
   huge->ApplyZoom(g_wb->editorZoom);
   md->ApplyZoom(g_wb->editorZoom);
+  diff->ApplyZoom(g_wb->editorZoom);
+  hex->ApplyZoom(g_wb->editorZoom);
+  UpdateConflictActions();  // (zoom)
+  crumbs->Invalidate();
+  if (sticky) sticky->StylesChanged();
   Invalidate();
   InvalidateRect(sci.hwnd, nullptr, TRUE);
 }
 
 void EditorGroup::ApplyDocLang(Doc* d) {
   ApplyLang(sci, d->kind == DocKind::Diff ? LangById(L"diff") : d->lang, d->plain, g_wb->editorZoom, identStyles_);
+  SetupConflictStyles();
+  SetupDiagStyles();
+  blame::SetupStyles(sci);
   sci(SCI_SETCARETLINEVISIBLEALWAYS, 1);
   // `$` is part of identifiers in some languages (double click, word highlight, go to definition)
   static const char kWord[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
@@ -321,11 +405,13 @@ void EditorGroup::ApplyDocLang(Doc* d) {
     sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
   }
   RefreshSemantic();
+  if (sticky) sticky->StylesChanged();
 }
 
 void EditorGroup::SetWrap(bool on) {
   wrap_ = on;
   sci(SCI_SETWRAPMODE, on ? SC_WRAP_WORD : SC_WRAP_NONE);
+  UpdateConflictActions();
 }
 
 void EditorGroup::SetupDocOnce(Doc* d) {
@@ -348,6 +434,8 @@ void EditorGroup::SaveState() {
   s.valid = true;
   if (d->kind == DocKind::Huge) {
     huge->SaveView(s.hugeTop, s.hugeLine, s.hugeCol);
+  } else if (d->kind == DocKind::Hex) {
+    if (hex->Current() == d) hex->SaveView(s.hexTop, s.hexCaret, s.hexAnchor);
   } else if (attached_ == d) {
     s.first = sci(SCI_GETFIRSTVISIBLELINE);
     s.anchor = sci(SCI_GETANCHOR);
@@ -362,6 +450,8 @@ void EditorGroup::RestoreState(Doc* d) {
   ViewState& s = it->second;
   if (d->kind == DocKind::Huge) {
     huge->GotoLine(s.hugeLine, s.hugeCol);
+  } else if (d->kind == DocKind::Hex) {
+    hex->RestoreView(s.hexTop, s.hexCaret, s.hexAnchor);
   } else {
     sci(SCI_SETSEL, s.anchor, s.caret);
     sci(SCI_SETFIRSTVISIBLELINE, s.first);
@@ -374,9 +464,11 @@ void EditorGroup::RestoreState(Doc* d) {
 }
 
 void EditorGroup::Attach(Doc* d) {
-  bool showSci = false, showHuge = false, showMd = false, showImg = false;
+  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false;
   if (d) {
-    if (d->kind == DocKind::Huge) showHuge = true;
+    if (d->kind == DocKind::Diff && d->sideBySide) showDiff = true;  // its (empty) sdoc is never attached
+    else if (d->kind == DocKind::Huge) showHuge = true;
+    else if (d->kind == DocKind::Hex) showHex = true;
     else if (d->kind == DocKind::Image || (d->kind == DocKind::Preview && d->svgPreview)) showImg = true;
     else if (d->kind == DocKind::Preview) showMd = true;
     else if (!d->binary && !d->loading && d->sdoc) showSci = true;
@@ -387,15 +479,24 @@ void EditorGroup::Attach(Doc* d) {
       attached_ = d;
       SetupDocOnce(d);
       ApplyDocLang(d);
+      bookmarks::Apply(d);  // (its gutter shows them: before the margins are sized)
       marginDigits_ = 0;
       UpdateMargin();
+      if (auto st = states_.find(d); st == states_.end() || !st->second.valid) {
+        // shown here for the first time: from the top (Scintilla keeps the previous document's scroll position)
+        sci(SCI_SETFIRSTVISIBLELINE, 0);
+        sci(SCI_SETXOFFSET, 0);
+      }
       RestoreState(d);
       if (d->gitBaseState == 0) RefreshGitBase(d);
       UpdateChangeMarkers();
+      ScanConflicts();
+      diag::Show(d);  // problems published since it was last shown (or a document opened after the task ran)
     }
   } else if (attached_) {
     sci(SCI_SETDOCPOINTER, 0, 0);
     attached_ = nullptr;
+    ScanConflicts();  // forgets the blocks
   }
   if (showHuge && huge->GetDoc() != d->huge) {
     huge->SetDoc(d->huge);
@@ -407,13 +508,52 @@ void EditorGroup::Attach(Doc* d) {
     if (md->Current() != d) md->SetDoc(g_wb->Share(d));
   }
   if (showImg && img->Current() != d) img->SetDoc(g_wb->Share(d));
+  if (showHex && hex->Current() != d) {
+    hex->SetDoc(g_wb->Share(d));
+    RestoreState(d);
+  }
+  bool sameDiff = showDiff && diff->Current() == d && diff->Visible();  // still shown: the find bar stays open
+  if (showDiff) diff->SetDoc(g_wb->Share(d));  // also re-diffs a doc whose texts changed (diffVersion)
   ShowWindow(sci.hwnd, showSci ? SW_SHOWNA : SW_HIDE);
   huge->Show(showHuge);
   md->Show(showMd);
   img->Show(showImg);
-  if (find->IsOpen() && !(showSci || showHuge)) find->Close();
+  hex->Show(showHex);
+  diff->Show(showDiff);
+  if (find->IsOpen() && !(showSci || showHuge || sameDiff)) find->Close();
+  if (!showDiff) find->SetCanReplace(true);
   LayoutContent();
+  if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
+}
+
+wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
+  if (op.rfind(L"diff.", 0) == 0) return DiffActive() ? diff->Remote(op, arg) : L"error: no side-by-side diff shown";
+  if (op.rfind(L"conflict.", 0) == 0) return ConflictRemote(op, arg);
+  if (op.rfind(L"blame.", 0) == 0) return blame::Remote(*this, op, arg);
+  if (op.rfind(L"git.", 0) == 0) return GitRemote(op, arg);
+  if (op.rfind(L"diag", 0) == 0) return DiagRemote(op, arg);
+  if (op.rfind(L"crumb", 0) == 0) return crumbs->Remote(op, arg);
+  if (op.rfind(L"sticky", 0) == 0) return sticky->Remote(op, arg);
+  if (op.rfind(L"hex.", 0) == 0) return hex->Visible() ? hex->Remote(op.substr(4), arg) : L"error: no hex view shown";
+  return L"error: unknown editor op " + op;
+}
+
+bool EditorGroup::DiffActive() const {
+  Doc* d = Current();
+  return d && d->kind == DocKind::Diff && d->sideBySide && diff->Current() == d;
+}
+
+void EditorGroup::DiffNav(int dir) {
+  if (DiffActive()) diff->NextChange(dir);
+}
+
+void EditorGroup::DiffToggleInline() {
+  if (DiffActive()) diff->SetInline(!diff->IsInline());
+}
+
+void EditorGroup::DiffRefresh(Doc* d) {
+  if (d && DiffActive() && Current() == d) diff->Refresh();
 }
 
 void EditorGroup::ShowDoc(const DocPtr& d, bool focus, bool preview) {
@@ -425,6 +565,7 @@ void EditorGroup::ShowDoc(const DocPtr& d, bool focus, bool preview) {
       if (active == previewTab) SaveState();
       tabs[previewTab] = d;
       states_.erase(old.get());
+      diff->Forget(old.get());
       i = previewTab;
       if (attached_ == old.get()) {
         sci(SCI_SETDOCPOINTER, 0, 0);
@@ -446,6 +587,7 @@ void EditorGroup::ShowDoc(const DocPtr& d, bool focus, bool preview) {
 void EditorGroup::ActivateTab(int i, bool focus) {
   if (i < 0 || i >= (int)tabs.size()) return;
   if (i != active) SaveState();
+  if (Doc* prev = Current(); prev && prev != tabs[i].get()) autosave::FocusLost(prev);  // (another tab: saved soon)
   active = i;
   Attach(tabs[i].get());
   LayoutTabs();
@@ -501,6 +643,8 @@ bool EditorGroup::CloseTab(int i, bool ask) {
   }
   if (md->Current() == d.get()) md->SetDoc(nullptr);
   if (img->Current() == d.get()) img->SetDoc(nullptr);
+  if (hex->Current() == d.get()) hex->SetDoc(nullptr);
+  diff->Forget(d.get());
   if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
   if (tabs.empty()) {
     active = -1;
@@ -562,7 +706,9 @@ void EditorGroup::FocusEditor() {
     return;
   }
   if (d->kind == DocKind::Huge) huge->Focus();
+  else if (d->kind == DocKind::Hex) hex->Focus();
   else if (img->Current() == d && img->Visible()) img->Focus();
+  else if (diff->Current() == d && diff->Visible()) diff->Focus();
   else if (d->kind == DocKind::Preview) md->Focus();
   else if (attached_ == d) SetFocus(sci.hwnd);
   else SetFocus(hwnd);
@@ -570,7 +716,7 @@ void EditorGroup::FocusEditor() {
 
 bool EditorGroup::EditorFocused() const {
   HWND f = GetFocus();
-  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
+  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == diff->hwnd || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
 }
 
 // ---------------------------------------------------------------- layout & tabs
@@ -579,17 +725,34 @@ void EditorGroup::Resized() {
   LayoutTabs();
 }
 
+float EditorGroup::CrumbsH() const { return crumbs && crumbs->Wanted() ? Breadcrumbs::kHeight : 0; }
+
+void EditorGroup::UpdateCrumbs() {
+  LayoutContent();
+  Invalidate();
+}
+
 void EditorGroup::LayoutContent() {
-  int y = Px(TabsH());
+  int y = Px(TabsH() + CrumbsH());
   int w = wpx_, h = std::max(0, hpx_ - y);
+  if (crumbs) {
+    if (y > Px(TabsH()))
+      SetWindowPos(crumbs->hwnd, nullptr, 0, Px(TabsH()), w, y - Px(TabsH()), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    else ShowWindow(crumbs->hwnd, SW_HIDE);
+    crumbs->DocShown();
+  }
   MoveWindow(sci.hwnd, 0, y, w, h, TRUE);
   huge->Move(0, y, w, h);
   md->Move(0, y, w, h);
   img->Move(0, y, w, h);
+  hex->Move(0, y, w, h);
+  diff->Move(0, y, w, h);
   if (find->IsOpen()) {
-    float fw = std::min(find->Width(), W() - 30);
-    SetWindowPos(find->hwnd, HWND_TOP, Px(W() - fw - 18), y, Px(fw), Px(find->Height()), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    float fw = std::min(find->Width(), std::max(90.f, W() - 24));  // (the bar drops parts of itself when narrow)
+    int fy = y + (DiffActive() ? Px(diff->HeaderHeight()) : 0);  // below a diff's header (its buttons)
+    SetWindowPos(find->hwnd, HWND_TOP, Px(std::max(0.f, W() - fw - 18)), fy, Px(fw), Px(find->Height()), SWP_SHOWWINDOW | SWP_NOACTIVATE);
   }
+  UpdateConflictActions();
 }
 
 static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
@@ -598,6 +761,7 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   if (d->kind == DocKind::Preview) return col = Hex(0x519ABA), ic::OpenPreview;
   if (d->kind == DocKind::Diff) return col = Hex(0xE2C08D), ic::Diff;
   if (d->kind == DocKind::Huge) return col = Hex(0xCBCB41), ic::Database;
+  if (d->kind == DocKind::Hex) return col = Hex(0x8DA1B9), ic::FileBinary;
   if (d->kind == DocKind::Image || e == L"svg") return col = Hex(0xA074C4), ic::FileMedia;
   if (e == L"md" || e == L"markdown") return col = Hex(0x519ABA), ic::Markdown;
   if (e == L"json" || e == L"jsonc") return col = Hex(0xCBCB41), ic::Json;
@@ -673,7 +837,7 @@ void EditorGroup::Paint(Canvas& c) {
   action(0, ic::Split);
   if (isMd) action(1, ic::OpenPreview);
   // content placeholder
-  float cy = th;
+  float cy = th + CrumbsH();  // (under the breadcrumbs)
   if (!cur) {
     c.Fill(0, cy, W(), H() - cy, g_theme.editorBg);
     auto* fm = gfx::Fmt(gfx::Role::UI);
@@ -691,7 +855,7 @@ void EditorGroup::Paint(Canvas& c) {
         hy += 28;
       }
     }
-  } else if (cur->binary || cur->loading || (cur->kind == DocKind::Text && !cur->sdoc)) {
+  } else if (cur->kind != DocKind::Hex && (cur->binary || cur->loading || (cur->kind == DocKind::Text && !cur->sdoc))) {
     c.Fill(0, cy, W(), H() - cy, g_theme.editorBg);
     wstring msg = cur->loading ? L"正在加载 " + FormatSize(cur->size) + L"..." : L"此文件是二进制文件或使用了不受支持的文本编码，因此不在编辑器中显示。";
     c.Text(msg, 20, cy + 20, W() - 40, 30, g_theme.fgMuted, gfx::Fmt(gfx::Role::UI), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -831,6 +995,12 @@ void EditorGroup::ShowTabMenu(int i) {
   AppendMenuW(m, MF_STRING, 8, L"向右拆分");
   if (Previewable(d.get())) AppendMenuW(m, MF_STRING, 9, L"打开预览");
   if (i == previewTab) AppendMenuW(m, MF_STRING, 10, L"固定");
+  if (!d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Hex)) {
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (lhist::Enabled() ? 0 : MF_GRAYED), 11, L"查看本地历史");
+    if (d->kind != DocKind::Hex) AppendMenuW(m, MF_STRING, 12, L"以十六进制打开");
+  }
+  logview::AddTabMenu(m, d.get());  // 跟随文件末尾 / 筛选行... (ids 70, 71)
   POINT p;
   GetCursorPos(&p);
   int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
@@ -850,6 +1020,9 @@ void EditorGroup::ShowTabMenu(int i) {
     }
     case 9: g_wb->OpenPreview(d, false); break;
     case 10: PinPreview(); break;
+    case 11: lhist::ShowTimeline(d->path); break;
+    case 12: hexview::OpenAsHex(d->path); break;
+    default: logview::TabMenuPick(cmd, d); break;
   }
 }
 
@@ -860,11 +1033,32 @@ void EditorGroup::ShowEditorMenu() {
   bool ro = sci(SCI_GETREADONLY) != 0;
   HMENU m = CreatePopupMenu();
   bool code = d->kind == DocKind::Text && !d->plain;
+  if (conflictScanDue_) ScanConflicts();
+  if (ConflictIndexAtCaret() >= 0) {
+    AppendMenuW(m, MF_STRING, 20, L"采用当前更改");
+    AppendMenuW(m, MF_STRING, 21, L"采用传入更改");
+    AppendMenuW(m, MF_STRING, 22, L"保留双方更改");
+    AppendMenuW(m, MF_STRING, 23, L"比较更改");
+    if (conflicts_.size() > 1) {
+      AppendMenuW(m, MF_STRING, 26, L"下一个冲突");
+      AppendMenuW(m, MF_STRING, 27, L"上一个冲突");
+    }
+    AppendMenuW(m, MF_STRING, 24, L"全部采用当前更改");
+    AppendMenuW(m, MF_STRING, 25, L"全部采用传入更改");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  }
   if (code) {
     AppendMenuW(m, MF_STRING, 10, L"转到定义\tF12");
     AppendMenuW(m, MF_STRING, 11, L"查找所有引用\tShift+F12");
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 12, L"重命名符号\tF2");
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 13, L"更改所有匹配项\tCtrl+F2");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // the project's formatter (format.h); the selection only where the formatter takes a range
+    wstring why;
+    bool selOk = !ro && formatter::SelectionSupported(d, &why);
+    wstring selLabel = L"格式化选定内容" + (selOk || ro || why.empty() ? L"" : L" (" + why + L")") + L"\tCtrl+K Ctrl+F";
+    AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 40, L"格式化文档\tShift+Alt+F");
+    AppendMenuW(m, MF_STRING | (selOk ? 0 : MF_GRAYED), 41, selLabel.c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   }
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 1, L"剪切\tCtrl+X");
@@ -874,31 +1068,78 @@ void EditorGroup::ShowEditorMenu() {
   AppendMenuW(m, MF_STRING, 4, L"全选\tCtrl+A");
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 5, L"切换行注释\tCtrl+/");
   AppendMenuW(m, MF_STRING, 6, L"选择所有匹配项\tCtrl+Shift+L");
+  // 文本工具 (texttools.h): ids 100.. run textIds[id - 100]
+  std::vector<wstring> textIds;
+  if (d->kind == DocKind::Text)
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)texttools::BuildMenu(100, ro || d->readOnly, hasSel, textIds), L"转换");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, 7, L"命令面板...\tCtrl+Shift+P");
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, 17, L"复制为 Markdown 代码块\tCtrl+Alt+M");
+  AppendMenuW(m, MF_STRING, 18, L"与剪贴板比较\tCtrl+K C");
+  if (!d->path.empty() && d->dirty) AppendMenuW(m, MF_STRING, 19, L"与已保存的内容比较\tCtrl+K D");
   if (!d->path.empty()) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 8, L"复制路径");
     AppendMenuW(m, MF_STRING, 9, L"在文件资源管理器中显示");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 14, L"复制引用 (@路径#行号)\tCtrl+Alt+C");
+    AppendMenuW(m, MF_STRING, 15, L"把引用发送到终端\tCtrl+Alt+K");
+    if (bookmarks::Eligible(d)) AppendMenuW(m, MF_STRING, 50, L"切换书签\tCtrl+K Ctrl+K");
+    // the change at the caret and the changed lines of the selection (against the index, like the markers)
+    bool onChange = OnChange(), selChange = hasSel && d->gitBaseState == 2 && !ChangePicks(false).empty();
+    if (onChange || selChange) {
+      AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+      if (onChange) AppendMenuW(m, MF_STRING, 28, L"暂存此处更改");
+      if (selChange) AppendMenuW(m, MF_STRING, 29, L"暂存选中的行\tCtrl+K Ctrl+Alt+S");
+      if (onChange) AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 16, L"还原此处更改");
+      if (selChange) AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 30, L"还原选中的行");
+    }
   }
   POINT p;
   GetCursorPos(&p);
   int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
   DestroyMenu(m);
+  if (cmd >= 100 && cmd < 100 + (int)textIds.size()) {
+    cmds::Run(textIds[cmd - 100]);
+    return;
+  }
   switch (cmd) {
     case 1: sci(SCI_CUTALLOWLINE); break;
     case 10: cmds::Run(L"editor.goToDefinition"); break;
     case 11: cmds::Run(L"editor.findReferences"); break;
     case 12: RenameSymbol(); break;
     case 13: SelectAllOccurrences(); break;
+    case 40: cmds::Run(L"editor.formatDocument"); break;
+    case 41: cmds::Run(L"editor.formatSelection"); break;
     case 2: sci(SCI_COPYALLOWLINE); break;
     case 3: sci(SCI_PASTE); break;
     case 4: sci(SCI_SELECTALL); break;
     case 5: ToggleComment(); break;
     case 6: SelectAllOccurrences(); break;
     case 7: cmds::Run(L"workbench.showCommands"); break;
+    case 17: cmds::Run(L"editor.copyAsMarkdown"); break;
+    case 18: cmds::Run(L"compare.withClipboard"); break;
+    case 19: cmds::Run(L"compare.withSaved"); break;
     case 8: SetClipboardText(hwnd, d->path); break;
     case 9: RevealInExplorer(d->path); break;
+    case 14: cmds::Run(L"editor.copyReference"); break;
+    case 15: cmds::Run(L"terminal.sendReference"); break;
+    case 50: cmds::Run(L"bookmarks.toggle"); break;
+    case 16: RevertChange(); break;
+    // (the menu ran a message loop: these recompute the changes from the current text and index version)
+    case 28: StageChangeLines(true); break;
+    case 29: StageChangeLines(false); break;
+    case 30: RevertChangeLines(); break;
+    // (the menu ran a message loop: these re-scan the document instead of using the blocks seen above)
+    case 20: ConflictAccept(0, false); break;
+    case 21: ConflictAccept(1, false); break;
+    case 22: ConflictAccept(2, false); break;
+    case 23: ConflictCompare(); break;
+    case 24: ConflictAccept(0, true); break;
+    case 25: ConflictAccept(1, true); break;
+    case 26: ConflictNav(1); break;
+    case 27: ConflictNav(-1); break;
   }
 }
 
@@ -928,6 +1169,7 @@ LRESULT EditorGroup::Message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) {
 void EditorGroup::OnNotify(void* p) {
   auto* n = (SCNotification*)p;
   Doc* d = attached_;
+  logview::EditorNotify(this, n);  // log colors of the visible lines; a filter view's double click
   switch (n->nmhdr.code) {
     case SCN_SAVEPOINTLEFT:
     case SCN_SAVEPOINTREACHED:
@@ -941,10 +1183,14 @@ void EditorGroup::OnNotify(void* p) {
       }
       break;
     case SCN_UPDATEUI:
+      if (peekLine_ >= 0 && (n->updated & SC_UPDATE_SELECTION) &&
+          sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)) != peekLine_)
+        ClearChangePeek();
       if (n->updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) {
         g_wb->UpdateStatus();
         UpdateBraces();
         SetTimer(hwnd, TIMER_OCCUR, 200, nullptr);
+        if (n->updated & SC_UPDATE_SELECTION) crumbs->CaretMoved();
       }
       if (n->updated & SC_UPDATE_V_SCROLL) {
         if (find->IsOpen()) HighlightFindVisible();
@@ -961,8 +1207,14 @@ void EditorGroup::OnNotify(void* p) {
         if (n->linesAdded) UpdateMargin();
         if (d) {
           d->version++;
+          crumbs->TextChanged();
+          autosave::Edited(d);
           SetTimer(hwnd, TIMER_SEMANTIC, 400, nullptr);
           if (d->gitBaseState == 2) SetTimer(hwnd, TIMER_GITDIFF, 300, nullptr);
+          if (d->blame) blame::Edited(d);
+          // merge conflicts: re-detect shortly (the scan bails out at once when no line starts with <<<<<<<)
+          conflictScanDue_ = true;
+          SetTimer(hwnd, TIMER_CONFLICT, sci(SCI_GETLENGTH) > (4 << 20) ? 700 : 150, nullptr);
           if (Previewable(d))
             for (int g = 0; g < g_wb->GroupCount(); g++) g_wb->Group(g)->RefreshPreviews(d);
           if (find->IsOpen()) SetTimer(hwnd, TIMER_FINDCOUNT, 300, nullptr);
@@ -976,11 +1228,19 @@ void EditorGroup::OnNotify(void* p) {
         TriggerSuggest(false);
       break;
     case SCN_FOCUSIN: g_wb->SetActiveGroup(this); break;
+    case SCN_FOCUSOUT:
+      if (d) autosave::FocusLost(d);
+      break;
     case SCN_ZOOM: UpdateMargin(true); break;
     case SCN_DWELLSTART:
-      if (n->position >= 0 && GetForegroundWindow() == g_mainHwnd) ShowDefinitionTip(n->position);
+      if (GetForegroundWindow() != g_mainHwnd) break;
+      if (DiagDwell(n->x, n->y)) break;  // a problem's squiggle or gutter icon: its messages
+      if (n->position >= 0) ShowDefinitionTip(n->position);
       break;
     case SCN_DWELLEND: sci(SCI_CALLTIPCANCEL); break;
+    case SCN_MARGINCLICK:
+      if (n->margin == kMarginDiag) DiagGutterClick(sci(SCI_LINEFROMPOSITION, n->position));
+      break;
   }
 }
 
@@ -994,6 +1254,22 @@ void EditorGroup::Timer(UINT_PTR id) {
   }
   else if (id == TIMER_SEMANTIC) UpdateSemantic();
   else if (id == TIMER_GITDIFF) UpdateChangeMarkers();
+  else if (id == TIMER_CONFLICT) ScanConflicts();
+  else if (id == TIMER_BLAMETIP) {
+    // (only while the mouse still rests on that entry: the tip is placed at the cursor)
+    POINT pt;
+    GetCursorPos(&pt);
+    bool over = WindowFromPoint(pt) == sci.hwnd && GetForegroundWindow() == g_mainHwnd;
+    ScreenToClient(sci.hwnd, &pt);
+    if (over && blameHover_ >= 0 && !blameTip_ &&
+        blame::EntryAt(attached_, blame::LineAtPoint(sci, attached_, pt.x, pt.y)) == blameHover_) {
+      wstring tip = blame::Tooltip(attached_, blameHover_);
+      if (!tip.empty()) {
+        ShowTip(sci.hwnd, tip);
+        blameTip_ = true;
+      }
+    }
+  }
   else if (id == TIMER_FINDCOUNT) {
     UpdateFindCount();
     HighlightFindVisible();
@@ -1017,8 +1293,36 @@ void EditorGroup::UpdateMargin(bool force) {
   marginDigits_ = digits;
   string sample = "_" + string(digits, '9');
   int w = (int)sci.S(SCI_TEXTWIDTH, STYLE_LINENUMBER, sample.c_str());
-  sci(SCI_SETMARGINWIDTHN, 0, w + Px(10));
-  sci(SCI_SETMARGINWIDTHN, 2, Px(16));
+  sci(SCI_SETMARGINWIDTHN, kMarginNumber, attached_ && attached_->noLineNumbers ? 0 : w + Px(10));
+  sci(SCI_SETMARGINWIDTHN, kMarginFold, Px(16));
+  sci(SCI_SETMARGINWIDTHN, kMarginChange, Px(6));  // (set here, not once at creation, so they follow the monitor's DPI)
+  sci(SCI_SETMARGINLEFT, 0, Px(4));
+  UpdateBlameMargin();
+  UpdateDiagMargin();
+}
+
+void EditorGroup::UpdateBlameMargin() {
+  int w = blame::MarginWidth(sci, attached_);
+  if (w != (int)sci(SCI_GETMARGINWIDTHN, blame::kMargin)) {
+    sci(SCI_SETMARGINWIDTHN, blame::kMargin, w);
+    UpdateConflictActions();  // (the text moved)
+  }
+  BlameHideTip();  // the entries changed (or moved)
+}
+
+void EditorGroup::BlameHover(int x, int y, bool buttons) {
+  int e = buttons ? -1 : blame::EntryAt(attached_, blame::LineAtPoint(sci, attached_, x, y));
+  if (e == blameHover_) return;
+  BlameHideTip();
+  blameHover_ = e;
+  if (e >= 0) SetTimer(hwnd, TIMER_BLAMETIP, 450, nullptr);
+}
+
+void EditorGroup::BlameHideTip() {
+  KillTimer(hwnd, TIMER_BLAMETIP);
+  if (blameTip_) HideTip();
+  blameTip_ = false;
+  blameHover_ = -1;
 }
 
 void EditorGroup::UpdateBraces() {
@@ -1151,6 +1455,10 @@ wstring EditorGroup::WordOrSelection() const {
   Doc* d = Current();
   if (!d) return {};
   if (d->kind == DocKind::Huge) return huge->HasSelection() ? huge->SelectedText() : L"";
+  if (DiffActive()) {  // the selection, if it is within one line
+    wstring s = diff->SelectedText();
+    return s.find_first_of(L"\r\n") == wstring::npos ? s : L"";
+  }
   if (attached_ != d) return {};
   sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
   if (a != b) {
@@ -1163,6 +1471,13 @@ wstring EditorGroup::WordOrSelection() const {
 
 void EditorGroup::Find(bool replace) {
   Doc* d = Current();
+  if (DiffActive()) {  // find only, seeded with the selection
+    find->SetCanReplace(false);
+    find->Open(false, WordOrSelection());
+    LayoutContent();
+    return;
+  }
+  find->SetCanReplace(true);
   if (!d || !(d->kind == DocKind::Huge || attached_ == d)) return;
   if (replace && (d->readOnly || d->kind == DocKind::Huge && !d->huge->CanEdit())) replace = false;
   wstring seed = WordOrSelection();
@@ -1174,6 +1489,7 @@ void EditorGroup::FindNext(int dir) {
   if (!find->IsOpen() || find->Opts().text.empty()) {
     wstring seed = WordOrSelection();
     if (seed.empty()) return Find(false);
+    find->SetCanReplace(!DiffActive());
     find->Open(false, seed);
     LayoutContent();
     FocusEditor();
@@ -1185,6 +1501,7 @@ void EditorGroup::OnFind(int dir) {
   Doc* d = Current();
   if (!d) return;
   FindOpts o = find->Opts();
+  if (DiffActive()) return diff->Find(o, dir);  // (reports its count through diff->onFindCount)
   if (d->kind == DocKind::Huge) {
     huge->SetHighlight(o);
     if (o.text.empty()) {
@@ -1612,9 +1929,29 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     else self->SetLink(-1, -1);
   };
   switch (msg) {
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
       if ((wp & MK_CONTROL) && !(wp & (MK_LBUTTON | MK_SHIFT)) && ctrlOnly()) probe({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
       else if (self->linkStart_ >= 0) self->SetLink(-1, -1);
+      // inline merge-conflict actions: hand cursor (Scintilla sets its own cursor while handling the move)
+      int b = -1, a = -1;
+      if (!self->conflicts_.empty() && !(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)))
+        a = self->ConflictActionAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &b);
+      self->conflictHover_ = a >= 0 ? b * 8 + a : -1;
+      self->BlameHover(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), (wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) != 0);
+      LRESULT r = DefSubclassProc(h, msg, wp, lp);
+      if (self->conflictHover_ >= 0 || self->blameHover_ >= 0) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+      return r;
+    }
+    case WM_LBUTTONDBLCLK:  // the second click of a fast double click on an action: already performed
+      if (!(wp & (MK_CONTROL | MK_SHIFT)) && !self->conflicts_.empty() &&
+          self->ConflictActionAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), nullptr) >= 0)
+        return 0;
+      // (in the blame margin, as is the first click: no line selection)
+      if (GET_X_LPARAM(lp) < (int)self->sci(SCI_GETMARGINWIDTHN, blame::kMargin)) return 0;
+      break;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+      self->BlameHideTip();  // the lines move under the mouse
       break;
     case WM_KEYDOWN:
       if (wp == VK_CONTROL && !(lp & (1 << 30))) {
@@ -1633,14 +1970,35 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     case WM_KILLFOCUS:
     case WM_MOUSELEAVE:
       self->SetLink(-1, -1);
+      if (msg == WM_MOUSELEAVE) self->conflictHover_ = -1;
+      self->BlameHideTip();
       break;
     case WM_SETCURSOR:
-      if (self->linkStart_ >= 0 && LOWORD(lp) == HTCLIENT) {
+      if ((self->linkStart_ >= 0 || self->conflictHover_ >= 0 || self->blameHover_ >= 0) && LOWORD(lp) == HTCLIENT) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
       }
       break;
     case WM_LBUTTONDOWN:
+      self->conflictClicked_ = false;
+      if (!(wp & (MK_CONTROL | MK_SHIFT)) && !self->conflicts_.empty() &&
+          self->ConflictClick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) {
+        self->conflictClicked_ = true;
+        return 0;
+      }
+      // blame margin: a click on an entry opens what its commit did to the file; elsewhere in the margin
+      // nothing happens (no line selection, as in the other margins it would look like)
+      if (int x = GET_X_LPARAM(lp); x < (int)self->sci(SCI_GETMARGINWIDTHN, blame::kMargin)) {
+        Doc* d = self->attached_;
+        int line = blame::LineAtPoint(self->sci, d, x, GET_Y_LPARAM(lp));
+        self->BlameHideTip();
+        if (blame::EntryAt(d, line) >= 0) {
+          self->blameClicked_ = line;
+          g_wb->SetActiveGroup(self);
+          blame::Open(d, line);
+        }
+        return 0;
+      }
       if ((wp & MK_CONTROL) && !(wp & MK_SHIFT) && ctrlOnly() && self->linkStart_ >= 0) {
         sptr_t pos = self->linkStart_;
         self->SetLink(-1, -1);
@@ -1666,6 +2024,10 @@ EditorGroup::Cursor EditorGroup::GetCursor() const {
     c.selLines = huge->HasSelection() ? huge->SelectedLines() : 0;
     return c;
   }
+  if (DiffActive()) {
+    c.valid = diff->CaretInfo(c.line, c.col, c.sel, c.selLines);
+    return c;
+  }
   if (attached_ != d) return c;
   c.valid = true;
   sptr_t pos = sci(SCI_GETCURRENTPOS);
@@ -1688,12 +2050,18 @@ EditorGroup::Cursor EditorGroup::GetCursor() const {
 void EditorGroup::GotoLine(int line, int col, int len, bool focus) {
   Doc* d = Current();
   if (!d) return;
+  if (d->kind == DocKind::Hex) return;  // (offsets: hex->PromptGoto)
   if (d->kind == DocKind::Huge) {
     huge->GotoLine(line > 0 ? line - 1 : 0, col > 0 ? col - 1 : 0);
     if (focus) huge->Focus();
     return;
   }
   if (d->kind == DocKind::Preview || d->kind == DocKind::Image) return;
+  if (d->kind == DocKind::Diff && d->sideBySide) {  // a line of the new version
+    if (DiffActive()) diff->GotoLine(line);
+    if (focus) FocusEditor();
+    return;
+  }
   if (attached_ != d) {  // still loading: apply once attached
     ViewState& s = states_[d];
     s.valid = true;
@@ -1727,13 +2095,58 @@ int EditorGroup::LineCount() const {
   Doc* d = Current();
   if (!d) return 0;
   if (d->kind == DocKind::Huge) return (int)std::min<uint64_t>(d->huge->LineCount(), INT_MAX);
+  if (DiffActive()) return diff->LineCount();
   if (attached_ == d) return (int)sci(SCI_GETLINECOUNT);
   return 0;
 }
 
-bool EditorGroup::Save(Doc* d, bool saveAs) {
+// The file on disk is not the version d was loaded from or last saved as (or a change was kept instead of
+// reloaded): 覆盖 / 比较 / 取消 (IDYES / IDNO / IDCANCEL relabelled; 比较 is the default, Esc cancels). True: write.
+static HHOOK g_overwriteHook = nullptr;
+static LRESULT CALLBACK OverwriteHook(int code, WPARAM wp, LPARAM lp) {
+  if (code == HCBT_ACTIVATE) {
+    wchar_t cls[16] = {};
+    GetClassNameW((HWND)wp, cls, 16);
+    if (!wcscmp(cls, L"#32770")) {
+      SetDlgItemTextW((HWND)wp, IDYES, L"覆盖(&O)");
+      SetDlgItemTextW((HWND)wp, IDNO, L"比较(&C)");
+      SetDlgItemTextW((HWND)wp, IDCANCEL, L"取消");
+      UnhookWindowsHookEx(g_overwriteHook);
+      g_overwriteHook = nullptr;
+    }
+  }
+  return CallNextHookEx(nullptr, code, wp, lp);
+}
+static bool ConfirmOverwrite(Doc* d) {
+  uint64_t t = FileTime(d->path);
+  if (!t || (!d->diskConflict && !d->DiskDiffers(t))) return true;
+  if (d->diskAsking) return false;  // (a question about this file is open already)
+  DocPtr keep = g_wb->Share(d);
+  if (!keep) return false;
+  d->diskAsking = true;
+  d->diskRecheck = false;
+  g_overwriteHook = SetWindowsHookExW(WH_CBT, OverwriteHook, nullptr, GetCurrentThreadId());
+  int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改（比你在编辑器中打开的版本更新）。\n\n"
+                    L"覆盖: 用编辑器中的内容替换磁盘上的文件\n比较: 查看两者的差异（这次不保存）",
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+  if (g_overwriteHook) UnhookWindowsHookEx(g_overwriteHook), g_overwriteHook = nullptr;
+  d->diskAsking = false;
+  bool again = std::exchange(d->diskRecheck, false);  // changed once more while asking
+  auto& docs = g_wb->Docs();
+  if (std::find(docs.begin(), docs.end(), keep) == docs.end()) return false;  // closed meanwhile
+  if (r == IDYES) return again ? ConfirmOverwrite(d) : true;  // (the answer was about the earlier version)
+  if (r == IDNO) g_wb->CompareWithSaved(d, true);
+  if (d->dirty) d->diskConflict = true;  // kept: auto-save does not write it either, the next Ctrl+S asks again
+  else if (again) g_wb->ReloadIfChanged(d);  // (unchanged in the editor: shows what is on disk now)
+  return false;
+}
+
+bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   if (!d) return false;
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->binary) return false;
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->kind == DocKind::Hex || d->binary)
+    return false;
+  if (autoSave && (saveAs || d->path.empty() || d->kind != DocKind::Text)) return false;  // (never asks for a name)
+  auto started = std::chrono::steady_clock::now();
   wstring target = d->path;
   if (saveAs || target.empty()) {
     wchar_t buf[MAX_PATH * 2] = {};
@@ -1749,6 +2162,10 @@ bool EditorGroup::Save(Doc* d, bool saveAs) {
     if (!GetSaveFileNameW(&ofn)) return false;
     target = buf;
   }
+  // saved by hand over a file another program changed since it was loaded or last saved: asked first (auto-save
+  // pauses instead; a file deleted on disk is simply written again)
+  if (!autoSave && !saveAs && d->kind == DocKind::Text && !d->path.empty() && !ConfirmOverwrite(d)) return false;
+  started = std::chrono::steady_clock::now();  // (the cost of the write, for auto-save: not the time spent in a dialog)
   if (d->kind == DocKind::Huge) {
     if (!d->huge->Edited() && target == d->path) return true;
     g_wb->Notify(L"正在保存 " + PathName(target) + L"...");
@@ -1769,33 +2186,66 @@ bool EditorGroup::Save(Doc* d, bool saveAs) {
     });
     return true;
   }
-  if (d->kind == DocKind::Text && !d->readOnly && d->sdoc) {
+  if (d->kind == DocKind::Text && !d->readOnly && d->sdoc && autoSave != 1) {  // (not after a delay: mid-typing)
     EditorGroup* owner = nullptr;
     for (int g = 0; g < g_wb->GroupCount() && !owner; g++)
       if (g_wb->Group(g)->attached_ == d) owner = g_wb->Group(g);
-    if (owner) owner->ApplySaveFixes(owner->sci);
-    else {
-      Sci& h = HelperSci();
-      h(SCI_SETDOCPOINTER, 0, d->sdoc);
-      ApplySaveFixes(h);
-      h(SCI_SETDOCPOINTER, 0, 0);
+    // the fixes move text: tabs that show d without being its live view keep their caret on the same line and column
+    Sci& h = HelperSci();
+    h(SCI_SETDOCPOINTER, 0, d->sdoc);
+    struct Kept {
+      ViewState* s;
+      sptr_t aLine, aCol, cLine, cCol;
+    };
+    std::vector<Kept> kept;
+    for (int g = 0; g < g_wb->GroupCount(); g++) {
+      EditorGroup* eg = g_wb->Group(g);
+      auto it = eg->states_.find(d);
+      if (eg == owner || it == eg->states_.end() || !it->second.valid) continue;
+      ViewState& s = it->second;
+      sptr_t al = h(SCI_LINEFROMPOSITION, s.anchor), cl = h(SCI_LINEFROMPOSITION, s.caret);
+      kept.push_back({&s, al, s.anchor - h(SCI_POSITIONFROMLINE, al), cl, s.caret - h(SCI_POSITIONFROMLINE, cl)});
     }
+    if (owner) owner->ApplySaveFixes(owner->sci);
+    else ApplySaveFixes(h);
+    auto back = [&h](sptr_t line, sptr_t col) {
+      if (line >= h(SCI_GETLINECOUNT)) return h(SCI_GETLENGTH);
+      return std::min(h(SCI_POSITIONFROMLINE, line) + col, h(SCI_GETLINEENDPOSITION, line));
+    };
+    for (auto& k : kept) {
+      k.s->anchor = back(k.aLine, k.aCol);
+      k.s->caret = back(k.cLine, k.cCol);
+    }
+    h(SCI_SETDOCPOINTER, 0, 0);
   }
   string text = DocText(d);
+  Enc savedEnc = d->fmt.enc;
   string bytes = FromUtf8(text, d->fmt);
   // Encoding round-trip check for legacy code pages.
   if (d->fmt.enc == Enc::ANSI) {
     BOOL lossy = FALSE;
     wstring w = Widen(text);
     WideCharToMultiByte(d->fmt.cp, WC_NO_BEST_FIT_CHARS, w.data(), (int)w.size(), nullptr, 0, nullptr, &lossy);
+    if (lossy && autoSave) {  // (an automatic save never asks: the user saves by hand and picks)
+      autosave::Failed(d, L"文件中有无法用 " + EncName(d->fmt) + L" 表示的字符，请按 Ctrl+S 手动保存。");
+      return false;
+    }
     if (lossy && g_wb->Ask(L"文件中有无法用 " + EncName(d->fmt) + L" 表示的字符。改用 UTF-8 保存吗？", MB_YESNO | MB_ICONWARNING) == IDYES) {
       d->fmt.enc = Enc::UTF8;
       d->fmt.cp = CP_UTF8;
       bytes = text;
     }
+    if (lossy) started = std::chrono::steady_clock::now();
+  }
+  // an automatic save checks again right before writing: another program may have written the file meanwhile (the
+  // watcher, or the next auto-save, then brings up the usual question)
+  if (autoSave) {
+    uint64_t t = FileTime(target);
+    if (!t || d->DiskDiffers(t)) return false;
   }
   wstring err;
   if (!WriteAtomic(target, bytes, &err)) {
+    if (autoSave) return autosave::Failed(d, err), false;  // (said once, not at every keystroke)
     g_wb->Notify(L"无法保存 \"" + PathName(target) + L"\": " + err, 2);
     return false;
   }
@@ -1820,21 +2270,28 @@ bool EditorGroup::Save(Doc* d, bool saveAs) {
   h(SCI_SETSAVEPOINT);
   h(SCI_SETDOCPOINTER, 0, 0);
   d->dirty = false;
+  if (renamed || d->fmt.enc != savedEnc) blame::Reloaded(d);  // (else the blame of the buffer still holds)
+  autosave::Saved(d, bytes, autoSave != 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
   g_wb->DocChanged(d);
   return true;
 }
 
 void EditorGroup::Reload(Doc* d) {
   if (!d || d->path.empty() || d->kind != DocKind::Text) return;
+  // the time stamp before the read: another write during the read then shows as a change (read again), never as
+  // the version we hold (which auto-save would write back over it)
+  uint64_t t = FileTime(d->path);
   string data;
   if (!ReadAll(d->path, data)) return;
   if (data.size() >= kHugeLimit) return;
   TextFormat f = DetectFormat(data.data(), data.size(), false);
   string u = ToUtf8(data.data(), data.size(), f);
   d->fmt = f;
-  d->mtime = FileTime(d->path);
+  d->mtime = t;
   d->size = data.size();
   d->deleted = false;
+  diag::TextReplacing(d, u);  // (before the helper view is pointed at d: it uses it too)
+  bookmarks::TextReplacing(d, u);
   Sci& s = attached_ == d ? sci : HelperSci();
   if (&s == &HelperSci()) s(SCI_SETDOCPOINTER, 0, d->sdoc);
   sptr_t first = s(SCI_GETFIRSTVISIBLELINE), pos = s(SCI_GETCURRENTPOS);
@@ -1850,7 +2307,13 @@ void EditorGroup::Reload(Doc* d) {
   s(SCI_GOTOPOS, std::min(pos, s(SCI_GETLENGTH)));
   s(SCI_SETFIRSTVISIBLELINE, first);
   if (&s == &HelperSci()) s(SCI_SETDOCPOINTER, 0, 0);
+  d->version++;  // (the helper view sends no change notification: caches of the text (outline, symbols) are keyed by it)
+  diag::TextReplaced(d);
+  bookmarks::TextReplaced(d);
   d->dirty = false;
+  d->diskConflict = false;  // (the disk and the buffer agree again: auto-save resumes)
+  d->autoSaveFailed = UINT64_MAX;
+  blame::Reloaded(d);
   g_wb->DocChanged(d);
 }
 
@@ -2219,7 +2682,10 @@ void EditorGroup::SortLines(bool desc) {
   if (!attached_ || attached_->readOnly) return;
   sptr_t l1, l2;
   SelectedLines(l1, l2);
-  if (l1 == l2) l1 = 0, l2 = sci(SCI_GETLINECOUNT) - 1;
+  if (l1 == l2) {  // the whole document, without the empty line after a final line end (it stays the last)
+    l1 = 0, l2 = sci(SCI_GETLINECOUNT) - 1;
+    if (l2 > 0 && sci(SCI_POSITIONFROMLINE, l2) == sci(SCI_GETLENGTH)) l2--;
+  }
   if (l2 <= l1) return;
   std::vector<string> lines;
   for (sptr_t l = l1; l <= l2; l++) lines.push_back(sci.LineText(l));
@@ -2531,7 +2997,287 @@ void EditorGroup::RefreshGitBase(Doc* d) {
   });
 }
 
+static std::vector<linediff::Hunk> ChangeHunks(Sci& sci, Doc* d) {
+  if (!d || d->gitBaseState != 2) return {};
+  sptr_t len = sci(SCI_GETLENGTH);
+  if (len > kSymsLimit) return {};
+  std::string_view cur((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len);
+  return linediff::Hunks(linediff::SplitLines(d->gitBase), linediff::SplitLines(cur), 1000);
+}
+
+// The line a change is reached at: its first line, or the line after a pure deletion.
+static sptr_t HunkLine(Sci& sci, const linediff::Hunk& h) {
+  return std::clamp<sptr_t>(h.b0, 0, sci(SCI_GETLINECOUNT) - 1);
+}
+
+void EditorGroup::ClearChangePeek() {
+  if (peekLine_ < 0) return;
+  peekLine_ = -1;
+  sci(SCI_ANNOTATIONCLEARALL);
+}
+
+void EditorGroup::GoToChange(int dir) {
+  Doc* d = attached_;
+  if (!d || d != Current()) return;
+  if (d->gitBaseState != 2) {
+    g_wb->Notify(L"此文件不在 Git 仓库中，没有可比较的版本。");
+    return;
+  }
+  auto hunks = ChangeHunks(sci, d);
+  if (hunks.empty()) {
+    g_wb->Notify(L"此文件没有未提交的更改。");
+    return;
+  }
+  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
+  int n = (int)hunks.size(), pick = -1;
+  if (dir > 0) {
+    for (int i = 0; i < n && pick < 0; i++)
+      if (HunkLine(sci, hunks[i]) > line) pick = i;
+    if (pick < 0) pick = 0;
+  } else {
+    for (int i = n - 1; i >= 0 && pick < 0; i--)
+      if (HunkLine(sci, hunks[i]) < line) pick = i;
+    if (pick < 0) pick = n - 1;
+  }
+  const auto& h = hunks[pick];
+  g_wb->PushNav();
+  ClearChangePeek();
+  sptr_t at = HunkLine(sci, h);
+  sci(SCI_ENSUREVISIBLE, at);
+  sci(SCI_GOTOLINE, at);
+  // the lines this change replaced, shown below it
+  if (h.a1 > h.a0) {
+    auto base = linediff::SplitLines(d->gitBase);
+    string text;
+    for (int i = h.a0; i < h.a1 && i < (int)base.size(); i++) {
+      if (i > h.a0) text += "\n";
+      if (i - h.a0 >= 40) {
+        text += Narrow(Format(L"… 还有 %d 行", h.a1 - i));
+        break;
+      }
+      text += base[i].empty() ? std::string_view(" ") : base[i];
+    }
+    sptr_t under = h.b1 > h.b0 ? std::min<sptr_t>(h.b1 - 1, sci(SCI_GETLINECOUNT) - 1) : std::max<sptr_t>(at - 1, 0);
+    const int kPeekStyle = 250;
+    sci(SCI_STYLESETFORE, kPeekStyle, CR(g_theme.synDiffDel));
+    sci(SCI_STYLESETBACK, kPeekStyle, CR(g_theme.edDeletedBg));
+    sci(SCI_ANNOTATIONSETTEXT, under, (sptr_t)text.c_str());
+    sci(SCI_ANNOTATIONSETSTYLE, under, kPeekStyle);
+    sci(SCI_ANNOTATIONSETVISIBLE, ANNOTATION_STANDARD);
+  }
+  peekLine_ = at;
+  sci(SCI_SCROLLCARET);
+  g_wb->Notify(Format(L"更改 %d / %d", pick + 1, n));
+  FocusEditor();
+}
+
+bool EditorGroup::OnChange() const {
+  if (!attached_ || attached_ != Current() || attached_->gitBaseState != 2) return false;
+  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
+  return (sci(SCI_MARKERGET, line) & ((1 << 20) | (1 << 21) | (1 << 22))) != 0;
+}
+
+void EditorGroup::RevertChange() {
+  Doc* d = attached_;
+  if (!d || d != Current() || sci(SCI_GETREADONLY)) return;
+  auto hunks = ChangeHunks(sci, d);
+  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)), lines = sci(SCI_GETLINECOUNT);
+  const linediff::Hunk* h = nullptr;
+  for (auto& x : hunks)
+    if (x.b1 > x.b0 ? (line >= x.b0 && line < x.b1) : line == HunkLine(sci, x)) h = &x;
+  if (!h) {
+    g_wb->Notify(L"光标所在行没有更改。");
+    return;
+  }
+  auto base = linediff::SplitLines(d->gitBase);
+  int eolMode = (int)sci(SCI_GETEOLMODE);
+  const char* eol = eolMode == SC_EOL_CRLF ? "\r\n" : eolMode == SC_EOL_CR ? "\r" : "\n";
+  string text;
+  for (int i = h->a0; i < h->a1; i++) {
+    if (i > h->a0) text += eol;
+    text += base[i];
+  }
+  sptr_t from, to;
+  if (h->b1 < lines) {  // whole lines, each with its line end
+    from = sci(SCI_POSITIONFROMLINE, h->b0);
+    to = sci(SCI_POSITIONFROMLINE, h->b1);
+    if (h->a1 > h->a0) text += eol;
+  } else {  // reaches the last line, which has no line end
+    to = sci(SCI_GETLENGTH);
+    if (h->b0 >= lines) {
+      from = to;
+      text = eol + text;
+    } else if (h->a1 == h->a0 && h->b0 > 0) from = sci(SCI_GETLINEENDPOSITION, h->b0 - 1);
+    else from = sci(SCI_POSITIONFROMLINE, h->b0);
+  }
+  ClearChangePeek();
+  sci(SCI_BEGINUNDOACTION);
+  sci(SCI_SETTARGETRANGE, from, to);
+  sci(SCI_REPLACETARGET, text.size(), (sptr_t)text.data());
+  sci(SCI_ENDUNDOACTION);
+  sci(SCI_GOTOPOS, from);
+  UpdateChangeMarkers();
+}
+
+// ---------------------------------------------------------------- selected lines against the index
+std::vector<hunk::Block> EditorGroup::ChangePicks(bool whole, bool* hasSel) const {
+  Doc* d = attached_;
+  if (hasSel) *hasSel = false;
+  if (!d || d != Current() || d->gitBaseState != 2) return {};
+  sptr_t len = sci(SCI_GETLENGTH);
+  if (len > kSymsLimit) return {};
+  std::string_view cur((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len);
+  // lines counted as the comparisons count them (no empty line after a final line break): the line numbers are the
+  // editor's, the blocks index the stored files' lines
+  auto hunks = linediff::Hunks(hunk::TextLines(d->gitBase), hunk::TextLines(cur), 1000);
+  sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND), caret = sci(SCI_GETCURRENTPOS);
+  int first, last;
+  if (whole || a == b) {
+    first = last = (int)sci(SCI_LINEFROMPOSITION, caret);
+  } else {
+    first = (int)sci(SCI_LINEFROMPOSITION, a);
+    last = (int)sci(SCI_LINEFROMPOSITION, b);
+    if (last > first && b == sci(SCI_POSITIONFROMLINE, last)) last--;  // ends at the start of a line
+    if (hasSel) *hasSel = true;
+  }
+  return hunk::PickEditorLines(hunks, (int)sci(SCI_GETLINECOUNT), first, last, whole);
+}
+
+static bool g_stageLinesBusy = false;  // an editor staging runs in the background
+
+void EditorGroup::StageChangeLines(bool whole) {
+  Doc* d = attached_;
+  if (!d || d != Current()) return;
+  if (d->gitBaseState != 2) return g_wb->Notify(L"此文件不在 Git 仓库中，或未被 Git 跟踪。");
+  if (g_stageLinesBusy) return g_wb->Notify(L"上一个暂存操作仍在进行，请稍候。");
+  bool sel = false;
+  std::vector<hunk::Block> picks = ChangePicks(whole, &sel);
+  if (picks.empty()) return g_wb->Notify(sel ? L"选中的内容里没有更改。" : L"光标所在行没有更改。");
+  // what is staged comes from the file on disk: with unsaved edits the markers show something else
+  if (d->dirty)
+    return g_wb->Notify(L"\"" + d->title + L"\" 有未保存的更改。暂存使用磁盘上的文件内容，请先保存文件再暂存。", 1);
+  auto st = git::RepoFor(d->path);
+  if (!st->repo) return g_wb->Notify(L"找不到此文件所在的 Git 仓库。", 2);
+  hunk::Request q;
+  q.op = hunk::Op::Stage;
+  q.path = d->path;
+  q.top = st->top;
+  q.left = d->gitBase;  // what the markers compare with; the worker checks the index still holds it
+  sptr_t len = sci(SCI_GETLENGTH);
+  q.right.assign((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len);  // and that the file still holds this
+  q.fmt = d->fmt;  // both decoded the way the editor decodes the file
+  int added = 0, removed = 0;
+  for (auto& b : picks)
+    for (auto& r : b.rows) added += r.r >= 0 && r.selR, removed += r.l >= 0 && r.selL;
+  q.lines = std::move(picks);
+  g_stageLinesBusy = true;
+  std::thread([q = std::move(q), added, removed] {
+    auto res = std::make_shared<hunk::Result>(hunk::Apply(q));
+    RunOnUI([res, added, removed] {
+      g_stageLinesBusy = false;
+      if (!g_wb) return;
+      // the index changed (or the markers are stale): comparisons and markers are refreshed either way
+      g_wb->RefreshCompares(nullptr);
+      git::Refresh(g_wb->root);
+      if (res->status == hunk::Result::Stale)
+        g_wb->Notify(L"文件或暂存区已被更改，未执行任何操作。更改标记将刷新，请重新检查后再试。", 1);
+      else if (res->status != hunk::Result::Ok)
+        g_wb->Notify(res->message, 2);
+      else
+        g_wb->Notify(added && removed ? Format(L"已暂存：%d 行新增，%d 行删除。", added, removed)
+                     : added          ? Format(L"已暂存 %d 行新增的内容。", added)
+                                      : Format(L"已暂存 %d 行删除。", removed));
+    });
+  }).detach();
+}
+
+void EditorGroup::RevertChangeLines() {
+  Doc* d = attached_;
+  if (!d || d != Current()) return;
+  if (sci(SCI_GETREADONLY)) return g_wb->Notify(L"文档是只读的。");
+  if (d->gitBaseState != 2) return g_wb->Notify(L"此文件不在 Git 仓库中，或未被 Git 跟踪。");
+  bool sel = false;
+  std::vector<hunk::Block> picks = ChangePicks(false, &sel);
+  if (picks.empty()) return g_wb->Notify(sel ? L"选中的内容里没有更改。" : L"光标所在行没有更改。");
+  sptr_t len = sci(SCI_GETLENGTH);
+  string cur((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len), next;
+  hunk::Lines T = hunk::SplitRaw(cur), S = hunk::SplitRaw(d->gitBase);
+  T.bom.clear(), S.bom.clear();  // the buffer holds text only
+  if (!hunk::SpliceRows(T, S, picks, false, next)) return g_wb->Notify(L"无法还原选中的行：更改标记已过期，请稍后再试。", 1);
+  // replace only what differs, whole lines (never inside a character)
+  size_t p = 0, n = std::min(cur.size(), next.size());
+  while (p < n && cur[p] == next[p]) p++;
+  while (p > 0 && cur[p - 1] != '\n') p--;
+  size_t s = 0;
+  while (s < n - p && cur[cur.size() - 1 - s] == next[next.size() - 1 - s]) s++;
+  while (s > 0 && s < cur.size() && cur[cur.size() - s - 1] != '\n') s--;
+  if (p == cur.size() - s && p == next.size() - s) return;
+  ClearChangePeek();
+  sci(SCI_BEGINUNDOACTION);
+  sci(SCI_SETTARGETRANGE, p, cur.size() - s);
+  sci(SCI_REPLACETARGET, next.size() - s - p, (sptr_t)(next.data() + p));
+  sci(SCI_ENDUNDOACTION);
+  sci(SCI_GOTOPOS, p);
+  UpdateChangeMarkers();
+}
+
+wstring EditorGroup::GitRemote(const wstring& op, const wstring& arg) {
+  Doc* d = attached_;
+  if (op == L"git.selftest") return hunk::SelfTest();
+  if (!d || d != Current() || d->kind != DocKind::Text) return L"error: no text editor";
+  auto p = Split(arg, L' ');
+  if (op == L"git.select") {  // git.select <line0> <line1>: whole lines (1-based); line1 0: the caret at line0
+    if (p.size() < 2) return L"error: git.select <line0> <line1>";
+    sptr_t lines = sci(SCI_GETLINECOUNT);
+    sptr_t l0 = std::clamp<sptr_t>(_wtoi(p[0].c_str()) - 1, 0, lines - 1), l1 = _wtoi(p[1].c_str()) - 1;
+    sptr_t a = sci(SCI_POSITIONFROMLINE, l0);
+    if (l1 < 0) sci(SCI_SETSEL, a, a);
+    else sci(SCI_SETSEL, a, sci(SCI_GETLINEENDPOSITION, std::clamp<sptr_t>(l1, l0, lines - 1)));
+    return Format(L"sel=%lld-%lld", (long long)sci(SCI_GETSELECTIONSTART), (long long)sci(SCI_GETSELECTIONEND));
+  }
+  if (op == L"git.picked") {  // git.picked [whole]: the changed lines the actions would take
+    bool sel = false;
+    auto picks = ChangePicks(arg == L"whole", &sel);
+    wstring s = Format(L"base=%d dirty=%d busy=%d sel=%d onChange=%d blocks=%d", d->gitBaseState, d->dirty,
+                       g_stageLinesBusy, sel, OnChange(), (int)picks.size());
+    for (auto& b : picks) {
+      s += Format(L" [a=%d-%d b=%d-%d", b.a0, b.a1, b.b0, b.b1);
+      for (auto& r : b.rows) s += Format(L" %d%s/%d%s", r.l, r.selL ? L"*" : L"", r.r, r.selR ? L"*" : L"");
+      s += L"]";
+    }
+    return s;
+  }
+  if (op == L"git.stagelines" || op == L"git.stagechange") {
+    StageChangeLines(op == L"git.stagechange");
+    return Format(L"ok busy=%d", g_stageLinesBusy);
+  }
+  if (op == L"git.revertlines") {
+    RevertChangeLines();
+    return Format(L"ok dirty=%d", d->dirty);
+  }
+  return L"error: unknown git op " + op;
+}
+
+bool EditorGroup::SelectionLines(int& first, int& last) const {
+  Doc* d = Current();
+  if (!d || attached_ != d || d->kind != DocKind::Text) return false;
+  sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
+  first = (int)sci(SCI_LINEFROMPOSITION, a) + 1;
+  last = (int)sci(SCI_LINEFROMPOSITION, b) + 1;
+  if (last > first && b == sci(SCI_POSITIONFROMLINE, last - 1)) last--;  // ends at the start of a line
+  return a != b;
+}
+
+wstring EditorGroup::SelectedText() const {
+  Doc* d = Current();
+  if (DiffActive()) return diff->SelectedText();
+  if (!d || attached_ != d) return {};
+  sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
+  return a != b ? Widen(sci.Text(a, b)) : L"";
+}
+
 void EditorGroup::UpdateChangeMarkers() {
+  ClearChangePeek();
   Doc* d = attached_;
   for (int m = 20; m <= 22; m++) sci(SCI_MARKERDELETEALL, m);
   if (!d || d->gitBaseState != 2) return;
@@ -2543,4 +3289,1081 @@ void EditorGroup::UpdateChangeMarkers() {
     if (r.lines[i] != linediff::Mark::None) sci(SCI_MARKERADD, i, r.lines[i] == linediff::Mark::Added ? 20 : 21);
   sptr_t lines = sci(SCI_GETLINECOUNT);
   for (int at : r.deletedAt) sci(SCI_MARKERADD, std::clamp<sptr_t>(at, 0, lines - 1), 22);
+}
+
+// ---------------------------------------------------------------- merge conflicts
+// Inline actions shown after each <<<<<<< line (an end-of-line annotation: drawn by Scintilla, never part
+// of the text). Hit-testing measures the same strings with the same style.
+// A compact form is used for a block whose full form would not fit in the view's width (the annotation is
+// never wrapped); the text in the document tells the hit-testing which form a block shows.
+static const char* const kConflictActs[3][4] = {{"采用当前更改", "采用传入更改", "保留双方更改", "比较更改"},
+                                                {"采用当前", "采用传入", "保留双方", "比较"},
+                                                {"当前", "传入", "双方", "比较"}};
+static const char* const kConflictSep[3] = {"  |  ", " | ", " | "};
+constexpr int kConflictForms = 3;
+constexpr int kConflictActCount = 4;
+static std::unordered_set<intptr_t> g_conflictDecorated;  // documents (sdoc) carrying conflict decorations
+
+static string ConflictActText(int form) {
+  string s;
+  for (int i = 0; i < kConflictActCount; i++) {
+    if (i) s += kConflictSep[form];
+    s += kConflictActs[form][i];
+  }
+  return s;
+}
+
+// x where Scintilla draws the end-of-line annotation of `line` (line end + STYLE_DEFAULT's average char width)
+static double EolAnnotationX(const Sci& sci, sptr_t line) {
+  static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  double ave = (double)sci(SCI_TEXTWIDTH, STYLE_DEFAULT, (sptr_t)kAlpha) / 52.0;
+  return (double)sci(SCI_POINTXFROMPOSITION, 0, sci(SCI_GETLINEENDPOSITION, line)) + ave;
+}
+
+// Form (0 full .. 2 shortest) of the actions on block line `line`: the longest that fits this view's width;
+// -1 when unknown (no window size yet).
+static int ConflictActForm(const Sci& sci, sptr_t line) {
+  RECT cl;
+  GetClientRect(sci.hwnd, &cl);
+  if (cl.right <= 0) return -1;
+  double x = EolAnnotationX(sci, line) + (double)sci(SCI_GETXOFFSET);
+  for (int f = 0; f < kConflictForms - 1; f++) {
+    string t = ConflictActText(f);
+    if (x + (double)sci(SCI_TEXTWIDTH, kStyleConflictAct, (sptr_t)t.c_str()) <= cl.right - 4) return f;
+  }
+  return kConflictForms - 1;
+}
+
+// The form the document currently shows on `line`, -1 none
+static int ConflictActShown(const Sci& sci, sptr_t line) {
+  sptr_t n = sci(SCI_EOLANNOTATIONGETTEXT, line, 0);
+  if (n <= 0) return -1;
+  string t((size_t)n, 0);
+  sci(SCI_EOLANNOTATIONGETTEXT, line, (sptr_t)t.data());
+  for (int f = 0; f < kConflictForms; f++)
+    if (t == ConflictActText(f)) return f;
+  return -1;
+}
+
+// After a size / zoom / wrap change: switches blocks between the full and the compact actions.
+void EditorGroup::UpdateConflictActions() {
+  if (conflicts_.empty() || !attached_) return;
+  for (auto& b : conflicts_) {
+    int want = ConflictActForm(sci, b.start), shown = ConflictActShown(sci, b.start);
+    if (want >= 0 && shown >= 0 && want != shown) {
+      string t = ConflictActText(want);
+      sci(SCI_EOLANNOTATIONSETTEXT, b.start, (sptr_t)t.c_str());
+      sci(SCI_EOLANNOTATIONSETSTYLE, b.start, kStyleConflictAct);
+    }
+  }
+}
+
+static uint32_t Blend(uint32_t bg, uint32_t c, int alpha) {
+  auto ch = [&](int sh) {
+    int a = (bg >> sh) & 255, b = (c >> sh) & 255;
+    return (uint32_t)((a * (255 - alpha) + b * alpha + 127) / 255) << sh;
+  };
+  return ch(16) | ch(8) | ch(0);
+}
+
+// Colors (both themes): current = teal, incoming = blue, base = grey; headers stronger than the bodies.
+constexpr uint32_t kConflictCurRgb = 0x40C8AE, kConflictIncRgb = 0x40A6FF, kConflictBaseRgb = 0x808080;
+static int ConflictBodyAlpha() { return g_theme.dark ? 0x2C : 0x30; }
+static int ConflictHeadAlpha() { return g_theme.dark ? 0x60 : 0x66; }
+
+void EditorGroup::SetupConflictStyles() {
+  const Theme& t = g_theme;
+  auto bg = [&](int m, uint32_t rgb, int alpha) {
+    sci(SCI_MARKERDEFINE, m, SC_MARK_BACKGROUND);
+    sci(SCI_MARKERSETBACK, m, CR(rgb));
+    sci(SCI_MARKERSETALPHA, m, alpha);  // (the translucent drawing uses this alpha, not the colour's)
+    sci(SCI_MARKERSETLAYER, m, SC_LAYER_UNDER_TEXT);
+  };
+  bg(kMkCurHdr, kConflictCurRgb, ConflictHeadAlpha());
+  bg(kMkCur, kConflictCurRgb, ConflictBodyAlpha());
+  bg(kMkBase, kConflictBaseRgb, t.dark ? 0x22 : 0x1C);
+  bg(kMkInc, kConflictIncRgb, ConflictBodyAlpha());
+  bg(kMkIncHdr, kConflictIncRgb, ConflictHeadAlpha());
+  // marker lines and the common-ancestor lines: muted text
+  sci(SCI_INDICSETSTYLE, kIndConflict, INDIC_TEXTFORE);
+  sci(SCI_INDICSETFORE, kIndConflict, CR(t.dark ? 0x8B949E : 0x6E7781));
+  // inline actions (same font as the text: the line height must not change) on the <<<<<<< line, whose
+  // background they take as an opaque fill
+  sci(SCI_STYLESETFORE, kStyleConflictAct, CR(t.dark ? 0x9CDCFE : 0x005FB8));
+  sci(SCI_STYLESETBACK, kStyleConflictAct, CR(Blend(t.edBg, kConflictCurRgb, ConflictHeadAlpha())));
+  sci(SCI_STYLESETFORE, kStyleConflictLabel, CR(t.dark ? 0x8B949E : 0x6E7781));
+  sci(SCI_STYLESETBACK, kStyleConflictLabel, CR(Blend(t.edBg, kConflictIncRgb, ConflictHeadAlpha())));
+}
+
+// Detects the blocks of the attached document and (re)applies their decorations, which live in the
+// document (shared by every view showing it); the looks come from each view's SetupConflictStyles.
+void EditorGroup::ScanConflicts() {
+  KillTimer(hwnd, TIMER_CONFLICT);
+  conflictScanDue_ = false;
+  Doc* d = attached_;
+  std::vector<conflict::Block> blocks;
+  bool editable = d && d->kind == DocKind::Text && !d->binary && !d->readOnly && !sci(SCI_GETREADONLY);
+  if (editable)
+    blocks = conflict::Scan(std::string_view((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)sci(SCI_GETLENGTH)));
+  bool changed = blocks != conflicts_;
+  conflicts_ = std::move(blocks);
+  if (changed) conflictHover_ = -1;
+  if (d && d->sdoc && (!conflicts_.empty() || g_conflictDecorated.count(d->sdoc))) {
+    // markers (whole lines)
+    for (int m = kMkCurHdr; m <= kMkIncHdr; m++) sci(SCI_MARKERDELETEALL, m);
+    sptr_t len = sci(SCI_GETLENGTH);
+    sci(SCI_SETINDICATORCURRENT, kIndConflict);
+    sci(SCI_INDICATORCLEARRANGE, 0, len);
+    sci(SCI_EOLANNOTATIONCLEARALL);
+    if (!conflicts_.empty()) {
+      string acts[kConflictForms] = {ConflictActText(0), ConflictActText(1), ConflictActText(2)};
+      static const string kIncLabel = "传入的更改";
+      auto mute = [&](size_t a, size_t b) {
+        if (b > a) sci(SCI_INDICATORFILLRANGE, a, b - a);
+      };
+      for (auto& b : conflicts_) {
+        sci(SCI_MARKERADD, b.start, kMkCurHdr);
+        int oursEnd = b.base >= 0 ? b.base : b.sep;
+        for (int l = b.start + 1; l < oursEnd; l++) sci(SCI_MARKERADD, l, kMkCur);
+        if (b.base >= 0)
+          for (int l = b.base; l < b.sep; l++) sci(SCI_MARKERADD, l, kMkBase);
+        for (int l = b.sep + 1; l < b.end; l++) sci(SCI_MARKERADD, l, kMkInc);
+        sci(SCI_MARKERADD, b.end, kMkIncHdr);
+        mute(b.startPos, b.oursPos);
+        mute(b.basePos, b.theirsPos);  // ||||||| + base lines (if any) and =======
+        mute(b.endPos, b.afterPos);
+        sci(SCI_EOLANNOTATIONSETTEXT, b.start, (sptr_t)acts[std::max(0, ConflictActForm(sci, b.start))].c_str());
+        sci(SCI_EOLANNOTATIONSETSTYLE, b.start, kStyleConflictAct);
+        sci(SCI_EOLANNOTATIONSETTEXT, b.end, (sptr_t)kIncLabel.c_str());
+        sci(SCI_EOLANNOTATIONSETSTYLE, b.end, kStyleConflictLabel);
+      }
+      g_conflictDecorated.insert(d->sdoc);
+    } else {
+      g_conflictDecorated.erase(d->sdoc);
+    }
+  }
+  if (changed && g_wb && g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
+}
+
+int EditorGroup::ConflictCount() const {
+  if (!attached_ || attached_ != Current()) return 0;
+  return (int)conflicts_.size();
+}
+
+int EditorGroup::ConflictIndexAtCaret() const {
+  if (!ConflictCount()) return -1;
+  int line = (int)sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
+  // blocks are ordered and disjoint: the last one starting at or before the line
+  auto it = std::upper_bound(conflicts_.begin(), conflicts_.end(), line,
+                             [](int l, const conflict::Block& b) { return l < b.start; });
+  if (it == conflicts_.begin()) return -1;
+  --it;
+  return line <= it->end ? (int)(it - conflicts_.begin()) : -1;
+}
+
+bool EditorGroup::ConflictNav(int dir) {
+  Doc* d = attached_;
+  if (!d || d != Current()) return false;
+  ScanConflicts();
+  int n = (int)conflicts_.size();
+  if (!n) {
+    g_wb->Notify(L"此文件中没有合并冲突。");
+    return false;
+  }
+  int line = (int)sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)), pick = -1;
+  if (dir > 0) {
+    for (int i = 0; i < n && pick < 0; i++)
+      if (conflicts_[i].start > line) pick = i;
+    if (pick < 0) pick = 0;
+  } else {
+    for (int i = n - 1; i >= 0 && pick < 0; i--)
+      if (conflicts_[i].start < line) pick = i;
+    if (pick < 0) pick = n - 1;
+  }
+  const auto& b = conflicts_[pick];
+  g_wb->PushNav();
+  ClearChangePeek();
+  for (int l = b.start; l <= b.end; l++) sci(SCI_ENSUREVISIBLE, l);
+  sci(SCI_GOTOPOS, (sptr_t)b.startPos);
+  // the whole block when it fits, else its start
+  sci(SCI_SCROLLRANGE, (sptr_t)b.endPos, (sptr_t)b.startPos);
+  FocusEditor();
+  return true;
+}
+
+bool EditorGroup::ConflictAccept(int which, bool all) {
+  if (which < 0 || which > 2) return false;
+  if (all && which == 2) return false;
+  return ConflictResolve(all ? -1 : -2, which, true);
+}
+
+// idx: block index, -1 every block, -2 the block at the caret.
+bool EditorGroup::ConflictResolve(int idx, int which, bool notify) {
+  Doc* d = attached_;
+  if (!d || d != Current()) return false;
+  if (d->readOnly || sci(SCI_GETREADONLY)) {
+    if (notify) g_wb->Notify(L"文档是只读的。");
+    return false;
+  }
+  ScanConflicts();
+  int n = (int)conflicts_.size();
+  if (!n) {
+    if (notify) g_wb->Notify(L"此文件中没有合并冲突。");
+    return false;
+  }
+  if (idx == -2) {
+    idx = ConflictIndexAtCaret();
+    if (idx < 0) {
+      if (notify) g_wb->Notify(L"光标不在合并冲突中。可用“下一个冲突”跳转到冲突处。");
+      return false;
+    }
+  }
+  if (idx >= n) return false;
+  struct Edit {
+    size_t from, to;
+    string with;
+  };
+  std::vector<Edit> edits;
+  {
+    std::string_view text((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)sci(SCI_GETLENGTH));
+    for (int i = idx < 0 ? 0 : idx; i < (idx < 0 ? n : idx + 1); i++) {
+      const auto& b = conflicts_[i];
+      edits.push_back({b.startPos, b.afterPos, conflict::Resolution(text, b, (conflict::Pick)which)});
+    }
+  }
+  // the caret: kept where it was (shifted by the edits before it), at the start of the resolved text when
+  // it was inside a block
+  sptr_t caret = sci(SCI_GETCURRENTPOS), newCaret = -1;
+  if (idx >= 0) {
+    newCaret = (sptr_t)edits[0].from;
+  } else {
+    sptr_t delta = 0;
+    for (auto& e : edits) {
+      if ((size_t)caret >= e.to) {
+        delta += (sptr_t)e.with.size() - (sptr_t)(e.to - e.from);
+      } else {
+        if ((size_t)caret >= e.from) newCaret = (sptr_t)e.from + delta;
+        break;
+      }
+    }
+    if (newCaret < 0) newCaret = caret + delta;
+  }
+  ClearChangePeek();
+  int resolved = (int)edits.size();
+  if (edits.size() > 1) {
+    // one replacement of the span from the first block to the last (unchanged text between them copied):
+    // hundreds of separate replacements are slow (each one is a modification notification and re-layout)
+    std::string_view text((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)sci(SCI_GETLENGTH));
+    string all;
+    for (size_t i = 0; i < edits.size(); i++) {
+      if (i) all += text.substr(edits[i - 1].to, edits[i].from - edits[i - 1].to);
+      all += edits[i].with;
+    }
+    edits = {{edits.front().from, edits.back().to, std::move(all)}};
+  }
+  sci(SCI_BEGINUNDOACTION);
+  sci(SCI_SETTARGETRANGE, (sptr_t)edits[0].from, (sptr_t)edits[0].to);
+  sci(SCI_REPLACETARGET, edits[0].with.size(), (sptr_t)edits[0].with.data());
+  sci(SCI_ENDUNDOACTION);
+  sci(SCI_GOTOPOS, std::clamp<sptr_t>(newCaret, 0, sci(SCI_GETLENGTH)));
+  ScanConflicts();
+  if (notify && idx < 0)
+    g_wb->Notify(Format(which == 0 ? L"已在 %d 处冲突中采用当前更改。" : L"已在 %d 处冲突中采用传入更改。", resolved));
+  g_wb->UpdateStatus();
+  return true;
+}
+
+static wstring MarkerLabel(const Sci& s, int line) {
+  string t = s.LineText(line);
+  return t.size() > 8 ? Trim(Widen(std::string_view(t).substr(8))) : L"";
+}
+
+bool EditorGroup::ConflictCompare() {
+  Doc* d = attached_;
+  if (!d || d != Current()) return false;
+  ScanConflicts();
+  int i = ConflictIndexAtCaret();
+  if (i < 0) {
+    g_wb->Notify(conflicts_.empty() ? L"此文件中没有合并冲突。" : L"光标不在合并冲突中。");
+    return false;
+  }
+  const auto& b = conflicts_[i];
+  std::string_view text((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)sci(SCI_GETLENGTH));
+  string ours(conflict::Ours(text, b)), theirs(conflict::Theirs(text, b));
+  wstring lo = MarkerLabel(sci, b.start), li = MarkerLabel(sci, b.end);
+  wstring name = d->path.empty() ? d->title : PathName(d->path);
+  wstring left = L"当前更改" + (lo.empty() ? L"" : L" (" + lo + L")");
+  wstring right = L"传入的更改" + (li.empty() ? L"" : L" (" + li + L")");
+  g_wb->SetActiveGroup(this);
+  g_wb->OpenCompare(Format(L"%s: 冲突 %d", name.c_str(), i + 1), ours, theirs, left, right,
+                    L"conflict|" + d->DisplayPath(), d->path, true, true);
+  return true;
+}
+
+bool EditorGroup::ConflictActionRect(int bi, int a, RECT& r) const {
+  if (bi < 0 || bi >= (int)conflicts_.size() || a < 0 || a >= kConflictActCount) return false;
+  sptr_t line = conflicts_[bi].start;
+  if (line >= sci(SCI_GETLINECOUNT) || !sci(SCI_GETLINEVISIBLE, line)) return false;
+  int form = ConflictActShown(sci, line);
+  if (form < 0) return false;
+  double x = EolAnnotationX(sci, line);
+  sptr_t le = sci(SCI_GETLINEENDPOSITION, line);
+  int y = (int)sci(SCI_POINTYFROMPOSITION, 0, le), h = (int)sci(SCI_TEXTHEIGHT, line);
+  string prefix;
+  for (int i = 0; i < a; i++) prefix += string(kConflictActs[form][i]) + kConflictSep[form];
+  if (!prefix.empty()) x += (double)sci(SCI_TEXTWIDTH, kStyleConflictAct, (sptr_t)prefix.c_str());
+  double w = (double)sci(SCI_TEXTWIDTH, kStyleConflictAct, (sptr_t)kConflictActs[form][a]);
+  r = {(LONG)std::floor(x), y, (LONG)std::ceil(x + w), y + h};
+  // only inside the text area
+  RECT cl;
+  GetClientRect(sci.hwnd, &cl);
+  int textLeft = (int)sci(SCI_GETMARGINLEFT);
+  for (int m = 0; m < (int)sci(SCI_GETMARGINS); m++) textLeft += (int)sci(SCI_GETMARGINWIDTHN, m);
+  r.left = std::max<LONG>(r.left, textLeft);
+  r.right = std::min<LONG>(r.right, cl.right);
+  return r.left < r.right && r.top < cl.bottom && r.bottom > 0;
+}
+
+int EditorGroup::ConflictActionAt(int x, int y, int* block) const {
+  if (conflicts_.empty()) return -1;
+  sptr_t pos = sci(SCI_POSITIONFROMPOINT, x, y);
+  if (pos < 0) return -1;
+  int line = (int)sci(SCI_LINEFROMPOSITION, pos);
+  auto it = std::lower_bound(conflicts_.begin(), conflicts_.end(), line,
+                             [](const conflict::Block& b, int l) { return b.start < l; });
+  if (it == conflicts_.end() || it->start != line) return -1;
+  int bi = (int)(it - conflicts_.begin());
+  for (int a = 0; a < kConflictActCount; a++) {
+    RECT r;
+    if (ConflictActionRect(bi, a, r) && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+      if (block) *block = bi;
+      return a;
+    }
+  }
+  return -1;
+}
+
+bool EditorGroup::ConflictClick(int x, int y) {
+  if (conflictScanDue_) ScanConflicts();  // the annotations moved with their lines; the blocks are re-read
+  int bi = -1, a = ConflictActionAt(x, y, &bi);
+  if (a < 0) return false;
+  conflictHover_ = -1;
+  g_wb->SetActiveGroup(this);
+  SetFocus(sci.hwnd);
+  if (a == 3) {
+    sci(SCI_GOTOPOS, (sptr_t)conflicts_[bi].startPos);
+    ConflictCompare();
+  } else {
+    ConflictResolve(bi, a, true);
+  }
+  return true;
+}
+
+wstring EditorGroup::ConflictRemote(const wstring& op, const wstring& arg) {
+  Doc* d = Current();
+  if (!d || attached_ != d) return L"error: no text document";
+  if (conflictScanDue_) ScanConflicts();
+  auto pick = [](const wstring& s) {
+    return s == L"current" ? 0 : s == L"incoming" ? 1 : s == L"both" ? 2 : s == L"compare" ? 3 : -1;
+  };
+  auto args = Split(arg, L' ');
+  if (op == L"conflict.info") {
+    wstring s = Format(L"count=%d at=%d", ConflictCount(), ConflictIndexAtCaret() + 1);
+    for (auto& b : conflicts_) {
+      s += Format(L" [%d", b.start + 1);
+      if (b.base >= 0) s += Format(L" base=%d", b.base + 1);
+      s += Format(L" sep=%d end=%d", b.sep + 1, b.end + 1);
+      // decorations present: header/body markers and the action annotation
+      int mk = (int)sci(SCI_MARKERGET, b.start) | (int)sci(SCI_MARKERGET, b.end);
+      if (b.start + 1 < (b.base >= 0 ? b.base : b.sep)) mk |= (int)sci(SCI_MARKERGET, b.start + 1);
+      if (b.sep + 1 < b.end) mk |= (int)sci(SCI_MARKERGET, b.end - 1);
+      if (b.base >= 0) mk |= (int)sci(SCI_MARKERGET, b.base);
+      s += Format(L" deco=%x%s]", (mk & kConflictMarkMask) >> kMkCurHdr,
+                  sci(SCI_EOLANNOTATIONGETTEXT, b.start, 0) > 0 ? L"+actions" : L"");
+    }
+    return s;
+  }
+  if (op == L"conflict.undo" || op == L"conflict.redo") {  // Ctrl+Z / Ctrl+Y (decorations follow via SCN_MODIFIED)
+    sci(op == L"conflict.undo" ? SCI_UNDO : SCI_REDO);
+    return L"ok";
+  }
+  if (op == L"conflict.text") {  // the document text, line breaks shown as \r \n
+    wstring t = Widen(sci.Text(0, std::min<sptr_t>(sci(SCI_GETLENGTH), 100000))), s;
+    s.reserve(t.size() + t.size() / 8);
+    for (wchar_t c : t) {
+      if (c == L'\r') s += L"\\r";
+      else if (c == L'\n') s += L"\\n";
+      else s += c;
+    }
+    return s;
+  }
+  if (op == L"conflict.next" || op == L"conflict.prev") {
+    if (!ConflictNav(op == L"conflict.next" ? 1 : -1)) return L"error: no conflicts";
+    return Format(L"line=%d", CurrentLine());
+  }
+  if (op == L"conflict.accept") {
+    int w = args.empty() ? -1 : pick(args[0]);
+    bool all = args.size() > 1 && args[1] == L"all";
+    if (w < 0 || w > 2) return L"error: conflict.accept current|incoming|both [all]";
+    return ConflictAccept(w, all) ? L"ok" : L"error: not done";
+  }
+  if (op == L"conflict.rect" || op == L"conflict.click" || op == L"conflict.hover") {
+    int bi = args.size() > 0 ? _wtoi(args[0].c_str()) - 1 : -1, a = args.size() > 1 ? pick(args[1]) : -1;
+    RECT r;
+    if (!ConflictActionRect(bi, a, r)) return L"error: no such visible action";
+    if (op == L"conflict.rect") return Format(L"%d %d %d %d", r.left, r.top, r.right, r.bottom);
+    LPARAM lp = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    if (op == L"conflict.hover") {
+      SendMessageW(sci.hwnd, WM_MOUSEMOVE, 0, lp);
+      return conflictHover_ == bi * 8 + a ? L"ok" : L"error: not hovered";
+    }
+    conflictClicked_ = false;
+    SendMessageW(sci.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+    SendMessageW(sci.hwnd, WM_LBUTTONUP, 0, lp);
+    return conflictClicked_ ? L"ok" : L"error: the click missed";
+  }
+  return L"error: conflict.info|text|undo|redo|next|prev|accept|rect|click|hover";
+}
+
+// ================================================================ problems in the text (diag::)
+// Every owner (a task) publishes its problems by file; every open text document of a named file shows them as
+// indicators (the squiggles) and markers (the gutter icons) in its Scintilla document: they move with the edits
+// and every view of the document shows them. A document remembers which version of each owner's problems it
+// shows: when another owner publishes, the marks of the others stay where the edits moved them.
+namespace diag {
+struct Mark {
+  wstring owner, label;
+  Diagnostic d;
+  int handle = -1;          // its gutter marker (the line it is on now)
+  sptr_t off = 0, len = 0;  // squiggle: bytes from the start of its line and length, as placed (or last seen)
+  sptr_t line = -1;         // while re-applying: the line it goes to (-1: from its line / column)
+};
+struct DocMarks {
+  std::vector<std::pair<wstring, uint64_t>> shown;  // owner, version of its problems for this file
+  std::vector<Mark> marks;
+  bool replaced = false;  // TextReplacing worked out where the marks go once the text is replaced
+};
+}  // namespace diag
+
+namespace {
+struct DiagOwner {
+  wstring root, label;
+  uint64_t since = 0;  // FILETIME
+  struct File {
+    std::vector<Diagnostic> v;
+    uint64_t version = 0;
+  };
+  std::unordered_map<wstring, File> files;  // by DiagKey
+};
+std::map<wstring, DiagOwner> g_diagOwners;
+uint64_t g_diagVersion = 0;
+double g_diagPublishMs = 0;  // how long the last Publish that changed something took (test hook)
+int g_diagEnabled = -1;  // -1: not read yet
+constexpr size_t kDiagTipMax = 12;  // problems listed in a tip
+
+wstring DiagKey(const wstring& path) { return Lower(NormPath(FullPath(path))); }
+
+bool DiagDoc(const Doc* d) {
+  return d && d->kind == DocKind::Text && !d->binary && d->sdoc && !d->loading && !d->path.empty();
+}
+
+// the owners with problems in a file (of the open folder), in a stable order
+std::vector<std::pair<wstring, uint64_t>> DiagWanted(const wstring& key) {
+  std::vector<std::pair<wstring, uint64_t>> w;
+  for (auto& [id, o] : g_diagOwners) {
+    if (!IEq(o.root, g_wb->root)) continue;
+    auto it = o.files.find(key);
+    if (it != o.files.end() && !it->second.v.empty()) w.push_back({id, it->second.version});
+  }
+  return w;
+}
+
+bool DiagAny() {  // any problem to show in the open folder (the gutter is there while there is)
+  for (auto& [id, o] : g_diagOwners)
+    if (IEq(o.root, g_wb->root))
+      for (auto& [k, f] : o.files)
+        if (!f.v.empty()) return true;
+  return false;
+}
+
+// VS Code's editorError / editorWarning / editorInfo foregrounds
+uint32_t DiagColor(int sev, bool dark) {
+  if (sev == 0) return dark ? 0xF14C4C : 0xE51400;
+  if (sev == 1) return dark ? 0xCCA700 : 0xBF8803;
+  return dark ? 0x3794FF : 0x1A85FF;
+}
+const wchar_t* DiagSevName(int sev) { return sev == 0 ? L"error" : sev == 1 ? L"warning" : L"info"; }
+
+bool DiagBlank(int c) { return c == ' ' || c == '\t'; }
+bool DiagWordByte(int c) {  // identifiers, numbers, and any non-ASCII character (UTF-8 bytes)
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' ||
+         c >= 0x80;
+}
+bool DiagOpByte(int c) { return c && strchr("+-*/%=<>!&|^~?:.", c); }
+
+// Where a problem goes: its line (0-based, clamped to the text) and the squiggle [a, b) (b == a: the icon only).
+// With a column: the tool's range when it printed one, else the token there — the word around it, a quoted
+// string, an operator, or one character; past the end of the text (e.g. "expected ';'"), the line's last token.
+// Without a column: the line's text, without the indentation and trailing blanks.
+void DiagRangeOf(const Sci& h, const Diagnostic& d, sptr_t& line, sptr_t& a, sptr_t& b) {
+  sptr_t lines = h(SCI_GETLINECOUNT);
+  line = std::clamp<sptr_t>(d.line - 1, 0, lines - 1);
+  sptr_t ls = h(SCI_POSITIONFROMLINE, line), le = h(SCI_GETLINEENDPOSITION, line);
+  auto ch = [&](sptr_t p) { return (int)(unsigned char)h(SCI_GETCHARAT, p); };
+  auto at = [&](int col, sptr_t s, sptr_t e) {  // 1-based UTF-16 column of the line [s, e) -> position
+    if (col <= 1) return s;
+    if (h(SCI_COUNTCODEUNITS, s, e) <= col - 1) return e;
+    sptr_t p = h(SCI_POSITIONRELATIVECODEUNITS, s, col - 1);
+    return p < s || p > e ? e : p;
+  };
+  if (d.col <= 0) {
+    a = ls;
+    while (a < le && DiagBlank(ch(a))) a++;
+    b = le;
+    while (b > a && DiagBlank(ch(b - 1))) b--;
+    return;
+  }
+  a = at(d.col, ls, le);
+  if (d.endLine > 0) {
+    sptr_t el = std::clamp<sptr_t>(d.endLine - 1, line, lines - 1);
+    sptr_t es = h(SCI_POSITIONFROMLINE, el), ee = h(SCI_GETLINEENDPOSITION, el);
+    b = d.endCol > 0 ? at(d.endCol, es, ee) : ee;
+    if (b > a) return;
+  }
+  sptr_t p = a;
+  while (p < le && DiagBlank(ch(p))) p++;
+  if (p >= le) {
+    sptr_t e = le;
+    while (e > ls && DiagBlank(ch(e - 1))) e--;
+    if (e == ls) {  // a blank line
+      b = a = std::min(a, le);
+      return;
+    }
+    sptr_t s = h(SCI_POSITIONBEFORE, e);
+    if (DiagWordByte(ch(s)))
+      while (s > ls && DiagWordByte(ch(s - 1))) s--;
+    a = s, b = e;
+    return;
+  }
+  a = p;
+  int c = ch(a);
+  if (DiagWordByte(c)) {  // the whole word (VS Code: the word at a position)
+    while (a > ls && DiagWordByte(ch(a - 1))) a--;
+    b = a;
+    while (b < le && DiagWordByte(ch(b))) b++;
+  } else if (c == '"' || c == '\'' || c == '`') {
+    b = a + 1;
+    while (b < le && ch(b) != c) b += ch(b) == '\\' ? 2 : 1;
+    b = b < le ? b + 1 : h(SCI_POSITIONAFTER, a);
+  } else if (DiagOpByte(c)) {
+    b = a;
+    while (b < le && b - a < 3 && DiagOpByte(ch(b))) b++;
+  } else {
+    b = h(SCI_POSITIONAFTER, a);
+  }
+  b = std::clamp(b, a, le);
+}
+
+// The run of indicator `ind` starting on the line [ls, le] nearest to `want`.
+bool DiagRunOnLine(const Sci& h, int ind, sptr_t ls, sptr_t le, sptr_t want, sptr_t& a, sptr_t& b) {
+  bool found = false;
+  sptr_t best = 0;
+  for (sptr_t p = ls; p <= le;) {
+    sptr_t e = h(SCI_INDICATOREND, ind, p);
+    if (h(SCI_INDICATORVALUEAT, ind, p)) {
+      sptr_t s = h(SCI_INDICATORSTART, ind, p);
+      sptr_t dist = s > want ? s - want : want - s;
+      if (s >= ls && (!found || dist < best)) found = true, best = dist, a = s, b = e;
+    }
+    if (e <= p) break;
+    p = e;
+  }
+  return found;
+}
+
+// Updates a mark's squiggle (off, len) from where the edits moved it on line m.line.
+void DiagSeen(const Sci& h, diag::Mark& m) {
+  sptr_t ls = h(SCI_POSITIONFROMLINE, m.line), le = h(SCI_GETLINEENDPOSITION, m.line), a, b;
+  if (m.len > 0 && DiagRunOnLine(h, kIndDiag + DiagSlot(m.d.sev), ls, le, ls + m.off, a, b)) {
+    m.off = a - ls, m.len = b - a;
+  } else {
+    m.off = std::min(m.off, le - ls);
+    m.len = 0;  // the text it marked is gone: the icon stays (like VS Code, until the task runs again)
+  }
+}
+
+// (Re)applies the problems published for d. mode 0: only when something was published since; the marks of owners
+// that did not publish stay where the edits moved them. 1: after TextReplacing/TextReplaced. 2: all from line/column.
+void DiagApply(Doc* d, int mode) {
+  if (!DiagDoc(d)) return;
+  wstring key = DiagKey(d->path);
+  auto want = DiagWanted(key);
+  if (!d->diag) {
+    if (want.empty()) return;
+    d->diag = std::make_shared<diag::DocMarks>();
+  }
+  diag::DocMarks& st = *d->diag;
+  bool replaced = st.replaced;
+  st.replaced = false;
+  if (mode == 1 && !replaced) mode = 2;
+  if (mode == 0 && st.shown == want) return;
+  auto unchanged = [&](const wstring& owner) {
+    if (mode == 2) return false;
+    for (auto& [o, v] : want)
+      if (o == owner)
+        for (auto& [o2, v2] : st.shown)
+          if (o2 == owner) return v2 == v;
+    return false;
+  };
+  Sci& h = HelperSci();
+  h(SCI_SETDOCPOINTER, 0, d->sdoc);
+  std::vector<diag::Mark> marks;
+  for (auto& m : st.marks) {
+    if (!unchanged(m.owner)) continue;
+    if (mode == 0) {
+      m.line = h(SCI_MARKERLINEFROMHANDLE, m.handle);
+      if (m.line >= 0) DiagSeen(h, m);
+    }
+    marks.push_back(std::move(m));
+  }
+  for (int k = 0; k < 3; k++) h(SCI_MARKERDELETEALL, kMkDiag + k);
+  sptr_t len = h(SCI_GETLENGTH);
+  for (int k = 0; k < 3; k++) {
+    h(SCI_SETINDICATORCURRENT, kIndDiag + k);
+    h(SCI_INDICATORCLEARRANGE, 0, len);
+  }
+  for (auto& [o, v] : want) {
+    if (unchanged(o)) continue;
+    DiagOwner& ow = g_diagOwners[o];
+    for (auto& dg : ow.files[key].v) {
+      diag::Mark m;
+      m.owner = o;
+      m.label = ow.label;
+      m.d = dg;
+      marks.push_back(std::move(m));
+    }
+  }
+  sptr_t lines = h(SCI_GETLINECOUNT);
+  for (auto& m : marks) {
+    sptr_t line, a, b;
+    if (m.line >= 0) {
+      line = std::min(m.line, lines - 1);
+      sptr_t ls = h(SCI_POSITIONFROMLINE, line), le = h(SCI_GETLINEENDPOSITION, line);
+      a = std::min(ls + m.off, le);
+      b = std::min(a + m.len, len);
+    } else {
+      DiagRangeOf(h, m.d, line, a, b);
+      m.off = a - h(SCI_POSITIONFROMLINE, line), m.len = b - a;
+    }
+    int k = DiagSlot(m.d.sev);
+    if (b > a) {
+      h(SCI_SETINDICATORCURRENT, kIndDiag + k);
+      h(SCI_INDICATORFILLRANGE, a, b - a);
+    }
+    m.handle = (int)h(SCI_MARKERADD, line, kMkDiag + k);
+    m.line = -1;
+  }
+  h(SCI_SETDOCPOINTER, 0, 0);
+  st.shown = std::move(want);
+  st.marks = std::move(marks);
+}
+
+// A gutter icon: the problem list's Codicon glyph in the severity's color, rendered once per size and theme, on an
+// opaque square of the gutter's color: several problems on a line show the most severe (drawn last) alone.
+const std::vector<uint8_t>& DiagIconPixels(int sev, int n, bool dark, uint32_t bg) {
+  static std::map<uint64_t, std::vector<uint8_t>> cache;
+  uint64_t key = ((uint64_t)bg << 32) | (uint64_t)((n * 4 + sev) * 2 + (dark ? 1 : 0));
+  if (auto it = cache.find(key); it != cache.end()) return it->second;
+  std::vector<uint8_t>& px = cache[key];
+  px.assign((size_t)n * n * 4, 0);
+  ComPtr<IWICImagingFactory> wic;
+  ComPtr<IWICBitmap> bmp;
+  ComPtr<ID2D1RenderTarget> rt;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+      FAILED(wic->CreateBitmap(n, n, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp)))
+    return px;
+  auto pf = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+  auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, pf, 96.f, 96.f);
+  if (FAILED(gfx::D2D()->CreateWicBitmapRenderTarget(bmp.Get(), props, &rt))) return px;
+  auto fmt = gfx::MakeFormat(L"codicon", (float)n, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, false,
+                             gfx::IconCollection());
+  ComPtr<ID2D1SolidColorBrush> br;
+  rt->CreateSolidColorBrush(Hex(sev == 3 ? (dark ? 0x4FA3FFu : 0x1A73E8u) : DiagColor(sev, dark)), &br);  // 3: a bookmark
+  if (!fmt || !br) return px;
+  fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+  fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  wchar_t glyph = sev == 0 ? ic::Error : sev == 1 ? ic::Warning : sev == 2 ? ic::Info : (wchar_t)0xEAA5 /* bookmark */;
+  rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  rt->BeginDraw();
+  rt->Clear(Hex(bg));
+  rt->DrawText(&glyph, 1, fmt.Get(), D2D1::RectF(0, 0, (float)n, (float)n), br.Get());
+  if (FAILED(rt->EndDraw())) return px;
+  WICRect r{0, 0, n, n};
+  ComPtr<IWICBitmapLock> lock;
+  UINT stride = 0, size = 0;
+  BYTE* data = nullptr;
+  if (FAILED(bmp->Lock(&r, WICBitmapLockRead, &lock)) || FAILED(lock->GetStride(&stride)) ||
+      FAILED(lock->GetDataPointer(&size, &data)) || !data)
+    return px;
+  for (int y = 0; y < n; y++)
+    for (int x = 0; x < n; x++) {
+      const BYTE* s = data + (size_t)y * stride + (size_t)x * 4;  // premultiplied BGRA
+      uint8_t* p = &px[((size_t)y * n + x) * 4];                  // straight RGBA
+      int al = s[3];
+      if (!al) continue;
+      p[0] = (uint8_t)std::min(255, s[2] * 255 / al);
+      p[1] = (uint8_t)std::min(255, s[1] * 255 / al);
+      p[2] = (uint8_t)std::min(255, s[0] * 255 / al);
+      p[3] = (uint8_t)al;
+    }
+  return px;
+}
+
+int DiagWidth(wchar_t c) { return c >= 0x1100 && !(c >= 0xD800 && c <= 0xDFFF) ? 2 : 1; }  // (CJK: double)
+// Breaks a tip line at about `cols` columns, continuation lines indented.
+wstring DiagWrap(const wstring& s, int cols) {
+  wstring out;
+  size_t lineStart = 0, lastSpace = wstring::npos;  // in out
+  int w = 0;
+  for (size_t i = 0; i < s.size(); i++) {
+    out += s[i];
+    w += DiagWidth(s[i]);
+    if (s[i] == L' ') lastSpace = out.size() - 1;
+    if (w <= cols || i + 1 == s.size()) continue;
+    if (lastSpace != wstring::npos && lastSpace > lineStart + 8) {  // at the last space (not leaving a stub)
+      wstring rest = out.substr(lastSpace + 1);
+      out.resize(lastSpace);
+      out += L"\n    ";
+      lineStart = out.size() - 4;
+      out += rest;
+      w = 4;
+      for (wchar_t c : rest) w += DiagWidth(c);
+    } else {  // a long word (a path): anywhere
+      out += L"\n    ";
+      lineStart = out.size() - 4;
+      w = 4;
+    }
+    lastSpace = wstring::npos;
+  }
+  return out;
+}
+}  // namespace
+
+namespace diag {
+bool Enabled() {
+  if (g_diagEnabled < 0) g_diagEnabled = settings::GetBool(L"problems", L"showInEditor", true) ? 1 : 0;
+  return g_diagEnabled == 1;
+}
+
+void SetEnabled(bool on) {
+  settings::SetBool(L"problems", L"showInEditor", on);
+  g_diagEnabled = on ? 1 : 0;
+  for (int i = 0; i < g_wb->GroupCount(); i++) {
+    EditorGroup* g = g_wb->Group(i);
+    if (!on) g->sci(SCI_CALLTIPCANCEL);
+    g->SetupDiagStyles();
+    g->UpdateDiagMargin();
+    InvalidateRect(g->sci.hwnd, nullptr, FALSE);
+  }
+}
+
+void Publish(const wstring& owner, const wstring& root, const wstring& label, uint64_t since,
+             std::unordered_map<wstring, std::vector<Diagnostic>> files) {
+  LARGE_INTEGER t0, t1, fq;
+  QueryPerformanceCounter(&t0);
+  DiagOwner& o = g_diagOwners[owner];
+  o.root = root, o.label = label, o.since = since;
+  std::unordered_map<wstring, std::vector<Diagnostic>> next;
+  for (auto& [path, v] : files) {
+    if (v.empty()) continue;
+    auto& t = next[DiagKey(path)];
+    if (t.empty()) t = std::move(v);
+    else t.insert(t.end(), v.begin(), v.end());
+  }
+  std::unordered_set<wstring> changed;
+  for (auto& [k, f] : o.files)
+    if (!f.v.empty() && !next.count(k)) {
+      f.v.clear();
+      f.version = ++g_diagVersion;
+      changed.insert(k);
+    }
+  for (auto& [k, v] : next) {
+    auto& f = o.files[k];
+    if (f.v == v) continue;
+    f.v = std::move(v);
+    f.version = ++g_diagVersion;
+    changed.insert(k);
+  }
+  if (changed.empty()) return;
+  for (auto& d : g_wb->Docs())
+    if (DiagDoc(d.get()) && changed.count(DiagKey(d->path))) DiagApply(d.get(), 0);
+  for (int i = 0; i < g_wb->GroupCount(); i++) g_wb->Group(i)->UpdateDiagMargin();
+  QueryPerformanceCounter(&t1);
+  QueryPerformanceFrequency(&fq);
+  g_diagPublishMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+}
+
+void Show(Doc* d) { DiagApply(d, 0); }
+
+void TextReplacing(Doc* d, std::string_view nu) {
+  if (!DiagDoc(d) || !d->diag || d->diag->marks.empty()) return;
+  diag::DocMarks& st = *d->diag;
+  Sci& h = HelperSci();
+  h(SCI_SETDOCPOINTER, 0, d->sdoc);
+  std::string_view old((const char*)h(SCI_GETCHARACTERPOINTER), (size_t)h(SCI_GETLENGTH));
+  // whole lines the same at the start (the first P) and at the end (the last S)
+  size_t n = std::min(old.size(), nu.size()), i = 0;
+  sptr_t P = 0, S = 0;
+  while (i < n && old[i] == nu[i]) {
+    if (old[i] == '\n') P++;
+    i++;
+  }
+  bool same = i == old.size() && i == nu.size();
+  size_t prefixLines = i == 0 ? 0 : (old.rfind('\n', i - 1) == string::npos ? 0 : old.rfind('\n', i - 1) + 1);
+  size_t j = 0, maxS = n - prefixLines;
+  while (j < maxS && old[old.size() - 1 - j] == nu[nu.size() - 1 - j]) {
+    if (old[old.size() - 1 - j] == '\n') S++;
+    j++;
+  }
+  size_t os = old.size() - j, ns = nu.size() - j;  // the suffix starts a line in both: that line is the same too
+  if (j > 0 && (os == 0 || old[os - 1] == '\n') && (ns == 0 || nu[ns - 1] == '\n') && os != old.size()) S++;
+  sptr_t oldLines = h(SCI_GETLINECOUNT), newLines = 1 + (sptr_t)std::count(nu.begin(), nu.end(), '\n');
+  uint64_t mtime = FileTime(d->path);
+  for (auto& m : st.marks) {
+    m.line = -1;
+    auto it = g_diagOwners.find(m.owner);
+    // the task read the file before this change: its problems are about the old text, follow it
+    bool follow = it != g_diagOwners.end() && mtime > it->second.since;
+    sptr_t l = h(SCI_MARKERLINEFROMHANDLE, m.handle);
+    if (!follow || l < 0) continue;
+    m.line = l;
+    DiagSeen(h, m);
+    if (same || l < P) m.line = l;
+    else if (l >= oldLines - S) m.line = l + (newLines - oldLines);
+    else m.line = -1;  // its line changed: placed from its line / column again
+  }
+  h(SCI_SETDOCPOINTER, 0, 0);
+  st.replaced = true;
+}
+
+void TextReplaced(Doc* d) { DiagApply(d, 1); }
+
+bool Locate(const wstring& path, const wstring& owner, const Diagnostic& p, int& line, int& col) {
+  DocPtr d = g_wb->FindDoc(path);
+  if (!d || !DiagDoc(d.get()) || !d->diag) return false;
+  for (auto& mk : d->diag->marks) {
+    if (mk.owner != owner || !(mk.d == p)) continue;
+    Sci& h = HelperSci();
+    h(SCI_SETDOCPOINTER, 0, d->sdoc);
+    diag::Mark m = mk;
+    m.line = h(SCI_MARKERLINEFROMHANDLE, m.handle);
+    bool ok = m.line >= 0;
+    if (ok) {
+      DiagSeen(h, m);
+      sptr_t ls = h(SCI_POSITIONFROMLINE, m.line);
+      line = (int)m.line + 1;
+      col = (int)h(SCI_COUNTCODEUNITS, ls, ls + m.off) + 1;
+    }
+    h(SCI_SETDOCPOINTER, 0, 0);
+    return ok;
+  }
+  return false;
+}
+}  // namespace diag
+
+void EditorGroup::SetupDiagStyles() {
+  bool on = diag::Enabled(), dark = g_theme.dark;
+  for (int sev = 0; sev < 3; sev++) {
+    int ind = kIndDiag + DiagSlot(sev);
+    sci(SCI_INDICSETSTYLE, ind, !on ? INDIC_HIDDEN : sev == 2 ? INDIC_DOTS : INDIC_SQUIGGLE);
+    sci(SCI_INDICSETFORE, ind, CR(DiagColor(sev, dark)));
+    sci(SCI_INDICSETSTROKEWIDTH, ind, std::max(100, Px(100)));  // (hundredths of a pixel: follows the DPI)
+  }
+}
+
+void EditorGroup::UpdateDiagMargin() {
+  if (!sci.hwnd) return;
+  int lineH = (int)sci(SCI_TEXTHEIGHT, 0);
+  int n = std::clamp(lineH - Px(4), Px(10), Px(16));
+  COLORREF cr = (COLORREF)sci(SCI_STYLEGETBACK, STYLE_LINENUMBER);  // (the gutter's color: the icons' backing)
+  uint32_t bg = (uint32_t)GetRValue(cr) << 16 | (uint32_t)GetGValue(cr) << 8 | GetBValue(cr);
+  uint64_t look = (uint64_t)bg << 32 | (uint64_t)(n * 2 + (g_theme.dark ? 1 : 0));
+  if (look != diagIcon_) {
+    diagIcon_ = look;
+    for (int sev = 0; sev < 4; sev++) {  // (3: the bookmark, drawn over a problem's icon)
+      const auto& px = DiagIconPixels(sev, n, g_theme.dark, bg);
+      sci(SCI_RGBAIMAGESETWIDTH, n);
+      sci(SCI_RGBAIMAGESETHEIGHT, n);
+      sci(SCI_RGBAIMAGESETSCALE, 100);
+      sci(SCI_MARKERDEFINERGBAIMAGE, sev == 3 ? bookmarks::kMarker : kMkDiag + DiagSlot(sev), (sptr_t)px.data());
+    }
+  }
+  bool problems = diag::Enabled() && DiagAny(), marks = bookmarks::Has(attached_);
+  int mask = (problems ? kDiagMarkMask : 0) | (1 << bookmarks::kMarker);
+  if (mask != (int)sci(SCI_GETMARGINMASKN, kMarginDiag)) sci(SCI_SETMARGINMASKN, kMarginDiag, mask);
+  int w = problems || marks ? n + Px(6) : 0;
+  if (w != (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag)) {
+    sci(SCI_SETMARGINWIDTHN, kMarginDiag, w);
+    UpdateConflictActions();  // (the text moved)
+  }
+}
+
+wstring EditorGroup::DiagHoverText(sptr_t line) const {
+  Doc* d = attached_;
+  if (!d || !d->diag || !diag::Enabled() || line < 0) return {};
+  std::vector<const diag::Mark*> v;
+  for (auto& m : d->diag->marks)
+    if (sci(SCI_MARKERLINEFROMHANDLE, m.handle) == line) v.push_back(&m);
+  std::stable_sort(v.begin(), v.end(), [](const diag::Mark* a, const diag::Mark* b) {
+    return a->d.sev != b->d.sev ? a->d.sev < b->d.sev : a->off < b->off;
+  });
+  wstring s;
+  for (size_t i = 0; i < v.size() && i < kDiagTipMax; i++) {
+    const diag::Mark& m = *v[i];
+    if (!s.empty()) s += L"\n";
+    s += wstring(DiagSevName(m.d.sev)) + (m.d.code.empty() ? L"" : L" " + m.d.code) + L": " + m.d.message;
+    if (!m.label.empty()) s += L" · 任务 " + m.label;
+  }
+  if (v.size() > kDiagTipMax) s += Format(L"\n… 另有 %d 个问题", (int)(v.size() - kDiagTipMax));
+  return s;
+}
+
+void EditorGroup::ShowDiagTip(sptr_t line, sptr_t pos) {
+  wstring text = DiagHoverText(line);
+  if (text.empty()) return;
+  wstring tip;
+  for (auto& l : Split(text, L'\n')) tip += (tip.empty() ? L"" : L"\n") + DiagWrap(l, 100);
+  diagTip_ = tip;
+  sci.S(SCI_CALLTIPSHOW, pos, Narrow(tip).c_str());
+}
+
+bool EditorGroup::DiagDwell(int x, int y) {
+  Doc* d = attached_;
+  if (!d || !d->diag || d->diag->marks.empty() || !diag::Enabled()) return false;
+  int gx = (int)sci(SCI_GETMARGINWIDTHN, blame::kMargin), gw = (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag);
+  if (x >= gx && x < gx + gw) {  // the gutter icon
+    sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_POSITIONFROMPOINT, x, y));
+    int top = (int)sci(SCI_POINTYFROMPOSITION, 0, sci(SCI_POSITIONFROMLINE, line));
+    int h = (int)(sci(SCI_TEXTHEIGHT, line) * std::max<sptr_t>(1, sci(SCI_WRAPCOUNT, line)));
+    if (y < top || y >= top + h || !(sci(SCI_MARKERGET, line) & kDiagMarkMask)) return false;
+    ShowDiagTip(line, sci(SCI_GETLINEINDENTPOSITION, line));
+    return true;
+  }
+  sptr_t pos = sci(SCI_CHARPOSITIONFROMPOINTCLOSE, x, y);
+  if (pos < 0) return false;
+  int on = (int)sci(SCI_INDICATORALLONFOR, pos) & kDiagIndMask;
+  if (!on) return false;
+  int ind = kIndDiag + 2;
+  while (!(on & (1 << ind))) ind--;  // the most severe
+  sptr_t start = sci(SCI_INDICATORSTART, ind, pos);
+  sptr_t line = sci(SCI_LINEFROMPOSITION, start);  // (a range over several lines belongs to its first line)
+  if (DiagHoverText(line).empty()) line = sci(SCI_LINEFROMPOSITION, pos), start = pos;
+  ShowDiagTip(line, start);
+  return true;
+}
+
+bool EditorGroup::DiagRange(sptr_t line, sptr_t& a, sptr_t& b) const {
+  Doc* d = attached_;
+  if (!d || !d->diag) return false;
+  const diag::Mark* best = nullptr;
+  for (auto& m : d->diag->marks)
+    if (sci(SCI_MARKERLINEFROMHANDLE, m.handle) == line &&
+        (!best || m.d.sev < best->d.sev || (m.d.sev == best->d.sev && m.off < best->off)))
+      best = &m;
+  if (!best) return false;
+  diag::Mark m = *best;
+  m.line = line;
+  DiagSeen(sci, m);
+  a = sci(SCI_POSITIONFROMLINE, line) + m.off;
+  b = a + m.len;
+  return true;
+}
+
+void EditorGroup::DiagGutterClick(sptr_t line) {
+  sptr_t a, b;
+  if (!diag::Enabled() || !DiagRange(line, a, b)) return;
+  sci(SCI_GOTOPOS, a);
+  FocusEditor();
+  ShowDiagTip(line, a);
+}
+
+wstring EditorGroup::DiagRemote(const wstring& op, const wstring& arg) {
+  Doc* d = attached_;
+  if (op == L"diag") {  // the marks of the shown document, its squiggles and gutter icons (columns: UTF-16, 1-based)
+    wstring s = Format(L"enabled=%d margin=%d publishMs=%.1f marks=%d\n", diag::Enabled() ? 1 : 0,
+                       (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag), g_diagPublishMs,
+                       d && d->diag ? (int)d->diag->marks.size() : 0);
+    if (!d) return s;
+    auto lc = [&](sptr_t p) {
+      sptr_t l = sci(SCI_LINEFROMPOSITION, p);
+      return Format(L"%d:%d", (int)l + 1, (int)sci(SCI_COUNTCODEUNITS, sci(SCI_POSITIONFROMLINE, l), p) + 1);
+    };
+    if (d->diag) {
+      std::vector<std::pair<sptr_t, wstring>> rows;
+      for (auto& m : d->diag->marks) {
+        diag::Mark c = m;
+        c.line = sci(SCI_MARKERLINEFROMHANDLE, m.handle);
+        if (c.line < 0) continue;
+        DiagSeen(sci, c);
+        sptr_t a = sci(SCI_POSITIONFROMLINE, c.line) + c.off;
+        wstring row = L"mark " + lc(a) + Format(L"+%d ", (int)sci(SCI_COUNTCODEUNITS, a, a + c.len));
+        row += DiagSevName(m.d.sev);
+        row += (m.d.code.empty() ? L"" : L" " + m.d.code) + L": " + m.d.message + L" (" + m.label + L")";
+        rows.push_back({c.line * 100000 + c.off, row});
+      }
+      std::stable_sort(rows.begin(), rows.end(), [](auto& x, auto& y) { return x.first < y.first; });
+      for (auto& r : rows) s += r.second + L"\n";
+    }
+    sptr_t len = sci(SCI_GETLENGTH);
+    for (int sev = 0; sev < 3; sev++) {
+      int ind = kIndDiag + DiagSlot(sev);
+      for (sptr_t p = 0; p < len;) {
+        sptr_t e = sci(SCI_INDICATOREND, ind, p);
+        if (sci(SCI_INDICATORVALUEAT, ind, p))
+          s += Format(L"squiggle %s ", DiagSevName(sev)) + lc(p) + Format(L"+%d\n", (int)sci(SCI_COUNTCODEUNITS, p, e));
+        if (e <= p) break;
+        p = e;
+      }
+    }
+    for (sptr_t l = sci(SCI_MARKERNEXT, 0, kDiagMarkMask); l >= 0; l = sci(SCI_MARKERNEXT, l + 1, kDiagMarkMask)) {
+      int mk = (int)sci(SCI_MARKERGET, l);
+      s += Format(L"gutter %d", (int)l + 1);
+      for (int sev = 0; sev < 3; sev++)
+        if (mk & (1 << (kMkDiag + DiagSlot(sev)))) s += L" " + wstring(DiagSevName(sev));
+      s += L"\n";
+    }
+    return s;
+  }
+  if (op == L"diaghover") {  // diaghover <line> [<col>] | off: the mouse resting on a squiggle (col: UTF-16, 1-based)
+    // or on the gutter icon (no col): the tip shown, or "none"
+    sci(SCI_CALLTIPCANCEL);
+    if (arg == L"off") return L"ok";
+    auto p = Split(arg, L' ');
+    int line = p.size() > 0 ? _wtoi(p[0].c_str()) - 1 : -1, col = p.size() > 1 ? _wtoi(p[1].c_str()) : 0;
+    if (!d || line < 0 || line >= (int)sci(SCI_GETLINECOUNT)) return L"error: diaghover <line> [<col>]";
+    sptr_t ls = sci(SCI_POSITIONFROMLINE, line);
+    sptr_t pos = col > 0 ? sci(SCI_POSITIONRELATIVECODEUNITS, ls, col - 1) : ls;
+    sci(SCI_SCROLLRANGE, pos, pos);
+    UpdateWindow(sci.hwnd);
+    int x, y = (int)sci(SCI_POINTYFROMPOSITION, 0, pos) + (int)sci(SCI_TEXTHEIGHT, line) / 2;
+    if (col > 0)
+      x = (int)(sci(SCI_POINTXFROMPOSITION, 0, pos) + sci(SCI_POINTXFROMPOSITION, 0, sci(SCI_POSITIONAFTER, pos))) / 2;
+    else x = (int)sci(SCI_GETMARGINWIDTHN, blame::kMargin) + (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag) / 2;
+    diagTip_.clear();
+    if (!DiagDwell(x, y)) return L"none";
+    return sci(SCI_CALLTIPACTIVE) ? diagTip_ : L"error: no call tip";
+  }
+  if (op == L"diagclick") {  // diagclick <line>: a click on the gutter icon; the caret then
+    int line = _wtoi(arg.c_str()) - 1;
+    if (!d || line < 0) return L"error: diagclick <line>";
+    DiagGutterClick(line);
+    sptr_t pos = sci(SCI_GETCURRENTPOS), l = sci(SCI_LINEFROMPOSITION, pos);
+    return Format(L"%d:%d", (int)l + 1, (int)sci(SCI_COUNTCODEUNITS, sci(SCI_POSITIONFROMLINE, l), pos) + 1);
+  }
+  return L"error: diag | diaghover <line> [<col>] | diaghover off | diagclick <line>";
+}
+
+void EditorGroup::DocTitleChanged() {
+  Invalidate();
+  if (crumbs) crumbs->DocShown();
 }

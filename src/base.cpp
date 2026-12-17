@@ -254,13 +254,70 @@ void RevealInExplorer(const wstring& path) {
   }
 }
 
+namespace {
+// Lets a deletion through only when the shell is about to recycle it, and notes whether it ended up in the bin.
+class RecycleOnlySink : public IFileOperationProgressSink {
+ public:
+  bool recycled = false;
+  IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (riid == IID_IUnknown || riid == __uuidof(IFileOperationProgressSink)) {
+      *ppv = static_cast<IFileOperationProgressSink*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  IFACEMETHODIMP_(ULONG) AddRef() override { return 2; }  // (on the stack)
+  IFACEMETHODIMP_(ULONG) Release() override { return 1; }
+  IFACEMETHODIMP StartOperations() override { return S_OK; }
+  IFACEMETHODIMP FinishOperations(HRESULT) override { return S_OK; }
+  IFACEMETHODIMP PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+  IFACEMETHODIMP PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+  IFACEMETHODIMP PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+  IFACEMETHODIMP PreDeleteItem(DWORD flags, IShellItem*) override {
+    return flags & TSF_DELETE_RECYCLE_IF_POSSIBLE ? S_OK : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  }
+  IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT hr, IShellItem* inBin) override {
+    recycled = SUCCEEDED(hr) && inBin;
+    return S_OK;
+  }
+  IFACEMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+  IFACEMETHODIMP UpdateProgress(UINT, UINT) override { return S_OK; }
+  IFACEMETHODIMP ResetTimer() override { return S_OK; }
+  IFACEMETHODIMP PauseTimer() override { return S_OK; }
+  IFACEMETHODIMP ResumeTimer() override { return S_OK; }
+};
+}  // namespace
+
+// Into the Recycle Bin, and only there. SHFileOperation (FOF_ALLOWUNDO) silently deletes for good where the volume
+// has no Recycle Bin (network shares, subst drives) or the item is too large for it, and reports success: here the
+// shell's own decision is checked before the deletion (and the deletion cancelled when it would not recycle).
 bool MoveToRecycleBin(const wstring& path) {
-  wstring from = path;
-  from.push_back(0);  // double-null terminated
-  SHFILEOPSTRUCTW op{};
-  op.hwnd = g_mainHwnd;
-  op.wFunc = FO_DELETE;
-  op.pFrom = from.c_str();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-  return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+  HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // (any thread)
+  bool ok = false;
+  {
+    ComPtr<IFileOperation> fo;
+    ComPtr<IShellItem> item;
+    RecycleOnlySink sink;
+    DWORD cookie = 0;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo))) &&
+        SUCCEEDED(fo->SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT |
+                                        FOF_NOERRORUI | FOF_NOCONFIRMMKDIR)) &&
+        SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(fo->Advise(&sink, &cookie))) {
+      if (SUCCEEDED(fo->DeleteItem(item.Get(), nullptr))) fo->PerformOperations();
+      fo->Unadvise(cookie);
+      wstring p = path;  // (a long path: \\?\ for the check)
+      if (p.size() >= 248 && p.compare(0, 4, L"\\\\?\\") != 0)
+        p = p.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + p.substr(2) : L"\\\\?\\" + p;
+      ok = sink.recycled && GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES;
+    }
+  }
+  if (SUCCEEDED(init)) CoUninitialize();
+  return ok;
 }

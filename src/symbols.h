@@ -23,6 +23,9 @@ struct Symbol {
   int col16 = 0;       // UTF-16 column of the name in its line
   int pos = 0;         // byte offset of the name
   int scopeEnd = -1;   // local: byte offset where the name stops being visible (-1 = end of text)
+  // Definitions with a body (types, namespaces, functions, methods): byte offset just past the body's end ('}', or the
+  // last token of an indented block; the end of the text when unterminated). -1 = no body (fields, prototypes, ...).
+  int bodyEnd = -1;
 };
 
 // True for languages that get symbols, semantic colors and go-to-definition.

@@ -4,7 +4,9 @@
 #undef small  // rpcndr.h macro clashes with a libvterm field name
 #include <vterm.h>
 
+#include "files.h"
 #include "proc.h"
+#include "scm.h"
 #include "settings.h"
 #include "chrome.h"
 #include "workbench.h"
@@ -49,6 +51,14 @@ struct TermSession {
   bool exited = false;
   DWORD exitCode = 0;
   string titleBuf;
+  // tasks (TerminalPanel::RunTask)
+  int id = 0;
+  bool task = false;
+  int taskState = 0;      // 1 running, 2 succeeded, 3 failed
+  HANDLE job = nullptr;   // the task's process tree (killed when closed)
+  HANDLE quit = nullptr;  // set when the session is destroyed (cuts the waiter's grace period short)
+  std::function<void(DWORD)> onExit;
+  std::function<void(std::string_view)> tap;  // SetOutputTap
 
   ~TermSession();
   bool Start(int r, int c);
@@ -61,7 +71,7 @@ struct TermSession {
   void Write(const string& s) { Write(s.data(), s.size()); }
   int64_t AbsRows() const { return (int64_t)sb.size() + rows; }
   TCell CellAbs(int64_t a, int col) const;
-  wstring Title() const { return title.empty() ? name : title; }
+  wstring Title() const { return task || title.empty() ? name : title; }
 };
 
 static uint32_t Rgb(const VTermColor& c) { return (c.rgb.red << 16) | (c.rgb.green << 8) | c.rgb.blue; }
@@ -226,7 +236,8 @@ bool TermSession::Start(int r, int c) {
 
   HANDLE inR = nullptr, outW = nullptr;
   if (!CreatePipe(&inR, &inW, nullptr, 0) || !CreatePipe(&outR, &outW, nullptr, 0)) return false;
-  HRESULT hr = CreatePseudoConsole({(SHORT)cols, (SHORT)rows}, inR, outW, 0, &pc);
+  // A task's header is already on the screen: the pseudo console continues below it instead of painting from the top.
+  HRESULT hr = CreatePseudoConsole({(SHORT)cols, (SHORT)rows}, inR, outW, task ? PSEUDOCONSOLE_INHERIT_CURSOR : 0, &pc);
   CloseHandle(inR);
   CloseHandle(outW);
   if (FAILED(hr)) return false;
@@ -242,10 +253,23 @@ bool TermSession::Start(int r, int c) {
   UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pc, sizeof(pc), nullptr, nullptr);
   wstring cmd = shell;
   wstring dir = IsDir(cwd) ? cwd : L"";
-  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                           nullptr, dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
+  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                           EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (task ? CREATE_SUSPENDED : 0), nullptr,
+                           dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
   DeleteProcThreadAttributeList(si.lpAttributeList);
   if (!ok) return false;
+  if (task) {  // the whole process tree in a job that dies with its last handle (kill, tab closed, window closed)
+    job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job && (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) ||
+                !AssignProcessToJobObject(job, pi.hProcess))) {
+      CloseHandle(job);
+      job = nullptr;
+    }
+    ResumeThread(pi.hThread);
+    quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  }
 
   std::weak_ptr<TermShared> weak = shared;
   HANDLE out = outR;
@@ -268,9 +292,11 @@ bool TermSession::Start(int r, int c) {
       });
     }
   });
-  HANDLE proc = pi.hProcess;
-  waiter = std::thread([weak, proc, self] {
+  HANDLE proc = pi.hProcess, quitEv = quit;
+  waiter = std::thread([weak, proc, self, quitEv] {
     WaitForSingleObject(proc, INFINITE);
+    // a task's last output may still be on its way through the pseudo console: give it a moment before the result
+    if (quitEv) WaitForSingleObject(quitEv, 150);
     RunOnUI([weak, self] {
       if (auto sh = weak.lock()) self->panel->OnSessionExit(self);
     });
@@ -284,10 +310,12 @@ void TermSession::Resize(int r, int c) {
   rows = r, cols = c;
   vterm_set_size(vt, rows, cols);
   vterm_screen_flush_damage(screen);
-  if (pc) ResizePseudoConsole(pc, {(SHORT)cols, (SHORT)rows});
+  if (pc && !exited) ResizePseudoConsole(pc, {(SHORT)cols, (SHORT)rows});  // (after the exit it would repaint over the notice)
 }
 
 TermSession::~TermSession() {
+  if (quit) SetEvent(quit);
+  if (job) TerminateJobObject(job, 1);
   // The reader keeps draining output while the pseudo console closes (ClosePseudoConsole can block otherwise).
   if (pc) ClosePseudoConsole(pc);
   if (pi.hProcess && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
@@ -301,6 +329,8 @@ TermSession::~TermSession() {
   if (outR) CloseHandle(outR);
   if (pi.hProcess) CloseHandle(pi.hProcess);
   if (pi.hThread) CloseHandle(pi.hThread);
+  if (job) CloseHandle(job);
+  if (quit) CloseHandle(quit);
   if (vt) vterm_free(vt);
 }
 
@@ -448,7 +478,9 @@ void TerminalPanel::Activate(int i) {
 
 void TerminalPanel::CloseSession(int i) {
   if (i < 0 || i >= (int)sessions_.size()) return;
+  int id = sessions_[i]->id;
   sessions_.erase(sessions_.begin() + i);
+  if (onSessionClosed) onSessionClosed(id);
   if (active_ >= (int)sessions_.size()) active_ = (int)sessions_.size() - 1;
   if (sessions_.empty()) {
     active_ = -1;
@@ -459,6 +491,154 @@ void TerminalPanel::CloseSession(int i) {
 
 void TerminalPanel::KillActive() { CloseSession(active_); }
 
+// ---------------------------------------------------------------- tasks
+int TerminalPanel::IndexOf(int id) const {
+  for (int i = 0; i < (int)sessions_.size(); i++)
+    if (id && sessions_[i]->id == id) return i;
+  return -1;
+}
+
+int TerminalPanel::RunTask(const wstring& cmdline, const wstring& cwd, const wstring& title, const string& header,
+                           std::function<void(DWORD)> onExit, int replaceId) {
+  static int nextId = 1000;
+  wchar_t sys[MAX_PATH];
+  GetSystemDirectoryW(sys, MAX_PATH);
+  // /s: everything after /c, minus the outer quotes, is the command line exactly as written
+  wstring shell = QuoteArg(wstring(sys) + L"\\cmd.exe") + L" /d /s /c \"" + cmdline + L"\"";
+  int cols = std::max(20, (int)((W() - PadX() * 2 - 10) / cellW_));
+  int rows = std::max(5, (int)((H() - HeaderH() - 4) / cellH_));
+  auto t = std::make_unique<TermSession>();
+  t->panel = this;
+  t->shell = shell;
+  t->name = title;
+  t->cwd = cwd;
+  t->task = true;
+  t->taskState = 1;
+  t->id = ++nextId;
+  t->onExit = std::move(onExit);
+  bool ok = t->Start(rows, cols);
+  // The header goes on the screen now: the pseudo console (inherit-cursor) first asks where the cursor is, and that
+  // request is only answered on this thread, later, so the program's output starts below the header.
+  if (ok && !header.empty()) {
+    vterm_input_write(t->vt, header.data(), header.size());
+    vterm_screen_flush_damage(t->screen);
+  }
+  if (!ok) {
+    g_wb->Notify(L"无法启动任务“" + title + L"”: " + LastErrorText(), 2);
+    return 0;
+  }
+  int id = t->id;
+  int at = IndexOf(replaceId);
+  if (at >= 0) {
+    int oldId = sessions_[at]->id;
+    sessions_[at] = std::move(t);  // the old session (and its process tree) goes away here
+    if (onSessionClosed) onSessionClosed(oldId);
+  } else {
+    sessions_.push_back(std::move(t));
+    at = (int)sessions_.size() - 1;
+  }
+  Activate(at);
+  return id;
+}
+
+int TerminalPanel::ActiveId() const {
+  TermSession* s = Active();
+  return s ? s->id : 0;
+}
+
+void TerminalPanel::ShowSession(int id) {
+  int i = IndexOf(id);
+  if (i >= 0) Activate(i);
+}
+
+bool TerminalPanel::KillTask(int id) {
+  int i = IndexOf(id);
+  if (i < 0) return false;
+  TermSession* s = sessions_[i].get();
+  if (s->exited) return false;
+  if (s->job) TerminateJobObject(s->job, 1);
+  else TerminateProcess(s->pi.hProcess, 1);
+  return true;
+}
+
+void TerminalPanel::PrintTo(int id, const string& utf8) {
+  int i = IndexOf(id);
+  if (i < 0) return;
+  TermSession* s = sessions_[i].get();
+  vterm_input_write(s->vt, utf8.data(), utf8.size());
+  vterm_screen_flush_damage(s->screen);
+  if (s == Active()) Invalidate();
+}
+
+void TerminalPanel::SetTaskState(int id, int state) {
+  int i = IndexOf(id);
+  if (i < 0) return;
+  sessions_[i]->taskState = state;
+  Invalidate();
+}
+
+DWORD TerminalPanel::SessionPid(int id) const {
+  int i = IndexOf(id);
+  return i >= 0 ? sessions_[i]->pi.dwProcessId : 0;
+}
+
+static wstring RowText(const TermSession* s, int64_t row) {
+  wstring line;
+  for (int c = 0; c < s->cols; c++) {
+    TCell cell = s->CellAbs(row, c);
+    uint32_t ch = cell.ch ? cell.ch : ' ';
+    if (ch > 0xFFFF) {
+      line += (wchar_t)(0xD800 + ((ch - 0x10000) >> 10));
+      line += (wchar_t)(0xDC00 + ((ch - 0x10000) & 0x3FF));
+    } else line += (wchar_t)ch;
+    if (cell.width > 1) c += cell.width - 1;
+  }
+  while (!line.empty() && line.back() == L' ') line.pop_back();
+  return line;
+}
+
+void TerminalPanel::SetOutputTap(int id, std::function<void(std::string_view)> fn) {
+  int i = IndexOf(id);
+  if (i >= 0) sessions_[i]->tap = std::move(fn);
+}
+
+wstring TerminalPanel::SessionText(int id, int maxLines) const {
+  int i = IndexOf(id);
+  if (i < 0) return {};
+  const TermSession* s = sessions_[i].get();
+  int64_t total = s->AbsRows();
+  std::vector<wstring> lines;
+  for (int64_t r = std::max<int64_t>(0, total - maxLines); r < total; r++) lines.push_back(RowText(s, r));
+  while (!lines.empty() && lines.back().empty()) lines.pop_back();
+  wstring out;
+  for (auto& l : lines) out += l + L"\n";
+  return out;
+}
+
+bool TerminalPanel::FindVisible(int id, const wstring& needle, float& x, float& y) {
+  int i = IndexOf(id);
+  if (i < 0 || needle.empty()) return false;
+  TermSession* s = sessions_[i].get();
+  int64_t first = (int64_t)s->sb.size() - s->scrollOff;
+  for (int r = 0; r < s->rows; r++) {
+    // column of each character (wide characters take two cells)
+    wstring line;
+    std::vector<int> colOf;
+    for (int c = 0; c < s->cols; c++) {
+      TCell cell = s->CellAbs(first + r, c);
+      line += cell.ch && cell.ch <= 0xFFFF ? (wchar_t)cell.ch : L' ';
+      colOf.push_back(c);
+      if (cell.width > 1) c += cell.width - 1;
+    }
+    size_t at = line.find(needle);
+    if (at == wstring::npos) continue;
+    x = PadX() + (colOf[at] + 0.5f) * cellW_;
+    y = HeaderH() + 2 + (r + 0.5f) * cellH_;
+    return true;
+  }
+  return false;
+}
+
 void TerminalPanel::OnSessionOutput(TermSession* s) {
   string data;
   {
@@ -467,14 +647,22 @@ void TerminalPanel::OnSessionOutput(TermSession* s) {
     s->shared->posted = false;
   }
   if (data.empty()) return;
+  if (s->tap) s->tap(data);
   vterm_input_write(s->vt, data.data(), data.size());
   vterm_screen_flush_damage(s->screen);
   if (s == Active()) Invalidate();
 }
 
 void TerminalPanel::OnSessionExit(TermSession* s) {
+  OnSessionOutput(s);  // what the process printed comes before the notice
   s->exited = true;
   GetExitCodeProcess(s->pi.hProcess, &s->exitCode);
+  if (s->onExit) {  // a task prints its own result
+    auto fn = std::move(s->onExit);
+    s->onExit = nullptr;
+    fn(s->exitCode);  // (may close the session)
+    return;
+  }
   string msg = "\r\n\x1b[90m[进程已退出，代码 " + std::to_string((int)s->exitCode) + "。按任意键关闭]\x1b[0m";
   vterm_input_write(s->vt, msg.data(), msg.size());
   vterm_screen_flush_damage(s->screen);
@@ -506,6 +694,11 @@ void TerminalPanel::Clear() {
 }
 
 // ---------------------------------------------------------------- painting
+wstring TerminalPanel::TabText(int i) const {
+  const TermSession* s = sessions_[i].get();
+  return s->Title() + (s->exited && !s->task ? L" (已退出)" : L"");  // (a task's icon says how it ended)
+}
+
 int TerminalPanel::HitButton(float x, float y) const {
   if (y < 5 || y > 30) return -1;
   for (int i = 0; i < 5; i++) {
@@ -519,7 +712,7 @@ int TerminalPanel::HitTab(float x, float y, bool* close) const {
   if (y >= HeaderH()) return -1;
   float tx = 70;
   for (int i = 0; i < (int)sessions_.size(); i++) {
-    float tw = std::min(180.f, gfx::TextWidth(sessions_[i]->Title(), gfx::Fmt(gfx::Role::UISmall)) + 48);
+    float tw = std::min(180.f, gfx::TextWidth(TabText(i), gfx::Fmt(gfx::Role::UISmall)) + 48);
     if (x >= tx && x < tx + tw) {
       if (close) *close = x >= tx + tw - 22;
       return i;
@@ -539,13 +732,17 @@ void TerminalPanel::Paint(Canvas& c) {
   c.Fill(16, HeaderH() - 8, gfx::TextWidth(L"终端", gfx::Fmt(gfx::Role::UISmall)), 1, t.accent);
   float tx = 70;
   for (int i = 0; i < (int)sessions_.size(); i++) {
-    wstring title = sessions_[i]->Title();
-    if (sessions_[i]->exited) title += L" (已退出)";
-    float tw = std::min(180.f, gfx::TextWidth(sessions_[i]->Title(), gfx::Fmt(gfx::Role::UISmall)) + 48);
+    wstring title = TabText(i);
+    float tw = std::min(180.f, gfx::TextWidth(title, gfx::Fmt(gfx::Role::UISmall)) + 48);
     bool act = i == active_;
     if (act) c.FillRound(tx, 6, tw, 23, 3, t.selectedInactive);
     else if (i == hoverTab_) c.FillRound(tx, 6, tw, 23, 3, t.hover);
-    c.Icon(ic::Terminal, tx + 12, 17.5f, act ? t.fg : t.fgMuted, gfx::Role::IconSmall);
+    switch (sessions_[i]->taskState) {  // a task's tab shows how it is doing
+      case 1: c.Icon(ic::Sync, tx + 12, 17.5f, act ? t.fg : t.fgMuted, gfx::Role::IconSmall); break;
+      case 2: c.Icon(ic::Check, tx + 12, 17.5f, t.gitAdded, gfx::Role::IconSmall); break;
+      case 3: c.Icon(ic::Error, tx + 12, 17.5f, t.gitDeleted, gfx::Role::IconSmall); break;
+      default: c.Icon(ic::Terminal, tx + 12, 17.5f, act ? t.fg : t.fgMuted, gfx::Role::IconSmall);
+    }
     c.Text(title, tx + 24, 6, tw - 46, 23, act ? t.fg : t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
     if (act || i == hoverTab_) {
       if (i == hoverTab_ && hoverTabClose_) c.FillRound(tx + tw - 21, 9, 17, 17, 3, t.hover);
@@ -652,6 +849,10 @@ void TerminalPanel::Paint(Canvas& c) {
     } else if (s->cursorShape == VTERM_PROP_CURSORSHAPE_UNDERLINE) c.Fill(x, y + cellH_ - 2, cellW_, 2, cc);
     else c.Fill(x, y, 2, cellH_, cc);
   }
+  if (hoverLink_.row >= firstAbs && hoverLink_.row < firstAbs + s->rows) {
+    float y = top + 2 + (float)(hoverLink_.row - firstAbs) * cellH_;
+    c.Fill(PadX() + hoverLink_.c0 * cellW_, y + cellH_ - 2, (hoverLink_.c1 - hoverLink_.c0) * cellW_, 1, t.link);
+  }
   c.PopClip();
   // scrollbar
   vbar_.total = (double)s->AbsRows();
@@ -670,12 +871,169 @@ void TerminalPanel::CellAt(float x, float y, int64_t& row, int& col) const {
   row = (int64_t)s->sb.size() - s->scrollOff + r;
 }
 
+bool ResolveOutputPath(wstring p, const std::vector<wstring>& bases, const std::vector<wstring>* index,
+                       const wstring& root, wstring& out) {
+  std::replace(p.begin(), p.end(), L'/', L'\\');
+  while (IStarts(p, L".\\")) p.erase(0, 2);
+  if (p.empty()) return false;
+  if ((p.size() > 2 && p[1] == L':') || IStarts(p, L"\\\\")) {
+    out = p;
+    return IsFile(p);
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    for (auto& b : bases) {
+      out = PathJoin(b, p);
+      if (IsFile(out)) return true;
+    }
+    if (!IStarts(p, L"a\\") && !IStarts(p, L"b\\")) break;
+    p.erase(0, 2);
+  }
+  if (!index || root.empty()) return false;
+  wstring lp = Lower(p), tail = L"\\" + lp;
+  int found = 0;
+  for (auto& rel : *index) {
+    if (rel.size() < lp.size()) continue;
+    wstring lr = Lower(rel);
+    if (lr == lp || (lr.size() > tail.size() && lr.compare(lr.size() - tail.size(), tail.size(), tail) == 0)) {
+      if (++found > 1) return false;
+      out = PathJoin(root, rel);
+    }
+  }
+  return found == 1;
+}
+
+std::vector<wstring> OutputPathBases(const wstring& cwd) {
+  std::vector<wstring> bases;
+  if (!cwd.empty()) bases.push_back(cwd);
+  if (!g_wb->root.empty()) bases.push_back(g_wb->root);
+  for (auto& st : git::Repos())
+    if (st->repo) bases.push_back(st->top);
+  return bases;
+}
+
+// Resolves a path printed by a program: absolute, relative to the session's directory, the workspace or a
+// repository (also with git's a/ b/ prefixes), or the single workspace file ending with it.
+static bool ResolveTermPath(const wstring& p, const wstring& cwd, wstring& out) {
+  auto index = fileindex::Get();
+  return ResolveOutputPath(p, OutputPathBases(cwd), index.get(), g_wb->root, out);
+}
+
+bool TerminalPanel::LinkAt(float x, float y, Link& out) const {
+  TermSession* s = Active();
+  if (!s || y < HeaderH() + 2) return false;
+  int r = (int)std::floor((y - HeaderH() - 2) / cellH_), col = (int)std::floor((x - PadX()) / cellW_);
+  if (r < 0 || r >= s->rows || col < 0 || col >= s->cols) return false;
+  int64_t row = (int64_t)s->sb.size() - s->scrollOff + r;
+  if (hoverLink_.row == row && col >= hoverLink_.c0 && col < hoverLink_.c1) {
+    out = hoverLink_;
+    return true;
+  }
+  // the row as text, with the cell of every character
+  wstring text;
+  std::vector<int> cells;
+  for (int c = 0; c < s->cols; c++) {
+    TCell cell = s->CellAbs(row, c);
+    uint32_t ch = cell.ch ? cell.ch : ' ';
+    if (ch > 0xFFFF) {
+      text += (wchar_t)(0xD800 + ((ch - 0x10000) >> 10));
+      text += (wchar_t)(0xDC00 + ((ch - 0x10000) & 0x3FF));
+      cells.push_back(c);
+    } else text += (wchar_t)ch;
+    cells.push_back(c);
+    if (cell.width > 1) c += cell.width - 1;
+  }
+  int n = (int)text.size(), i = -1;
+  for (int k = 0; k < n && cells[k] <= col; k++) i = k;
+  auto stop = [](wchar_t ch) { return ch <= 0x20 || wcschr(L"\"'<>|`*=", ch) || (ch >= 0x2500 && ch < 0x2600); };
+  if (i < 0 || stop(text[i])) return false;
+  int a = i, e = i + 1;
+  while (a > 0 && !stop(text[a - 1])) a--;
+  while (e < n && !stop(text[e])) e++;
+  // surrounding punctuation: "(src/a.c:3)," -> "src/a.c:3"
+  auto count = [&](wchar_t ch) { return std::count(text.begin() + a, text.begin() + e, ch); };
+  for (bool again = true; again && e > a;) {
+    again = false;
+    wchar_t first = text[a], last = text[e - 1];
+    if (wcschr(L".,;:!?", last)) e--, again = true;
+    else if (wcschr(L"([{", first)) a++, again = true;
+    else if ((last == L')' && count(L'(') < count(L')')) || (last == L']' && count(L'[') < count(L']')) || last == L'}')
+      e--, again = true;
+  }
+  if (e - a < 3 || i < a || i >= e) return false;
+  wstring tok = text.substr(a, e - a);
+  Link l;
+  l.row = row;
+  l.c0 = cells[a];
+  l.c1 = e < n ? cells[e] : s->cols;
+  if (IStarts(tok, L"http://") || IStarts(tok, L"https://")) {
+    l.url = true;
+    l.target = tok;
+    out = l;
+    return true;
+  }
+  if (tok.find_first_of(L"./\\") == wstring::npos) return false;
+  // position suffixes: file:12:5, file:12, file(12,5), file(12), file#L12
+  wstring path = tok;
+  auto digits = [](const wstring& v) { return !v.empty() && v.find_first_not_of(L"0123456789") == wstring::npos; };
+  size_t hash = path.find(L"#L");
+  if (hash != wstring::npos) {
+    l.line = _wtoi(path.c_str() + hash + 2);
+    path.resize(hash);
+  } else if (path.back() == L')' && path.rfind(L'(') != wstring::npos) {
+    size_t open = path.rfind(L'(');
+    auto nums = Split(path.substr(open + 1, path.size() - open - 2), L',');
+    if (!nums.empty() && nums.size() <= 2 && digits(nums[0]) && (nums.size() == 1 || digits(nums[1]))) {
+      l.line = _wtoi(nums[0].c_str());
+      if (nums.size() == 2) l.col = _wtoi(nums[1].c_str());
+      path.resize(open);
+    }
+  } else {
+    int nums[2], cnt = 0;
+    while (cnt < 2) {
+      size_t colon = path.rfind(L':');
+      if (colon == wstring::npos || colon < 2 || !digits(path.substr(colon + 1))) break;
+      nums[cnt++] = _wtoi(path.c_str() + colon + 1);
+      path.resize(colon);
+    }
+    if (cnt == 1) l.line = nums[0];
+    else if (cnt == 2) l.line = nums[1], l.col = nums[0];
+  }
+  if (!ResolveTermPath(path, s->cwd, l.target)) return false;
+  out = l;
+  return true;
+}
+
+bool TerminalPanel::OpenLinkAt(float x, float y) {
+  Link l;
+  if (!LinkAt(x, y, l)) return false;
+  hoverLink_ = Link{};
+  OpenLink(l);
+  return true;
+}
+
+void TerminalPanel::OpenLink(const Link& l) {
+  if (l.url) OpenUrl(l.target);
+  else g_wb->OpenFile(l.target, l.line > 0 ? l.line : -1, l.col > 0 ? l.col : -1);
+}
+
 HCURSOR TerminalPanel::CursorAt(float x, float y) {
+  if (hoverLink_.row >= 0 && (GetKeyState(VK_CONTROL) & 0x8000)) return LoadCursor(nullptr, IDC_HAND);
   return LoadCursor(nullptr, y > HeaderH() && Active() && !vbar_.Hit(x, y) ? IDC_IBEAM : IDC_ARROW);
 }
 
-void TerminalPanel::MouseMove(float x, float y, unsigned) {
+void TerminalPanel::MouseMove(float x, float y, unsigned mods) {
   TermSession* s = Active();
+  {
+    Link l;
+    bool on = (mods & MOD_CTRL_) && !selecting_ && !vbar_.dragging && LinkAt(x, y, l);
+    if (!on) l = Link{};
+    if (l.row != hoverLink_.row || l.c0 != hoverLink_.c0 || l.c1 != hoverLink_.c1) {
+      hoverLink_ = l;
+      Invalidate();
+      if (on) ShowTip(hwnd, l.url ? l.target : l.target + (l.line > 0 ? Format(L":%d", l.line) : L""));
+      else HideTip();
+    }
+  }
   if (vbar_.dragging && s) {
     if (vbar_.Move(x, y)) {
       s->scrollOff = std::clamp<int64_t>((int64_t)s->sb.size() - (int64_t)vbar_.pos, 0, s->sb.size());
@@ -705,6 +1063,7 @@ void TerminalPanel::MouseMove(float x, float y, unsigned) {
 
 void TerminalPanel::MouseLeave() {
   hoverTab_ = hoverBtn_ = -1;
+  hoverLink_ = Link{};
   HideTip();
   Invalidate();
 }
@@ -750,6 +1109,7 @@ void TerminalPanel::MouseDown(float x, float y, int b, unsigned mods, bool dbl) 
     return;
   }
   if (b != 0) return;
+  if ((mods & MOD_CTRL_) && OpenLinkAt(x, y)) return;
   int64_t row;
   int col;
   CellAt(x, y, row, col);
@@ -830,10 +1190,14 @@ void TerminalPanel::Copy() {
 }
 
 void TerminalPanel::Paste() {
+  PasteText(GetClipboardText(hwnd));
+}
+
+void TerminalPanel::PasteText(const wstring& text) {
+  if (text.empty()) return;
+  if (!Active()) NewSession();
   TermSession* s = Active();
   if (!s) return;
-  wstring text = GetClipboardText(hwnd);
-  if (text.empty()) return;
   // normalize newlines to CR, as typed
   wstring norm;
   for (size_t i = 0; i < text.size(); i++) {
@@ -849,11 +1213,29 @@ void TerminalPanel::Paste() {
 bool TerminalPanel::KeyDown(UINT vk, unsigned mods) {
   TermSession* s = Active();
   if (!s) return false;
+  bool ctrl = mods & MOD_CTRL_, shift = mods & MOD_SHIFT_, alt = mods & MOD_ALT_;
   if (s->exited) {
-    if (vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU) CloseSession(active_);
+    // any key closes the tab, except the ones that read what is left in it: modifiers, copying, scrolling
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) return true;
+    if ((ctrl && (vk == 'C' || vk == VK_INSERT)) || (ctrl && shift && vk == 'C')) {
+      Copy();
+      s->hasSel = false;
+      Invalidate();
+      return true;
+    }
+    if (shift && (vk == VK_PRIOR || vk == VK_NEXT)) {
+      s->scrollOff = std::clamp<int64_t>(s->scrollOff + (vk == VK_PRIOR ? s->rows - 1 : -(s->rows - 1)), 0, s->sb.size());
+      Invalidate();
+      return true;
+    }
+    if (ctrl && shift && (vk == VK_HOME || vk == VK_END)) {
+      s->scrollOff = vk == VK_HOME ? (int64_t)s->sb.size() : 0;
+      Invalidate();
+      return true;
+    }
+    CloseSession(active_);
     return true;
   }
-  bool ctrl = mods & MOD_CTRL_, shift = mods & MOD_SHIFT_, alt = mods & MOD_ALT_;
   // clipboard
   if ((ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT) || (ctrl && !shift && vk == 'C' && s->hasSel)) {
     Copy();

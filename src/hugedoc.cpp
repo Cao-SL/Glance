@@ -20,7 +20,60 @@ HugeDoc::~HugeDoc() {
   Unmap();
 }
 
-bool HugeDoc::Map(const wstring& p, wstring* err) {
+std::shared_ptr<HugeDoc> HugeDoc::Grown(wstring* err) const {
+  if (!indexed_) return nullptr;
+  auto d = std::shared_ptr<HugeDoc>(new HugeDoc());
+  d->path = path;
+  if (!d->Map(path, err, false)) return nullptr;
+  d->fmt = fmt;
+  d->bom_ = bom_;
+  d->unit_ = unit_;
+  // resume at the last checkpoint that is a line start in the grown file too: one before the old end (a line cut by
+  // the old end of the file may go on in the appended bytes)
+  uint64_t line = 0, pos = bom_;
+  {
+    std::lock_guard l(mu_);
+    size_t k = checkpoints_.size() - 1;
+    while (k > 0 && checkpoints_[k] >= size_) k--;
+    d->checkpoints_.assign(checkpoints_.begin(), checkpoints_.begin() + k + 1);
+    line = (uint64_t)k * kCheckpointEvery;
+    pos = checkpoints_[k];
+  }
+  if (pos > d->size_) {  // (shrank: the caller should have opened it anew)
+    line = 0;
+    pos = d->bom_;
+    d->checkpoints_.assign(1, pos);
+  }
+  d->StartIndexAt(line, pos);
+  return d;
+}
+
+void HugeDoc::ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t, std::string_view)>& fn) const {
+  if (!data_) return;
+  uint64_t pos = OrigLineStart(fromLine), line = fromLine;
+  bool endedWithEol = false;
+  auto unitAt = [&](uint64_t p) -> wchar_t {
+    unsigned char x = data_[p], y = data_[p + 1];
+    return fmt.enc == Enc::UTF16LE ? (wchar_t)(x | (y << 8)) : (wchar_t)((x << 8) | y);
+  };
+  while (pos < size_) {
+    uint64_t next = NextLineStart(pos), b = next;
+    if (unit_ == 1) {
+      if (b > pos && data_[b - 1] == '\n') b--;
+      if (b > pos && data_[b - 1] == '\r') b--;
+    } else {
+      if (b >= pos + 2 && unitAt(b - 2) == L'\n') b -= 2;
+      if (b >= pos + 2 && unitAt(b - 2) == L'\r') b -= 2;
+    }
+    endedWithEol = b < next;
+    if (!fn(line, std::string_view(data_ + pos, (size_t)(b - pos)))) return;
+    pos = next;
+    line++;
+  }
+  if (size_ <= bom_ || endedWithEol) fn(line, std::string_view());  // the trailing empty line
+}
+
+bool HugeDoc::Map(const wstring& p, wstring* err, bool detect) {
   file_ = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file_ == INVALID_HANDLE_VALUE) {
@@ -46,6 +99,7 @@ bool HugeDoc::Map(const wstring& p, wstring* err) {
       return false;
     }
   }
+  if (!detect) return true;
   fmt = DetectFormat(data_, (size_t)std::min<uint64_t>(size_, 1 << 16), true);
   DetectBom(data_, (size_t)std::min<uint64_t>(size_, 4), &bom_);
   if (fmt.enc == Enc::UTF8) bom_ = 0;
@@ -103,8 +157,12 @@ void HugeDoc::StartIndex() {
     checkpoints_.clear();
     checkpoints_.push_back(bom_);
   }
-  origLines_ = 0;
-  indexedBytes_ = 0;
+  StartIndexAt(0, bom_);
+}
+
+void HugeDoc::StartIndexAt(uint64_t fromLine, uint64_t fromPos) {
+  origLines_ = fromLine;
+  indexedBytes_ = fromPos;
   indexed_ = false;
   stop_ = false;
   pieces_.clear();
@@ -115,17 +173,16 @@ void HugeDoc::StartIndex() {
   dirty_ = false;
   int gen = ++gen_;
   if (indexer_.joinable()) indexer_.join();
-  indexer_ = std::thread([this, gen] { IndexProc(gen); });
+  indexer_ = std::thread([this, gen, fromLine, fromPos] { IndexProc(gen, fromLine, fromPos); });
 }
 
-void HugeDoc::IndexProc(int gen) {
-  uint64_t pos = bom_, line = 0;
+void HugeDoc::IndexProc(int gen, uint64_t line, uint64_t pos) {
   std::vector<uint64_t> batch;
   uint64_t lastPublish = NowMs();
   bool endedWithEol = false;
   // Pages read while indexing are dropped from the working set as we go (they stay in the OS file cache),
   // so a multi-GB scan doesn't show up as multi-GB of memory use.
-  uint64_t trimmed = 0;
+  uint64_t trimmed = pos;
   auto trim = [&](uint64_t upTo) {
     if (upTo > trimmed + (1u << 20)) VirtualUnlock((LPVOID)(data_ + trimmed), (SIZE_T)(upTo - trimmed));
     trimmed = upTo;

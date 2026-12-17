@@ -7,6 +7,14 @@ class HugeDoc {
  public:
   static std::shared_ptr<HugeDoc> Open(const wstring& path, wstring* err);
   ~HugeDoc();
+  // The same file mapped again after it grew by appends (follow mode, logview.h; the caller checked the bytes it
+  // had did not change): a new document with this one's encoding whose index resumes from this one's last
+  // checkpoint, so only the appended part is scanned. Needs Indexed(); null when the file cannot be mapped.
+  std::shared_ptr<HugeDoc> Grown(wstring* err) const;
+  // Calls fn(line, bytes) for the lines of the file from `fromLine` on, in order (bytes: the line without its end,
+  // in fmt's encoding); stops when fn returns false. The lines are the ones shown while there are no edits. Safe on
+  // a worker thread: reads the mapping only (keep a reference to the document meanwhile).
+  void ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t line, std::string_view bytes)>& fn) const;
 
   wstring path;
   TextFormat fmt;
@@ -71,10 +79,12 @@ class HugeDoc {
   uint64_t lastEditLine_ = UINT64_MAX, lastEditTime_ = 0;
   bool dirty_ = false;
 
-  bool Map(const wstring& p, wstring* err);
+  bool Map(const wstring& p, wstring* err, bool detect = true);  // detect: the encoding from the first bytes
   void Unmap();
   void StartIndex();
-  void IndexProc(int gen);
+  // indexes from line `fromLine`, which starts at byte `fromPos` (checkpoints_ holds those before it)
+  void StartIndexAt(uint64_t fromLine, uint64_t fromPos);
+  void IndexProc(int gen, uint64_t line, uint64_t pos);
   uint64_t NextLineStart(uint64_t pos) const;  // start of the following line (soft-breaks long lines)
   uint64_t OrigLineStart(uint64_t line) const;
   void OrigLineRange(uint64_t line, uint64_t& a, uint64_t& b, uint64_t& next) const;  // b excludes EOL

@@ -22,11 +22,6 @@ static uint64_t Hash(std::string_view s) {
   return h;
 }
 
-// One hunk of the edit script: base lines [a0, a1) replaced by new lines [b0, b1).
-struct Hunk {
-  int a0, a1, b0, b1;
-};
-
 // Myers' O(ND) algorithm on hashed lines; returns false when more than maxD edits are needed.
 static bool Myers(const std::vector<uint64_t>& A, const std::vector<uint64_t>& B, int maxD, std::vector<Hunk>& hunks) {
   int N = (int)A.size(), M = (int)B.size();
@@ -87,9 +82,7 @@ static bool Myers(const std::vector<uint64_t>& A, const std::vector<uint64_t>& B
   return true;
 }
 
-Result Diff(const std::vector<std::string_view>& base, const std::vector<std::string_view>& cur, int maxEdits) {
-  Result r;
-  r.lines.assign(cur.size(), Mark::None);
+std::vector<Hunk> Hunks(const std::vector<std::string_view>& base, const std::vector<std::string_view>& cur, int maxEdits) {
   int n = (int)base.size(), m = (int)cur.size();
   int pre = 0;
   while (pre < n && pre < m && base[pre] == cur[pre]) pre++;
@@ -98,11 +91,18 @@ Result Diff(const std::vector<std::string_view>& base, const std::vector<std::st
   std::vector<uint64_t> A, B;
   for (int i = pre; i < n - suf; i++) A.push_back(Hash(base[i]));
   for (int i = pre; i < m - suf; i++) B.push_back(Hash(cur[i]));
-  if (A.empty() && B.empty()) return r;
   std::vector<Hunk> hunks;
+  if (A.empty() && B.empty()) return hunks;
   if (!Myers(A, B, maxEdits, hunks)) hunks = {Hunk{0, (int)A.size(), 0, (int)B.size()}};
-  for (auto& h : hunks) {
-    int b0 = h.b0 + pre, b1 = h.b1 + pre;
+  for (auto& h : hunks) h.a0 += pre, h.a1 += pre, h.b0 += pre, h.b1 += pre;
+  return hunks;
+}
+
+Result Diff(const std::vector<std::string_view>& base, const std::vector<std::string_view>& cur, int maxEdits) {
+  Result r;
+  r.lines.assign(cur.size(), Mark::None);
+  for (auto& h : Hunks(base, cur, maxEdits)) {
+    int b0 = h.b0, b1 = h.b1;
     if (h.a1 == h.a0) {
       for (int i = b0; i < b1; i++) r.lines[i] = Mark::Added;
     } else if (h.b1 == h.b0) {

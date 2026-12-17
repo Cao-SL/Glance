@@ -17,9 +17,14 @@ bool IsValidUtf8(const char* p, size_t n, bool allowTruncatedTail = false);
 Enc DetectBom(const char* p, size_t n, size_t* bomLen);
 // Detect encoding from a sample (BOM -> UTF-8 validation -> ANSI code page).
 TextFormat DetectFormat(const char* p, size_t n, bool sampleIsPrefix);
+// The code page of text that is not UTF-8: the system's (`acp`, 0 = this machine's) unless the bytes are plainly
+// GBK / GB18030, Big5 or Shift-JIS text, or cannot be the system's double-byte encoding at all (then Windows-1252).
+UINT GuessCodePage(const char* p, size_t n, bool sampleIsPrefix, UINT acp = 0);
 int DetectEol(const char* p, size_t n);  // on UTF-8/ANSI bytes; defaults to CRLF
 // Converts raw file bytes to UTF-8 (BOM stripped).
 string ToUtf8(const char* p, size_t n, const TextFormat& f);
+// Decodes the bytes of a whole text file to UTF-8, detecting its encoding; false when they look binary.
+bool DecodeText(const string& bytes, string& utf8);
 // Converts UTF-8 text to bytes in the given format (BOM added if needed).
 string FromUtf8(std::string_view s, const TextFormat& f);
 

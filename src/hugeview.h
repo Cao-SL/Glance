@@ -7,6 +7,7 @@ class HugeView : public Pane {
  public:
   std::function<void()> onState;  // caret/selection/dirty changed
   std::function<void()> onFocus;
+  ~HugeView() override;  // (leaves the list of views that a document's progress repaints)
   void SetDoc(std::shared_ptr<HugeDoc> d);
   std::shared_ptr<HugeDoc> GetDoc() const { return doc_; }
   void GotoLine(uint64_t line, uint32_t col = 0);  // 0-based
@@ -29,6 +30,10 @@ class HugeView : public Pane {
   void SaveView(uint64_t& top, uint64_t& line, uint32_t& col) const {
     top = top_, line = caretLine_, col = caretCol_;
   }
+  // follow mode (logview.h): the caret on the last line (no selection) and that line in view / put there
+  bool AtEnd() const;
+  void ShowEnd();
+  void SetView(uint64_t top, uint64_t line, uint32_t col);  // as SaveView gave it (clamped)
 
  protected:
   void Paint(Canvas& c) override;

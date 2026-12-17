@@ -11,10 +11,14 @@ class QuickPick;
 class ExplorerView;
 class SearchView;
 class ScmView;
+class ReviewView;
+class OutlineView;
+class FolderCompareView;
 class TerminalPanel;
 class FsWatcher;
 
-enum class SideView { Explorer = 0, Search = 1, Scm = 2 };
+// FolderCompare: an activity bar item only while a folder comparison exists (foldercmp.h)
+enum class SideView { Explorer = 0, Search = 1, Scm = 2, Review = 3, Outline = 4, FolderCompare = 5 };
 
 class Workbench {
  public:
@@ -28,10 +32,13 @@ class Workbench {
   void Restore(const std::vector<wstring>& args);  // session or command-line files
   bool HandleKey(MSG& m);                         // global keybindings; true if consumed
   void HandleArgs(const std::vector<wstring>& args, const wstring& cwd);
+  // "file", "file:line" or a folder given on the command line, as a full path. False: not a path (an option).
+  static bool ParsePathArg(const wstring& arg, const wstring& cwd, wstring& path, int& line);
 
   // workspace
   void OpenFolder(const wstring& dir, bool restoreSession = true);
-  void OpenFolderDialog();
+  void OpenFolderDialog(bool newWindow = false);
+  void NewWindow(const wstring& folder = L"");  // another window (its own process); empty: no folder
   void OpenFileDialog();
   void CloseFolder();
 
@@ -39,6 +46,29 @@ class Workbench {
   Doc* OpenFile(const wstring& path, int line = -1, int col = -1, int group = -1, bool focus = true);
   void NewFile();
   void OpenDiff(const wstring& path, bool staged);
+  void OpenReviewDiff(const wstring& path);  // changes since the review checkpoint
+  // Side-by-side comparison of two texts (UTF-8). `key` identifies the comparison: opening it again updates
+  // the existing tab. `path` is the file the right side belongs to ("" when none).
+  DocPtr OpenCompare(const wstring& title, const string& left, const string& right, const wstring& leftLabel,
+                     const wstring& rightLabel, const wstring& key, const wstring& path = L"", bool focus = true,
+                     bool preview = false);
+  void CompareFiles(const wstring& leftPath, const wstring& rightPath);
+  bool BackgroundWorkBlocks(const wchar_t* what);  // a file operation / replace is running: says so, true
+  void RefreshBufferCompares();  // comparisons against an unsaved buffer follow its edits (timer)
+  void WatchBufferCompares();    // starts that timer (a comparison with a diffSource was opened)
+  bool GitSides(const wstring& path, bool staged, string& left, string& right);
+  void CompareWithClipboard();  // the active file, or its selection, against the clipboard text
+  // unsaved changes of the active file (or d) against the file on disk; conflict: asked from a save over a file
+  // another program changed (d need not have unsaved changes)
+  void CompareWithSaved(Doc* d = nullptr, bool conflict = false);
+  void CompareWithFile();       // pick a workspace file to compare the active file with
+  void FileHistory(bool compare);  // the commits (and, to compare, the branches and tags) holding the active file
+  // `names`: the paths to look for in `rev`, in order (the current one, then older names of the file)
+  void CompareWithRevisionOf(const wstring& path, const wstring& top, const wstring& rev, std::vector<wstring> names,
+                             const wstring& label);
+  void CopyAsMarkdown();        // selection (or file) as a fenced code block headed by path:lines
+  // Re-reads open comparisons whose sources changed: a file (path), or the git state (path == nullptr).
+  void RefreshCompares(const wstring* path);
   void OpenPreview(DocPtr src, bool beside = true);
   void OpenVirtual(const wstring& title, const string& utf8, const wchar_t* langId, const wstring& tip = L"");
   DocPtr FindDoc(const wstring& path) const;
@@ -71,7 +101,7 @@ class Workbench {
   SideView CurrentSideView() const { return side_; }
   bool SidebarVisible() const { return sidebarOn_; }
   void ToggleSidebar();
-  void ShowPanel(bool on, bool focus = true);
+  void ShowPanel(bool on, bool focus = true, bool newShell = true);  // newShell: open a shell if the panel has no terminal
   bool PanelVisible() const { return panelOn_; }
   void TogglePanel();
   void ToggleMaximizePanel();
@@ -88,6 +118,10 @@ class Workbench {
   bool TerminalFocused() const;
   void RunInTerminal(const wstring& cmd);
   void NewTerminal(const wstring& cwd = L"");
+  // references to files/lines, to paste into a chat or a command-line tool in the terminal
+  wstring FileReference(const wstring& path, int firstLine = 0, int lastLine = 0) const;  // "@src/a.c#L10-20"
+  wstring FileReferenceForEditor() const;  // the active file, with the selected lines if any
+  void SendToTerminal(const wstring& text);  // typed into the active terminal, not submitted
   void SaveSession();
   void RefreshGit();      // debounced status refresh
   void OnFsChanged(const std::vector<wstring>& paths);
@@ -97,11 +131,21 @@ class Workbench {
   ExplorerView* explorer = nullptr;
   SearchView* search = nullptr;
   ScmView* scm = nullptr;
+  ReviewView* reviewView = nullptr;
+  OutlineView* outline = nullptr;
+  FolderCompareView* folderCmp = nullptr;
   TerminalPanel* terminal = nullptr;
   StatusBar* status = nullptr;
   ActivityBar* activity = nullptr;
   int editorZoom = 0;
   bool restoring = false;
+
+  // Unsaved changes are written to <settings>\backups\<workspace>\<session> every few seconds and brought
+  // back the next time the workspace opens after a crash, a kill or a Windows shutdown. A session that
+  // saved or discarded its changes on purpose leaves nothing behind.
+  void BackupUnsaved();
+  void BackupClear();
+  void BackupAdopt();  // restore what dead sessions of this workspace left behind
 
   float sidebarW = 260, panelH = 260;  // DIPs
 
@@ -110,6 +154,26 @@ class Workbench {
  private:
   std::vector<DocPtr> docs_;
   std::vector<std::unique_ptr<EditorGroup>> groups_;
+  struct BackupEntry {
+    uint64_t hash = 0;
+    int id = 0;
+  };
+  struct BackupRestore {
+    std::weak_ptr<Doc> doc;
+    string text;
+    wstring file;          // the adopted backup file: deleted only once the text is safe in this session
+    wstring path, lang;    // for the untitled fallback
+    bool applied = false;  // the text is in its document; waiting for this session's own backup of it
+  };
+  wstring backupDir_;
+  HANDLE backupLock_ = INVALID_HANDLE_VALUE;  // held while this session lives: tells others the folder is in use
+  std::unordered_map<Doc*, BackupEntry> backups_;
+  int backupSeq_ = 0;
+  std::vector<BackupRestore> backupPending_;                // restored texts not yet safe in this session's backup
+  std::vector<std::pair<wstring, HANDLE>> backupAdopted_;  // folders being restored from (lock held meanwhile)
+  DocPtr BackupUntitled(const wstring& path, const wstring& langId);
+  bool BackupApplyPending();
+  void BackupWrite();
   int activeGroup_ = 0;
   SideView side_ = SideView::Explorer;
   bool sidebarOn_ = true, panelOn_ = false, panelMax_ = false;
@@ -117,6 +181,11 @@ class Workbench {
   float groupSplit_ = 0.5f;
   int untitledCounter_ = 0;
   std::unique_ptr<FsWatcher> watcher_;
+  bool reviewSeeded_ = false, gitKnown_ = false;
+  std::unordered_set<wstring> reviewSeenDirty_;  // lower-case paths of review entries git has listed as changed
+  void SeedReview();       // snapshots the uncommitted files once the folder's git state is known
+  void ReconcileReview();  // committed changes count as accepted
+  void OnReviewChanged();
   std::vector<wstring> closed_;  // recently closed file paths
   HWND lastFocus_ = nullptr;
   struct NavPos {
@@ -131,6 +200,7 @@ class Workbench {
   float EditorAreaW() const;
   void IndentMenu();
   void EolMenu();
+  void SettingsMenu(int selected = 0);  // the settings picker; `selected`: the row to start on
   void EncodingMenu();
   void ToggleFullScreen();
   void RegisterCommands();
@@ -141,3 +211,8 @@ class Workbench {
 };
 
 extern Workbench* g_wb;
+
+// What commit `hash` did to the file `file` (`name`: its path in that commit, `orig`: in the parent, when the
+// commit renamed it), as the file history shows it. Used by the blame margin.
+void OpenFileCommitChanges(const wstring& top, const wstring& hash, const wstring& subject, const wstring& name,
+                           const wstring& orig, const wstring& file);

@@ -410,6 +410,8 @@ void QuickPick::Paint(Canvas& c) {
     int i = top_ + r;
     auto& it = items_[i];
     float y = ListTop() + r * kRowH;
+    // a group boundary (only in the unfiltered list: filtering clears the flag)
+    if (it.separatorAbove && i > 0) c.Fill(10, y - 0.5f, W() - 20, 1, g_theme.border);
     if (i == sel_) c.FillRound(4, y, W() - 8, kRowH, 3, g_theme.selected);
     else if (i == hover_) c.FillRound(4, y, W() - 8, kRowH, 3, g_theme.hover);
     float x = 12;

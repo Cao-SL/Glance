@@ -12,6 +12,8 @@ static void InvalidateViewsOf(HugeDoc* d) {
     if (v->GetDoc().get() == d) v->Invalidate();
 }
 
+HugeView::~HugeView() { std::erase(s_views, this); }
+
 void HugeView::SetDoc(std::shared_ptr<HugeDoc> d) {
   if (std::find(s_views.begin(), s_views.end(), this) == s_views.end()) s_views.push_back(this);
   cancel_ = true;
@@ -217,6 +219,35 @@ void HugeView::EnsureCaretVisible() {
     else if (x > left_ + view) left_ = x - view + 40;
   }
   Invalidate();
+}
+
+bool HugeView::AtEnd() const {
+  if (!doc_) return false;
+  uint64_t total = std::max<uint64_t>(doc_->LineCount(), 1);
+  return !HasSelection() && caretLine_ + 1 >= total && top_ + VisibleLines() >= total;
+}
+
+void HugeView::ShowEnd() {
+  if (!doc_) return;
+  uint64_t total = std::max<uint64_t>(doc_->LineCount(), 1);
+  caretLine_ = anchorLine_ = total - 1;
+  wstring text;
+  caretCol_ = anchorCol_ = doc_->GetLine(caretLine_, text) ? (uint32_t)text.size() : 0;
+  uint64_t vis = (uint64_t)VisibleLines();
+  top_ = total > vis ? total - vis : 0;
+  left_ = 0;
+  EnsureCaretVisible();
+  if (onState) onState();
+}
+
+void HugeView::SetView(uint64_t top, uint64_t line, uint32_t col) {
+  if (!doc_) return;
+  uint64_t total = std::max<uint64_t>(doc_->LineCount(), 1);
+  caretLine_ = anchorLine_ = std::min(line, total - 1);
+  caretCol_ = anchorCol_ = col;
+  top_ = std::min(top, total - 1);
+  Invalidate();
+  if (onState) onState();
 }
 
 void HugeView::GotoLine(uint64_t line, uint32_t col) {

@@ -54,12 +54,17 @@ static const struct {
   const wchar_t* tip;
 } kActItems[] = {{ic::Files, L"资源管理器 (Ctrl+Shift+E)"},
                  {ic::Search, L"搜索 (Ctrl+Shift+F)"},
-                 {ic::Scm, L"源代码管理 (Ctrl+Shift+G)"}};
+                 {ic::Scm, L"源代码管理 (Ctrl+Shift+G)"},
+                 {ic::Checklist, L"变更审阅 (Ctrl+Shift+R)"},
+                 {(wchar_t)0xEB86 /* list-tree */, L"大纲 (Shift+Alt+O)"},
+                 {ic::Diff, L"比较文件夹"}};  // (only while a folder comparison exists)
+
+int ActivityBar::Count() const { return (int)std::size(kActItems) - (folderCompare ? 0 : 1); }
 
 int ActivityBar::HitItem(float x, float y) {
   if (x < 0 || x >= W()) return -1;
   int i = (int)(y / 48);
-  if (i >= 0 && i < (int)std::size(kActItems)) return i;
+  if (i >= 0 && i < Count()) return i;
   if (y >= H() - 48) return 100;  // settings/menu
   return -1;
 }
@@ -67,14 +72,15 @@ int ActivityBar::HitItem(float x, float y) {
 void ActivityBar::Paint(Canvas& c) {
   c.Fill(0, 0, W(), H(), g_theme.actBg);
   c.Fill(W() - 1, 0, 1, H(), g_theme.border);
-  for (int i = 0; i < (int)std::size(kActItems); i++) {
+  for (int i = 0; i < Count(); i++) {
     bool sel = sidebarVisible && i == selected;
     float y = i * 48.f;
     if (sel) c.Fill(0, y, 2, 48, g_theme.accent);
     D2D1_COLOR_F col = (sel || hover_ == i) ? g_theme.fg : g_theme.fgMuted;
     c.Icon(kActItems[i].icon, W() / 2, y + 24, col, gfx::Role::IconLarge);
-    if (i == 2 && scmBadge > 0) {
-      wstring t = scmBadge > 999 ? L"1k+" : std::to_wstring(scmBadge);
+    int badge = i == 2 ? scmBadge : i == 3 ? reviewBadge : 0;
+    if (badge > 0) {
+      wstring t = badge > 999 ? L"1k+" : std::to_wstring(badge);
       float bw = std::max(16.f, gfx::TextWidth(t, gfx::Fmt(gfx::Role::UISmall)) + 8);
       float bx = std::min(W() / 2 + 2, W() - bw - 3), by = y + 26;
       c.FillRound(bx, by, bw, 16, 8, g_theme.badgeBg);
@@ -198,7 +204,14 @@ void StatusBar::MouseDown(float x, float, int b, unsigned, bool) {
 static HWND s_tip;
 static TOOLINFOW s_ti;
 
+static wstring s_tipText;  // what the tooltip says while it is up (also read by tests)
+static bool s_tipOn;
+
+wstring CurrentTip() { return s_tipOn ? s_tipText : wstring(); }
+
 void ShowTip(HWND owner, const wstring& text) {
+  s_tipText = text, s_tipOn = !text.empty();
+  if (g_testHover) return;
   if (!s_tip) {
     s_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0,
                             g_mainHwnd, nullptr, g_hInst, nullptr);
@@ -209,9 +222,7 @@ void ShowTip(HWND owner, const wstring& text) {
     SendMessageW(s_tip, TTM_ADDTOOLW, 0, (LPARAM)&s_ti);
     SendMessageW(s_tip, TTM_SETMAXTIPWIDTH, 0, 600);
   }
-  static wstring buf;
-  buf = text;
-  s_ti.lpszText = buf.data();
+  s_ti.lpszText = s_tipText.data();
   SendMessageW(s_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&s_ti);
   POINT p;
   GetCursorPos(&p);
@@ -220,5 +231,6 @@ void ShowTip(HWND owner, const wstring& text) {
 }
 
 void HideTip() {
+  s_tipOn = false;
   if (s_tip) SendMessageW(s_tip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&s_ti);
 }

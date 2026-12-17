@@ -31,13 +31,17 @@ Pane::~Pane() {
   }
 }
 
+float g_testDpi = 0;
+bool g_testHover = false;
+float WindowDpi(HWND hwnd) { return g_testDpi > 0 ? g_testDpi : (float)GetDpiForWindow(hwnd); }
+
 bool Pane::Create(HWND parent, DWORD style, DWORD exStyle) {
   RegisterPaneClass();
   hwnd = CreateWindowExW(exStyle, kPaneClass, L"", style, 0, 0, 0, 0, parent, nullptr, g_hInst, nullptr);
   if (!hwnd) return false;
   SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)this);
   SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&Pane::Proc);
-  dpi = (float)GetDpiForWindow(hwnd);
+  dpi = WindowDpi(hwnd);
   return true;
 }
 
@@ -112,7 +116,7 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       Invalidate();
       return 0;
     case WM_DPICHANGED_AFTERPARENT:
-      dpi = (float)GetDpiForWindow(hwnd);
+      dpi = WindowDpi(hwnd);
       rt_.Reset();
       Resized();
       Invalidate();
@@ -120,8 +124,9 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE:
       if (!hot_) {
         hot_ = true;
+        // (a test's posted mouse move has no real cursor behind it: Windows would report a leave at once)
         TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
-        TrackMouseEvent(&t);
+        if (!g_testHover) TrackMouseEvent(&t);
       }
       MouseMove(X(lp), Y(lp), CurrentMods());
       return 0;
@@ -240,12 +245,30 @@ bool ScrollBar::Move(float px, float py) {
 static std::map<std::pair<int, int>, HFONT> s_fonts;
 static HBRUSH s_inputBrush;
 
+// Native edit boxes draw with GDI, whose font linking renders Chinese from Segoe UI noticeably larger than the
+// DirectWrite text around them. Microsoft YaHei UI's Latin letters are Segoe UI's, so where it is installed it
+// draws both scripts at the size the rest of the window uses.
+static const wchar_t* UiGdiFace() {
+  static const wchar_t* face = [] {
+    LOGFONTW lf{};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(lf.lfFaceName, L"Microsoft YaHei UI");
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(dc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM p) -> int { *(bool*)p = true; return 0; },
+                        (LPARAM)&found, 0);
+    ReleaseDC(nullptr, dc);
+    return found ? L"Microsoft YaHei UI" : L"Segoe UI";
+  }();
+  return face;
+}
+
 HFONT UiHFont(float dpi, int size) {
   auto key = std::make_pair((int)dpi, size);
   auto it = s_fonts.find(key);
   if (it != s_fonts.end()) return it->second;
   HFONT f = CreateFontW(-MulDiv(size, (int)dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                        CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                        CLEARTYPE_QUALITY, 0, UiGdiFace());
   s_fonts[key] = f;
   return f;
 }
@@ -272,7 +295,7 @@ void TextInput::Create(HWND parent, bool multiline, const wchar_t* cue) {
   if (multiline) style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
   hwnd = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, parent, nullptr, g_hInst, nullptr);
   SetWindowSubclass(hwnd, &TextInput::SubProc, 1, (DWORD_PTR)this);
-  ApplyFont((float)GetDpiForWindow(hwnd));
+  ApplyFont(WindowDpi(hwnd));
   if (cue) SetCue(cue);
   if (multiline) ApplyDarkScrollbars(hwnd);
 }

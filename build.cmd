@@ -1,5 +1,6 @@
 @echo off
-rem Build Glance. Usage: build.cmd [Release|Debug]   (default Release)
+rem Build Glance. Usage: build.cmd [Release|Debug] [dir]   (default Release, into build\<config>;
+rem with a second argument: into build\<dir>, so several builds can run side by side)
 rem Toolchain: MSVC from Visual Studio + CMake/Ninja from E:\DevTools or D:\DevTools (nothing installed on C:).
 setlocal
 set CONFIG=%1
@@ -24,6 +25,7 @@ call "%VCVARS%" >nul || exit /b 1
 
 :build
 set BUILD_DIR=%~dp0build\%CONFIG%
+if not "%2"=="" set BUILD_DIR=%~dp0build\%2
 cmake -S "%~dp0." -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% >nul || exit /b 1
 cmake --build "%BUILD_DIR%" || exit /b 1
 echo Built: %BUILD_DIR%\glance.exe

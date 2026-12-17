@@ -8,6 +8,9 @@ wstring EncName(const TextFormat& f) {
     case Enc::UTF16BE: return L"UTF-16 BE";
     case Enc::ANSI:
       if (f.cp == 936) return L"GBK";
+      if (f.cp == 54936) return L"GB18030";
+      if (f.cp == 949) return L"EUC-KR";
+      if (f.cp == 20932) return L"EUC-JP";
       if (f.cp == 950) return L"Big5";
       if (f.cp == 932) return L"Shift-JIS";
       if (f.cp == 1252) return L"Windows 1252";
@@ -30,6 +33,13 @@ bool LooksBinary(const char* p, size_t n) {
     if (c < 8 || (c > 13 && c < 32 && c != 27)) ctrl++;
   }
   return lim > 0 && ctrl * 10 > (int)lim;
+}
+
+bool DecodeText(const string& bytes, string& utf8) {
+  utf8.clear();
+  if (LooksBinary(bytes.data(), bytes.size())) return false;
+  utf8 = ToUtf8(bytes.data(), bytes.size(), DetectFormat(bytes.data(), bytes.size(), false));
+  return true;
 }
 
 bool IsValidUtf8(const char* s, size_t n, bool allowTail) {
@@ -98,6 +108,131 @@ int DetectEol(const char* p, size_t n) {
   return 0;
 }
 
+// The code page of text that is not UTF-8. The system's own code page is right for most files on a machine, but
+// a GBK file on an English system, or a Big5 or Shift-JIS file on a Chinese one, reads as garbage with it. The
+// bytes tell: each of these encodings is strict about which byte may follow which, and real text keeps to a small
+// part of the code space (the common characters), which the same bytes read in another encoding do not.
+namespace {
+struct DbcsScore {
+  int units = 0, common = 0;  // characters outside ASCII; those of them in the encoding's everyday range
+  int hanzi = 0, late = 0;    // (936) GB2312 Chinese characters; those of them in the second half of the table
+  int kana = 0;               // (936) the rows GB2312 gives to Japanese kana, where EUC-JP has its kana too
+  bool valid = true, four = false;  // four: GB18030's four-byte form occurs
+};
+
+DbcsScore ScoreDbcs(const unsigned char* p, size_t n, UINT cp, bool prefix) {
+  DbcsScore s;
+  for (size_t i = 0; i < n;) {
+    unsigned char a = p[i];
+    if (a < 0x80) {
+      i++;
+      continue;
+    }
+    if (cp == 932 && a >= 0xA1 && a <= 0xDF) {  // half-width katakana: one byte, and rare in files
+      s.units++;
+      i++;
+      continue;
+    }
+    bool lead = cp == 932 ? ((a >= 0x81 && a <= 0x9F) || (a >= 0xE0 && a <= 0xFC)) : (a >= 0x81 && a <= 0xFE);
+    if (!lead || i + 1 >= n) {
+      if (!lead || !prefix) s.valid = false;
+      return s;
+    }
+    unsigned char b = p[i + 1];
+    if (cp == 936 && b >= 0x30 && b <= 0x39) {  // GB18030: lead, digit, lead, digit
+      if (i + 3 >= n) {
+        if (!prefix) s.valid = false;
+        return s;
+      }
+      if (p[i + 2] < 0x81 || p[i + 2] > 0xFE || p[i + 3] < 0x30 || p[i + 3] > 0x39) {
+        s.valid = false;
+        return s;
+      }
+      s.units++, s.four = true;
+      i += 4;
+      continue;
+    }
+    bool trail = cp == 936   ? (b >= 0x40 && b != 0x7F && b <= 0xFE)
+                 : cp == 950 ? ((b >= 0x40 && b <= 0x7E) || (b >= 0xA1 && b <= 0xFE))
+                             : (b >= 0x40 && b != 0x7F && b <= 0xFC);
+    if (!trail) {
+      s.valid = false;
+      return s;
+    }
+    s.units++;
+    // GB2312's symbols and Chinese characters; Big5's symbols and its frequently used characters; kana, symbols
+    // and the JIS level 1 and 2 kanji
+    bool common = cp == 936   ? (b >= 0xA1 && ((a >= 0xB0 && a <= 0xF7) || (a >= 0xA1 && a <= 0xA9)))
+                  : cp == 950 ? (a >= 0xA1 && a <= 0xC6)
+                              : ((a >= 0x81 && a <= 0x84) || (a >= 0x88 && a <= 0x9F) || (a >= 0xE0 && a <= 0xEA));
+    if (common) s.common++;
+    if (cp == 936 && b >= 0xA1 && (a == 0xA4 || a == 0xA5)) s.kana++;
+    if (cp == 936 && b >= 0xA1 && a >= 0xB0 && a <= 0xF7) {
+      s.hanzi++;
+      if (a >= 0xC9) s.late++;
+    }
+    i += 2;
+  }
+  return s;
+}
+
+bool DecodesStrictly(const char* p, size_t n, UINT cp, bool prefix) {
+  if (n == 0) return true;
+  if (n > (size_t)INT_MAX) return false;
+  if (MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, p, (int)n, nullptr, 0) > 0) return true;
+  // (a prefix may end in the middle of a character)
+  return prefix && n > 1 && MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, p, (int)n - 1, nullptr, 0) > 0;
+}
+}  // namespace
+
+UINT GuessCodePage(const char* s, size_t n, bool prefix, UINT acp) {
+  if (!acp) acp = GetACP();
+  if (n > (1u << 20)) n = 1u << 20, prefix = true;
+  const unsigned char* p = (const unsigned char*)s;
+  UINT best = 0;
+  double bestScore = 0, acpScore = -1;
+  int acpUnits = 0;
+  bool gb18030 = false, korean = false, chinese = false, eucjp = false;
+  for (UINT cp : {936u, 950u, 932u}) {
+    DbcsScore sc = ScoreDbcs(p, n, cp, prefix);
+    bool own = cp == acp || (cp == 936 && acp == 54936);
+    // A couple of accented letters of a Western file can pass for a character or two; GBK, with both bytes high,
+    // is the least likely to be met by chance.
+    int need = own ? 1 : cp == 936 ? 2 : 6;
+    if (!sc.valid || sc.units < need) continue;
+    double v = (double)sc.common / sc.units;
+    if (own) acpScore = v, acpUnits = sc.units;
+    if (cp == 936) {
+      gb18030 = sc.four;
+      // Korean (EUC-KR) uses the same bytes as GB2312, but its syllables all sit in the first half of the table,
+      // where Chinese text of any length never stays (是, 我, 一, 有, 在, 这, 中 ... are all in the second half).
+      korean = !sc.four && sc.hanzi >= 10 && sc.late == 0;
+      chinese = sc.hanzi >= 10 && sc.late * 10 >= sc.hanzi;
+      // Japanese as EUC-JP also passes for GB2312, but no Chinese text is one fifth kana
+      eucjp = !sc.four && sc.units >= 6 && sc.kana * 5 >= sc.units;
+    }
+    if (v > bestScore) bestScore = v, best = cp;
+  }
+  auto gb = [&](UINT cp) {
+    if (cp != 936) return cp;
+    if (gb18030) return 54936u;
+    if (eucjp && DecodesStrictly(s, n, 20932, prefix)) return 20932u;
+    if (korean && DecodesStrictly(s, n, 949, prefix)) return 949u;
+    return cp;
+  };
+  // the system's own encoding wins when it fits about as well
+  if (acpScore >= 0.85 && acpScore + 0.1 >= bestScore) return gb(acp == 54936 ? 936 : acp);
+  // Korean shares its byte range with GB2312: on a Korean system text that is valid Korean stays Korean
+  if (acp == 949 && !chinese && DecodesStrictly(s, n, acp, prefix)) return acp;
+  if (best && bestScore >= 0.85) return gb(best);
+  // not a double-byte text at all on a system whose code page is one: Western text
+  bool acpDbcs = acp == 936 || acp == 950 || acp == 932 || acp == 949 || acp == 54936;
+  if (acpDbcs && !DecodesStrictly(s, n, acp, prefix)) return 1252;
+  // or it can be read as one, but as hardly any of its everyday characters: accented letters followed by letters
+  if (acpDbcs && acpUnits >= 3 && acpScore < 0.2) return 1252;
+  return acp;
+}
+
 TextFormat DetectFormat(const char* p, size_t n, bool prefix) {
   TextFormat f;
   size_t bom;
@@ -118,7 +253,7 @@ TextFormat DetectFormat(const char* p, size_t n, bool prefix) {
     f.cp = CP_UTF8;
   } else {
     f.enc = Enc::ANSI;
-    f.cp = GetACP();
+    f.cp = GuessCodePage(p + bom, n - bom, prefix);
   }
   f.eol = DetectEol(p + bom, std::min<size_t>(n - bom, 1 << 20));
   return f;
