@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <unordered_set>
 
 #include "editor.h"
 #include "hugedoc.h"
@@ -16,6 +17,11 @@ constexpr size_t kMaxRecord = 1u << 20;  // bytes of one record decoded for disp
 constexpr size_t kCellChars = 1000;      // characters of a cell kept for display
 constexpr size_t kCacheRows = 4000;      // decoded rows kept
 constexpr size_t kKeyBytes = 48;         // bytes of a text sort key compared
+// JSONL
+constexpr size_t kMaxJson = 16u << 20;   // bytes of a record read at most (longer ones are flagged)
+constexpr uint64_t kKeySample = 2000;    // records the columns are found in
+constexpr size_t kMaxKeys = 64;          // columns found at most
+constexpr size_t kJsonCellChars = 300;   // characters of a cell kept for display
 
 HANDLE OpenShared(const wstring& path) {
   // shared for writing and deleting: other programs keep working on the file while it is shown
@@ -179,6 +185,37 @@ bool IsCsvLang(const Lang* l) { return l && (!wcscmp(l->id, L"csv") || !wcscmp(l
 
 bool IsCsvDoc(const Doc* d) {
   return d && (d->kind == DocKind::Text || d->kind == DocKind::Huge) && !d->binary && IsCsvLang(d->lang);
+}
+
+bool IsJsonlLang(const Lang* l) { return l && !wcscmp(l->id, L"jsonl"); }
+
+bool IsJsonlDoc(const Doc* d) {
+  return d && (d->kind == DocKind::Text || d->kind == DocKind::Huge) && !d->binary && IsJsonlLang(d->lang);
+}
+
+bool IsTableSource(const Doc* d) { return IsCsvDoc(d) || IsJsonlDoc(d); }
+
+int64_t JsonlRecordAt(const Sci& s, Doc* d, int64_t line) {
+  constexpr int64_t kStep = 4096;
+  Opts& o = OptsOf(d);
+  if (o.blankVer != d->version + (uint64_t)d->sdoc * 7) {
+    o.blankVer = d->version + (uint64_t)d->sdoc * 7;
+    o.blankCk.assign(1, 0);
+  }
+  int64_t lines = (int64_t)s(SCI_GETLINECOUNT);
+  line = std::clamp<int64_t>(line, 0, std::max<int64_t>(0, lines - 1));
+  auto blank = [&](int64_t l) { return s(SCI_GETLINEINDENTPOSITION, l) >= s(SCI_GETLINEENDPOSITION, l); };
+  // checkpoints (blank lines before line k * kStep) as far as needed, then the lines after the last one
+  while ((int64_t)(o.blankCk.size() - 1) * kStep + kStep <= line) {
+    int64_t from = (int64_t)(o.blankCk.size() - 1) * kStep;
+    uint32_t n = o.blankCk.back();
+    for (int64_t l = from; l < from + kStep; l++) n += blank(l);
+    o.blankCk.push_back(n);
+  }
+  int64_t ck = line / kStep;
+  int64_t n = o.blankCk[(size_t)ck];
+  for (int64_t l = ck * kStep; l < line; l++) n += blank(l);
+  return blank(line) ? -1 : line - n;
 }
 
 wstring DelimName(char c) {
@@ -378,6 +415,11 @@ struct Data {
   std::vector<std::pair<uint64_t, uint32_t>> bad;  // records with another field count than the first (record, count)
   std::vector<uint64_t> lineAt;  // the line record k * kLineStep starts on (0-based)
   uint32_t cols = 0, firstCols = 0;
+  // JSONL: bad holds the records that are not one JSON value (count 0) or too long to read (1)
+  bool jsonl = false;
+  std::vector<string> keys;  // the top-level keys of the first records
+  bool nonObject = false;    // some of them are not objects
+  size_t maxRecord = kMaxRecord;
   uint64_t Records() const { return starts.empty() ? 0 : starts.size() - 1; }
   bool Utf8() const { return mem || fmt.enc == Enc::UTF8 || fmt.enc == Enc::UTF8BOM; }
   int Unit() const { return !mem && (fmt.enc == Enc::UTF16LE || fmt.enc == Enc::UTF16BE) ? 2 : 1; }
@@ -410,6 +452,9 @@ struct Job {
   TextFormat fmt;
   char delim = 0;  // 0: detect
   bool header = true;
+  bool jsonl = false;
+  std::vector<wstring> extra;  // (JSONL) the columns added by hand
+  std::vector<Column> cols;    // (JSONL) all columns (found with the records when reparsing)
   std::shared_ptr<const Data> data;  // (not reparsing) the records
   int sortCol = -1, sortDir = 0, filterCol = -1;
   string filter;  // UTF-8, lower-case ASCII
@@ -423,7 +468,179 @@ struct Job {
 };
 
 namespace {
+// JSON Lines: a record per line that is not blank (a blank line goes with the next record); each is checked to be
+// one JSON value; the first ones' top-level keys are the columns
+void ParseJsonl(Job& j) {
+  auto d = std::make_shared<Data>();
+  d->jsonl = true;
+  d->maxRecord = kMaxJson;
+  d->mem = j.mem;
+  d->path = j.path;
+  d->fmt = j.fmt;
+  HANDLE h = INVALID_HANDLE_VALUE;
+  if (d->mem) d->size = d->mem->size();
+  else {
+    h = OpenShared(d->path);
+    if (h == INVALID_HANDLE_VALUE) {
+      j.error = L"无法读取文件: " + LastErrorText();
+      return;
+    }
+    LARGE_INTEGER li{};
+    GetFileSizeEx(h, &li);
+    d->size = (uint64_t)li.QuadPart;
+    char head[4] = {};
+    DWORD got = 0;
+    ReadAt(h, 0, head, 4, got);
+    size_t bom = 0;
+    DetectBom(head, got, &bom);
+    d->base = bom;
+  }
+  d->starts.reserve((size_t)std::max<uint64_t>(1024, std::min<uint64_t>(d->size / 200, 64u << 20)));
+  d->starts.push_back(d->base);
+  d->lineAt.push_back(0);
+  uint64_t lines = 0;  // line breaks passed
+  std::unordered_set<string> seen;
+  string dec;
+  bool utf8 = d->Utf8();
+  // a line (without its line break, in the file's encoding) that ends at `end` (after its line break)
+  auto line = [&](std::string_view raw, bool tooLong, uint64_t end) {
+    std::string_view u = raw;
+    if (!tooLong && !utf8) {
+      d->Decode(raw.data(), raw.size() & (d->Unit() == 2 ? ~size_t(1) : ~size_t(0)), dec);
+      u = dec;
+    }
+    if (!tooLong && jsonl::IsBlank(u)) return;
+    uint64_t rec = d->starts.size() - 1;
+    if (tooLong) d->bad.push_back({rec, 1u});
+    else if (!jsonl::Validate(u)) d->bad.push_back({rec, 0u});
+    else if (rec < kKeySample && !jsonl::TopKeys(u, d->keys, seen, kMaxKeys)) d->nonObject = true;
+    d->starts.push_back(end);
+    if ((d->starts.size() - 1) % kLineStep == 0) d->lineAt.push_back(lines);
+  };
+  uint64_t total = std::max<uint64_t>(1, d->size - d->base);
+  if (d->mem) {
+    const char* p = d->mem->data();
+    size_t n = d->mem->size(), at = 0, report = 0;
+    if (n >= 3 && (uint8_t)p[0] == 0xEF && (uint8_t)p[1] == 0xBB && (uint8_t)p[2] == 0xBF) {
+      at = 3;  // (a byte-order mark in the text)
+      d->starts[0] = 3;
+    }
+    while (at < n) {
+      if (at - report >= kChunk) {
+        report = at;
+        if (j.cancel) return;
+        j.permille = (int)(at * 1000 / total);
+      }
+      const char* nl = (const char*)memchr(p + at, '\n', n - at);
+      size_t stop = nl ? (size_t)(nl - p) : n;
+      if (nl) lines++;
+      line(std::string_view(p + at, stop - at), stop - at > kMaxJson, nl ? stop + 1 : n);
+      at = nl ? stop + 1 : n;
+    }
+  } else {
+    int unit = d->Unit();
+    bool be = d->fmt.enc == Enc::UTF16BE;
+    auto findNl = [&](const char* b, size_t from, size_t to) -> size_t {
+      if (unit == 1) {
+        const char* q = (const char*)memchr(b + from, '\n', to - from);
+        return q ? (size_t)(q - b) : string::npos;
+      }
+      for (size_t k = from; k + 1 < to; k += 2)
+        if (be ? (b[k] == 0 && b[k + 1] == '\n') : (b[k] == '\n' && b[k + 1] == 0)) return k;
+      return string::npos;
+    };
+    string buf(kChunk, 0), carry;
+    bool carryLong = false;
+    uint64_t off = d->base;
+    bool ok = true;
+    while (off < d->size) {
+      if (j.cancel) {
+        CloseHandle(h);
+        return;
+      }
+      DWORD want = (DWORD)std::min<uint64_t>(kChunk, d->size - off), got = 0;
+      if (!ReadAt(h, off, buf.data(), want, got)) {
+        ok = false;
+        break;
+      }
+      if (unit == 2) got &= ~DWORD(1);
+      if (!got) break;
+      size_t i = 0;
+      while (i < got) {
+        size_t nl = findNl(buf.data(), i, got);
+        size_t segEnd = nl == string::npos ? got : nl;
+        if (nl != string::npos && carry.empty() && !carryLong) {  // the whole line is in the buffer
+          lines++;
+          line(std::string_view(buf.data() + i, nl - i), nl - i > kMaxJson, off + nl + unit);
+        } else {
+          if (!carryLong) {
+            if (carry.size() + (segEnd - i) > kMaxJson) {
+              carryLong = true;
+              string().swap(carry);
+            } else carry.append(buf.data() + i, segEnd - i);
+          }
+          if (nl == string::npos) break;
+          lines++;
+          line(carry, carryLong, off + nl + unit);
+          carry.clear();
+          carryLong = false;
+        }
+        i = nl + unit;
+      }
+      off += got;
+      j.permille = (int)((off - d->base) * 1000 / total);
+    }
+    CloseHandle(h);
+    if (!ok) {
+      j.error = L"读取文件失败: " + LastErrorText();
+      return;
+    }
+    if (!carry.empty() || carryLong) line(carry, carryLong, off);  // (the last line has no line break)
+    d->size = off;
+  }
+  if (d->starts.size() == 1) d->starts.clear();  // no records
+  d->starts.shrink_to_fit();
+  d->bad.shrink_to_fit();
+  j.data = std::move(d);
+}
+
+// a JSONL table's columns: the keys found, the whole value for records that are not objects, the paths added
+std::vector<Column> MakeColumns(const Data& d, const std::vector<wstring>& extra) {
+  std::vector<Column> cols;
+  for (auto& k : d.keys) {
+    Column c;
+    c.name = Widen(k);
+    c.path.push_back({k, -1});
+    cols.push_back(std::move(c));
+  }
+  if (d.nonObject || d.keys.empty()) cols.push_back({L"值", {}, false});
+  for (auto& x : extra) {
+    Column c;
+    if (!jsonl::ParsePath(x, c.path)) continue;
+    bool dup = false;
+    for (auto& o : cols) dup |= o.path == c.path;
+    if (dup) continue;
+    c.name = jsonl::PathText(c.path, false);
+    c.user = true;
+    cols.push_back(std::move(c));
+  }
+  return cols;
+}
+
+// a JSONL record's value in a column: its text (ValueText) and what it is
+void JsonField(std::string_view rec, const Column& c, string& out, jsonl::Kind& kind, size_t cap) {
+  std::string_view raw;
+  if (!jsonl::Find(rec, c.path, raw) || (c.path.empty() && raw[0] == '{')) {
+    out.clear();
+    kind = jsonl::Kind::Missing;
+    return;
+  }
+  kind = jsonl::KindOf(raw);
+  jsonl::ValueText(raw, out, cap);
+}
+
 void Parse(Job& j) {
+  if (j.jsonl) return ParseJsonl(j);
   auto d = std::make_shared<Data>();
   d->mem = j.mem;
   d->path = j.path;
@@ -544,7 +761,7 @@ bool ForRecords(const Data& d, uint64_t from, Job& j, F&& f) {
       }
       j.permille = (int)(r * 1000 / std::max<uint64_t>(1, n));
     }
-    uint64_t a = d.starts[r], b = std::min(d.starts[r + 1], a + kMaxRecord);
+    uint64_t a = d.starts[r], b = std::min(d.starts[r + 1], a + d.maxRecord);
     if (a < winAt || b > winAt + win.size()) {  // the next window from this record on
       size_t want = (size_t)std::min<uint64_t>(std::max<uint64_t>(kChunk, b - a), d.size > a ? d.size - a : 0);
       win.resize(want);
@@ -592,15 +809,26 @@ void Order(Job& j) {
     std::vector<string> fields;
     const string& needle = j.filter;
     j.phase = needPerm ? 2 : 3;
+    const Column* sortCol = d.jsonl && needPerm && (size_t)j.sortCol < j.cols.size() ? &j.cols[(size_t)j.sortCol] : nullptr;
+    const Column* filterCol = d.jsonl && needMask && j.filterCol >= 0 && (size_t)j.filterCol < j.cols.size()
+                                  ? &j.cols[(size_t)j.filterCol] : nullptr;
+    if (d.jsonl && needPerm && !sortCol) needPerm = false, j.perm.reset();
+    if (d.jsonl && needMask && j.filterCol >= 0 && !filterCol) needMask = false, j.mask.reset();
+    if (!needPerm) keys.clear();
+    jsonl::Kind kind = jsonl::Kind::Missing;
     bool ok = ForRecords(d, first, j, [&](uint64_t r, std::string_view rec) {
       size_t i = (size_t)(r - first);
       if (needPerm) {
-        FieldOf(rec, d.delim, (uint32_t)j.sortCol, field);
+        bool blankJson = false;
+        if (sortCol) {
+          JsonField(rec, *sortCol, field, kind, 72);
+          blankJson = kind == jsonl::Kind::Missing || kind == jsonl::Kind::Null;
+        } else FieldOf(rec, d.delim, (uint32_t)j.sortCol, field);
         Key& k = keys[i];
         k.num = 0;
         k.off = 0;
         k.len = 0;
-        bool blank = field.find_first_not_of(" \t") == string::npos;
+        bool blank = blankJson || field.find_first_not_of(" \t") == string::npos;
         if (blank) k.cls = 2;
         else {
           nonEmpty++;
@@ -618,7 +846,13 @@ void Order(Job& j) {
           }
         }
       }
-      if (needMask) {
+      if (needMask && d.jsonl) {
+        if (filterCol) {
+          JsonField(rec, *filterCol, field, kind, 1u << 20);
+          LowerAscii(field);
+          mask[i] = field.find(needle) != string::npos;
+        } else mask[i] = jsonl::MatchAny(rec, needle);
+      } else if (needMask) {
         if (j.filterCol >= 0) {
           FieldOf(rec, d.delim, (uint32_t)j.filterCol, field);
           LowerAscii(field);
@@ -704,6 +938,7 @@ void Run(Job& j) {
     Parse(j);
     j.parseMs = NowMs() - t0;
     if (j.cancel || !j.error.empty()) return;
+    if (j.data && j.data->jsonl) j.cols = MakeColumns(*j.data, j.extra);
   }
   uint64_t t1 = NowMs();
   Order(j);
@@ -746,7 +981,8 @@ void Table::Poll() {
     return;
   }
   bool changed = seenLoading_ || s->sdoc != seenSdoc_ || s->version != seenVersion_ || s->huge.get() != seenHuge_ ||
-                 (s->kind == DocKind::Huge && s->mtime != seenMtime_);
+                 (s->kind == DocKind::Huge && s->mtime != seenMtime_) ||
+                 (IsTableSource(s.get()) && IsJsonlDoc(s.get()) != fmtJsonl_);  // (the language changed: CSV / JSONL)
   uint64_t now = NowMs();
   if (changed) {
     if (!pending_) changedAt_ = now;
@@ -768,7 +1004,8 @@ void Table::Poll() {
 void Table::Start(bool reparse) {
   DocPtr s = src.lock();
   auto j = std::make_shared<Job>();
-  j->reparse = reparse || !data_;
+  // (a re-read still running is replaced by this job: it re-reads too, or the table would keep the old rows)
+  j->reparse = reparse || !data_ || (job_ && job_->reparse);
   if (j->reparse) {
     if (s) {
       if (s->loading) {
@@ -781,7 +1018,9 @@ void Table::Start(bool reparse) {
       seenMtime_ = s->mtime;
       seenLoading_ = false;
       Opts& o = OptsOf(s.get());
-      header_ = o.header;
+      j->jsonl = IsJsonlDoc(s.get());
+      header_ = j->jsonl ? false : o.header;
+      extra_ = o.jsonCols;
       j->delim = o.delim;
       j->ext = PathExt(s->path);
       if (s->kind == DocKind::Text && s->sdoc) j->mem = std::make_shared<const string>(DocText(s.get()));
@@ -798,12 +1037,24 @@ void Table::Start(bool reparse) {
       j->fmt = data_->fmt;
       j->delim = data_->delim;
       j->ext = PathExt(data_->path);
+      j->jsonl = data_->jsonl;
     } else {
       return;  // (a closed text document: its last text stays)
     }
+    if (data_ && data_->jsonl != j->jsonl) {  // (another format: other columns)
+      resizeOnData = true;
+      sortCol_ = filterCol_ = -1;
+      sortDir_ = 0;
+      perm_.reset();
+      mask_.reset();
+    }
+    j->extra = extra_;
+    fmtJsonl_ = j->jsonl;
   } else {
     j->data = data_;
-    if (s) header_ = OptsOf(s.get()).header;
+    j->jsonl = data_->jsonl;
+    j->cols = cols_;
+    if (s && !data_->jsonl) header_ = OptsOf(s.get()).header;
   }
   j->header = header_;
   j->sortCol = sortCol_;
@@ -847,6 +1098,8 @@ void Table::Publish(const std::shared_ptr<Job>& j) {
     gen_++;
     cache_.clear();
     numeric_.clear();
+    cols_ = data_->jsonl ? MakeColumns(*data_, extra_) : std::vector<Column>();  // (extra_: also one added meanwhile)
+    SetColumns();
     parseMs = j->parseMs;
     if (resizeOnData) widths.clear();
     resizeOnData = false;
@@ -876,6 +1129,15 @@ void Table::Publish(const std::shared_ptr<Job>& j) {
   uint32_t cols = Cols();
   if (caretCol >= cols) caretCol = cols ? cols - 1 : 0;
   if (anchorCol >= cols) anchorCol = caretCol;
+  if (gotoRecord != UINT64_MAX && newData) {  // (asked for before the rows were read: 记录 N in the editor)
+    uint64_t want = gotoRecord;
+    gotoRecord = UINT64_MAX;
+    int64_t v = want < DataRows() ? ViewOf(want) : -1;
+    if (v >= 0) {
+      caretRow = anchorRow = (uint64_t)v;
+      revealCaret = true;
+    }
+  }
   if (onChange) onChange();
 }
 
@@ -897,7 +1159,11 @@ double Table::Progress() const {
 }
 
 uint64_t Table::Records() const { return data_ ? data_->Records() : 0; }
-uint32_t Table::Cols() const { return data_ ? std::max<uint32_t>(data_->cols, 1) : 0; }
+uint32_t Table::Cols() const {
+  if (!data_) return 0;
+  return data_->jsonl ? std::max<uint32_t>((uint32_t)cols_.size(), 1) : std::max<uint32_t>(data_->cols, 1);
+}
+bool Table::Jsonl() const { return data_ ? data_->jsonl : fmtJsonl_; }
 bool Table::Header() const { return headerOf_ && Records() > 0; }
 char Table::Delim() const { return data_ ? data_->delim : ','; }
 uint32_t Table::FirstCols() const { return data_ ? data_->firstCols : 0; }
@@ -935,9 +1201,14 @@ bool Table::ReadRecord(uint64_t record, string& utf8, HANDLE* file) {
   utf8.clear();
   if (!data_ || record >= data_->Records()) return false;
   const Data& d = *data_;
-  uint64_t a = d.starts[record], b = std::min(d.starts[record + 1], a + kMaxRecord);
+  uint64_t a = d.starts[record], b = std::min(d.starts[record + 1], a + d.maxRecord);
+  auto trim = [&] {  // (JSONL: a record is its line, without the line break)
+    if (d.jsonl)
+      while (!utf8.empty() && (utf8.back() == '\n' || utf8.back() == '\r')) utf8.pop_back();
+  };
   if (d.mem) {
     utf8.assign(d.mem->data() + a, (size_t)(b - a));
+    trim();
     return true;
   }
   HANDLE h = file && *file != INVALID_HANDLE_VALUE ? *file : OpenShared(d.path);
@@ -950,6 +1221,7 @@ bool Table::ReadRecord(uint64_t record, string& utf8, HANDLE* file) {
   raw.resize(got);
   if (d.Unit() == 2) raw.resize(raw.size() & ~size_t(1));
   d.Decode(raw.data(), raw.size(), utf8);
+  trim();
   return ok;
 }
 
@@ -971,13 +1243,49 @@ const std::vector<wstring>& Table::Cells(uint64_t record) {
   }
   string u;
   ReadRecord(record, u);
-  std::vector<string> f;
-  SplitRecord(u, data_->delim, f);
   Row& r = cache_[record];
   r.tick = ++tick_;
-  r.cells.reserve(f.size());
-  for (auto& s : f) r.cells.push_back(Display(s));
+  MakeRow(u, record, r);
   return r.cells;
+}
+
+void Table::MakeRow(const string& u, uint64_t record, Row& r) {
+  r.cells.clear();
+  r.kinds.clear();
+  if (!data_->jsonl) {
+    std::vector<string> f;
+    SplitRecord(u, data_->delim, f);
+    r.cells.reserve(f.size());
+    for (auto& s : f) r.cells.push_back(Display(s));
+    return;
+  }
+  size_t n = cols_.size();
+  std::vector<std::string_view> raws;
+  jsonl::FindAll(u, colPaths_, raws);
+  r.cells.resize(n);
+  r.kinds.resize(n);
+  bool any = false;
+  for (size_t i = 0; i < n; i++) {
+    std::string_view raw = raws[i];
+    if (cols_[i].path.empty() && !raw.empty() && raw[0] == '{') raw = {};  // (the whole value: not of objects)
+    jsonl::Kind k;
+    r.cells[i] = jsonl::CellText(raw, k, kJsonCellChars);
+    r.kinds[i] = (uint8_t)k;
+    any |= k != jsonl::Kind::Missing && !cols_[i].path.empty();
+  }
+  if (!any && n && BadFields(record) >= 0) {  // (no member found in a line that is not JSON: the line as it is)
+    std::string_view t(u);
+    while (!t.empty() && (uint8_t)t[0] <= ' ') t.remove_prefix(1);
+    std::fill(r.cells.begin(), r.cells.end(), wstring());
+    std::fill(r.kinds.begin(), r.kinds.end(), (uint8_t)jsonl::Kind::Missing);
+    r.cells[0] = Display(string(t.substr(0, std::min<size_t>(t.size(), kJsonCellChars * 4))));
+    r.kinds[0] = (uint8_t)jsonl::Kind::Bad;
+  }
+}
+
+const std::vector<uint8_t>* Table::Kinds(uint64_t record) const {
+  auto it = cache_.find(record);
+  return it != cache_.end() && !it->second.kinds.empty() ? &it->second.kinds : nullptr;
 }
 
 void Table::Prefetch(uint64_t firstView, uint64_t lastView) {
@@ -985,29 +1293,128 @@ void Table::Prefetch(uint64_t firstView, uint64_t lastView) {
   HANDLE h = INVALID_HANDLE_VALUE;
   uint64_t rows = ViewRows();
   string u;
-  std::vector<string> f;
   for (uint64_t v = firstView; v <= lastView && v < rows; v++) {
     uint64_t rec = RecordOf(RowAt(v));
     if (cache_.count(rec)) continue;
     if (cache_.size() >= kCacheRows) break;  // (Cells makes room)
     if (!ReadRecord(rec, u, &h) && h == INVALID_HANDLE_VALUE) break;
-    SplitRecord(u, data_->delim, f);
     Row& r = cache_[rec];
     r.tick = ++tick_;
-    for (auto& s : f) r.cells.push_back(Display(s));
+    MakeRow(u, rec, r);
   }
   if (Header() && !cache_.count(0)) Cells(0);
   if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 
-string Table::RawField(uint64_t record, uint32_t col) {
+string Table::RawField(uint64_t record, uint32_t col, size_t cap) {
   string u, out;
   if (!ReadRecord(record, u)) return out;
+  if (Jsonl()) {
+    jsonl::Kind k;
+    if (col < cols_.size()) JsonField(u, cols_[col], out, k, cap);
+    return out;
+  }
   FieldOf(u, Delim(), col, out);
   return out;
 }
 
+void Table::FieldTexts(uint64_t record, std::vector<string>& out, HANDLE* file) {
+  out.clear();
+  string u;
+  ReadRecord(record, u, file);
+  if (!Jsonl()) return SplitRecord(u, Delim(), out);
+  std::vector<std::string_view> raws;
+  jsonl::FindAll(u, colPaths_, raws);
+  out.resize(cols_.size());
+  for (size_t i = 0; i < cols_.size(); i++)
+    if (!(cols_[i].path.empty() && !raws[i].empty() && raws[i][0] == '{')) jsonl::ValueText(raws[i], out[i]);
+}
+
+void Table::SetColumns() {
+  colPaths_.clear();
+  for (auto& c : cols_) colPaths_.push_back(&c.path);
+}
+
+void Table::ColumnsChanged() {
+  SetColumns();
+  cache_.clear();
+  numeric_.clear();
+  uint32_t cols = Cols();
+  if (caretCol >= cols) caretCol = cols ? cols - 1 : 0;
+  if (anchorCol >= cols) anchorCol = caretCol;
+  if (DocPtr s = src.lock()) OptsOf(s.get()).jsonCols = extra_;
+  if (onChange) onChange();
+}
+
+bool Table::AddColumn(const wstring& text, wstring* err, uint32_t* index) {
+  if (!data_ || !data_->jsonl) {
+    if (err) *err = L"只有 JSONL 表格可以添加路径列。";
+    return false;
+  }
+  Column c;
+  if (!jsonl::ParsePath(text, c.path, err)) return false;
+  for (size_t i = 0; i < cols_.size(); i++)
+    if (cols_[i].path == c.path) {
+      if (index) *index = (uint32_t)i;
+      return true;
+    }
+  c.name = jsonl::PathText(c.path, false);
+  c.user = true;
+  extra_.push_back(c.name);
+  cols_.push_back(std::move(c));
+  if (index) *index = (uint32_t)cols_.size() - 1;
+  ColumnsChanged();
+  return true;
+}
+
+bool Table::RemoveColumn(uint32_t col) {
+  if (!Jsonl() || col >= cols_.size() || !cols_[col].user) return false;
+  wstring name = cols_[col].name;
+  extra_.erase(std::remove(extra_.begin(), extra_.end(), name), extra_.end());
+  cols_.erase(cols_.begin() + col);
+  if (col < widths.size()) widths.erase(widths.begin() + col);
+  bool reorder = false;
+  auto shift = [&](int& c, bool isSort) {
+    if (c == (int)col) {
+      c = -1;
+      if (isSort) sortDir_ = 0;
+      reorder = true;
+    } else if (c > (int)col) c--;
+  };
+  shift(sortCol_, true);
+  shift(filterCol_, false);
+  if (permCol_ > (int)col) permCol_--;
+  else if (permCol_ == (int)col) permCol_ = -1, perm_.reset();
+  if (maskCol_ > (int)col) maskCol_--;
+  else if (maskCol_ == (int)col) maskCol_ = -2, mask_.reset();
+  if (caretCol > col) caretCol--;
+  if (anchorCol > col) anchorCol--;
+  ColumnsChanged();
+  if (reorder) Start(false);
+  return true;
+}
+
+bool Table::RecordError(uint64_t record, wstring& why, int64_t* line, int64_t* col) {
+  int bad = BadFields(record);
+  if (!Jsonl() || bad < 0) return false;
+  int64_t l = 0, c = 0, len = 0;
+  if (line || col) SourcePos(record, 0, l, c, len);  // (bad records: the error's position)
+  if (line) *line = l;
+  if (col) *col = c;
+  if (bad == 1) {
+    uint64_t bytes = data_->starts[record + 1] - data_->starts[record];
+    why = L"记录过长 (" + FormatSize(bytes) + L")，只读取了前 " + FormatSize(kMaxJson);
+    return true;
+  }
+  string u;
+  ReadRecord(record, u);
+  size_t pos = 0;
+  if (jsonl::Validate(u, &pos, &why)) why = L"(记录已变化)";
+  return true;
+}
+
 wstring Table::ColumnName(uint32_t col) {
+  if (Jsonl()) return col < cols_.size() ? cols_[col].name : Format(L"列 %u", col + 1);
   if (Header()) {
     auto& h = Cells(0);
     if (col < h.size() && !Trim(h[col]).empty()) return h[col];
@@ -1028,6 +1435,14 @@ bool Table::Numeric(uint32_t col) {
     auto& cells = Cells(r);
     if (col >= cells.size()) continue;
     const wstring& c = cells[col];
+    if (auto* k = Kinds(r); k && col < k->size()) {  // (JSONL: null and missing values do not count; nor objects)
+      auto kind = (jsonl::Kind)(*k)[col];
+      if (kind == jsonl::Kind::Missing || kind == jsonl::Kind::Null) continue;
+      if (kind != jsonl::Kind::Number && kind != jsonl::Kind::String) {
+        nonEmpty++;
+        continue;
+      }
+    }
     if (Trim(c).empty()) continue;
     nonEmpty++;
     double v;
@@ -1057,8 +1472,54 @@ void Table::SetFilter(const wstring& text, int col) {
   if (data_) Start(false);
 }
 
+bool Table::SourceAt(uint64_t record, size_t off, size_t n, int64_t& line, int64_t& colUnits, int64_t& len) {
+  if (!data_ || record >= Records()) return false;
+  string u;
+  ReadRecord(record, u);
+  off = std::min(off, u.size());
+  n = std::min(n, u.size() - off);
+  size_t nl = u.find('\n', off);
+  if (nl != string::npos && off + n > nl) n = nl - off;
+  return SourceIn(record, u, off, off + n, line, colUnits, len);
+}
+
 bool Table::SourcePos(uint64_t record, uint32_t col, int64_t& line, int64_t& colUnits, int64_t& len) {
   if (!data_ || record >= Records()) return false;
+  const Data& d = *data_;
+  // within the record (UTF-8): the field's start and end
+  string u;
+  ReadRecord(record, u);
+  size_t fs, fe;
+  if (d.jsonl) {  // the value's text in the line; a record that is not valid: the error
+    fs = 0;
+    while (fs < u.size() && (u[fs] == ' ' || u[fs] == '\t' || u[fs] == '\r' || u[fs] == '\n')) fs++;
+    if (fs + 3 <= u.size() && u.compare(fs, 3, "\xEF\xBB\xBF") == 0) fs += 3;
+    fe = fs;
+    size_t pos = 0;
+    std::string_view raw;
+    if (BadFields(record) >= 0) {
+      if (BadFields(record) == 0 && !jsonl::Validate(u, &pos)) fs = fe = std::min(pos, u.size());
+    } else if (col < cols_.size() && jsonl::Find(u, cols_[col].path, raw) &&
+               !(cols_[col].path.empty() && raw[0] == '{')) {
+      fs = (size_t)(raw.data() - u.data());
+      fe = fs + raw.size();
+    }
+    // (a value never spans lines: up to the line's end)
+    size_t nl = u.find('\n', fs);
+    if (nl != string::npos && fe > nl) fe = nl;
+  } else {
+    std::vector<string> f;
+    std::vector<size_t> st;
+    SplitRecord(u, d.delim, f, &st);
+    fs = col < st.size() ? st[col] : u.size();
+    fe = col + 1 < st.size() ? st[col + 1] - 1 : u.size();
+  }
+  while (fe > fs && (u[fe - 1] == '\n' || u[fe - 1] == '\r')) fe--;
+  return SourceIn(record, u, fs, fe, line, colUnits, len);
+}
+
+bool Table::SourceIn(uint64_t record, const string& u, size_t fs, size_t fe, int64_t& line, int64_t& colUnits,
+                     int64_t& len) {
   const Data& d = *data_;
   int unit = d.Unit();
   bool be = d.fmt.enc == Enc::UTF16BE;
@@ -1090,15 +1551,7 @@ bool Table::SourcePos(uint64_t record, uint32_t col, int64_t& line, int64_t& col
     }
     CloseHandle(h);
   }
-  // within the record (UTF-8): the field's start, its line and column
-  string u;
-  ReadRecord(record, u);
-  std::vector<string> f;
-  std::vector<size_t> st;
-  SplitRecord(u, d.delim, f, &st);
-  size_t fs = col < st.size() ? st[col] : u.size();
-  size_t fe = col + 1 < st.size() ? st[col + 1] - 1 : u.size();
-  while (fe > fs && (u[fe - 1] == '\n' || u[fe - 1] == '\r')) fe--;
+  // within the record: the field's line and column
   size_t ls = 0;
   for (size_t i = 0; i < fs; i++)
     if (u[i] == '\n') line++, ls = i + 1;

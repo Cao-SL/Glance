@@ -640,14 +640,15 @@ void Run(std::shared_ptr<Core> c) {
   }
 }
 
-void Push(Job j) {
-  if (!g) return;
+void PushTo(const std::shared_ptr<Core>& c, Job j) {
+  if (!c) return;
   {
-    std::lock_guard lk(g->qmu);
-    g->q.push_back(std::move(j));
+    std::lock_guard lk(c->qmu);
+    c->q.push_back(std::move(j));
   }
-  g->cv.notify_one();
+  c->cv.notify_one();
 }
+void Push(Job j) { PushTo(g, std::move(j)); }
 }  // namespace
 
 bool Enabled() { return g != nullptr; }
@@ -732,8 +733,28 @@ void Accept(const wstring& path) {
   if (onChanged) onChanged();
 }
 
-bool Revert(const wstring& path, wstring* err) {
-  if (!g) return false;
+namespace {
+bool RevertIn(const std::shared_ptr<Core>& g, const wstring& path, wstring* err);  // (any thread: c, not the global)
+}  // namespace
+
+bool Revert(const wstring& path, wstring* err) { return g && RevertIn(g, path, err); }
+
+bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done) {
+  struct R {
+    std::vector<wstring> errors;
+  };
+  auto r = std::make_shared<R>();
+  std::shared_ptr<Core> c = g;  // (the folder's tracker as it is now: closed meanwhile, its revert still ends)
+  return RunSoon([r, c, paths] {
+    for (auto& p : paths) {
+      wstring err;
+      if (c && !RevertIn(c, p, &err)) r->errors.push_back(PathName(p) + L": " + err);
+    }
+  }, [r, done = std::move(done)] { done(r->errors); });
+}
+
+namespace {
+bool RevertIn(const std::shared_ptr<Core>& g, const wstring& path, wstring* err) {
   string id;
   {
     std::lock_guard lk(g->smu);
@@ -770,14 +791,46 @@ bool Revert(const wstring& path, wstring* err) {
     SHCreateDirectoryExW(nullptr, PathParent(path).c_str(), nullptr);
     if (!WriteAtomic(path, bytes, err)) return false;
   }
-  Push({kChanged, path, L"", false});  // the watcher reports it too; this keeps the list snappy
+  PushTo(g, {kChanged, path, L"", false});  // the watcher reports it too; this keeps the list snappy
   return true;
 }
+}  // namespace
+
+namespace {
+bool SidesIn(const std::shared_ptr<Core>& g, const wstring& path, string& base, string& cur);  // (any thread)
+bool DiffTextIn(const std::shared_ptr<Core>& g, const wstring& path, string& out);
+}  // namespace
 
 bool Sides(const wstring& path, string& base, string& cur) {
   base.clear();
   cur.clear();
-  if (!g) return false;
+  return g && SidesIn(g, path, base, cur);
+}
+
+bool DiffText(const wstring& path, string& out) {
+  out.clear();
+  return g && DiffTextIn(g, path, out);
+}
+
+std::function<bool(string& base, string& cur)> SidesReader(const wstring& path) {
+  if (!g) return nullptr;
+  return [c = g, path](string& base, string& cur) {
+    base.clear();
+    cur.clear();
+    return SidesIn(c, path, base, cur);
+  };
+}
+
+std::function<bool(string& out)> DiffTextReader(const wstring& path) {
+  if (!g) return nullptr;
+  return [c = g, path](string& out) {
+    out.clear();
+    return DiffTextIn(c, path, out);
+  };
+}
+
+namespace {
+bool SidesIn(const std::shared_ptr<Core>& g, const wstring& path, string& base, string& cur) {
   string id;
   {
     std::lock_guard lk(g->smu);
@@ -793,10 +846,7 @@ bool Sides(const wstring& path, string& base, string& cur) {
   return true;
 }
 
-bool DiffText(const wstring& path, string& out) {
-
-  out.clear();
-  if (!g) return false;
+bool DiffTextIn(const std::shared_ptr<Core>& g, const wstring& path, string& out) {
   string id;
   uint64_t cp;
   {
@@ -841,6 +891,7 @@ bool DiffText(const wstring& path, string& out) {
   }
   return true;
 }
+}  // namespace
 
 wstring TimeText(uint64_t ms) {
   if (!ms) return L"";

@@ -1,7 +1,10 @@
 #include "netio.h"
 
 #include "chrome.h"
+#include "editor.h"
 #include "gfx.h"
+#include "hugedoc.h"
+#include "localhistory.h"
 #include "workbench.h"
 
 namespace netio {
@@ -130,6 +133,58 @@ bool WroteRecently(const wstring& path) {
   return false;
 }
 
+namespace {
+std::vector<wstring> g_renames;  // the paths being renamed (moved from)
+struct Held {
+  uint64_t token = 0;  // its entry in g_writes (Saving is true meanwhile)
+  std::weak_ptr<Doc> doc;
+  int autoSave = 0;
+  wstring from;  // the rename it waits for
+};
+std::vector<Held> g_held;
+}  // namespace
+
+void RenameBegin(const wstring& from) { g_renames.push_back(from); }
+
+bool HoldSave(const DocPtr& d, int autoSave) {
+  if (!d || d->path.empty() || Saving(d.get())) return false;
+  for (auto& r : g_renames) {
+    if (!PathUnder(d->path, r)) continue;
+    g_held.push_back({SaveBegin(d, d->path, 0), d, autoSave, r});
+    return true;
+  }
+  return false;
+}
+
+void RenameEnd(const wstring& from) {
+  if (auto it = std::find_if(g_renames.begin(), g_renames.end(), [&](const wstring& r) { return IEq(r, from); });
+      it != g_renames.end())
+    g_renames.erase(it);
+  std::vector<Held> go;
+  for (auto it = g_held.begin(); it != g_held.end();) {
+    if (IEq(it->from, from)) {
+      go.push_back(std::move(*it));
+      it = g_held.erase(it);
+    } else ++it;
+  }
+  for (auto& h : go) {
+    SaveEnded e = SaveEnd(h.token);
+    DocPtr d = h.doc.lock();
+    if (!d || !g_wb) continue;
+    auto& docs = g_wb->Docs();
+    if (std::find(docs.begin(), docs.end(), d) == docs.end()) continue;  // (closed: it waited for this, so not dirty)
+    int level = h.autoSave;  // (asked again meanwhile: by hand wins)
+    if (e.again >= 0 && (e.again == 0 || level == 0)) level = 0;
+    if (d->dirty || (d->huge && d->huge->Edited()))
+      if (EditorGroup* g = g_wb->ActiveGroup()) g->Save(d.get(), false, level);
+    if (e.history) {  // (a save before closing: kept in local history once written)
+      if (Saving(d.get())) RecordHistory(d.get());
+      else if (!d->dirty) lhist::Saved(d->path);
+    }
+    if (e.recheck && !Saving(d.get())) g_wb->ReloadIfChanged(d.get());
+  }
+}
+
 bool WaitSaves(const std::vector<Doc*>* docs) {
   auto pending = [docs] {
     for (auto& w : g_writes) {
@@ -153,9 +208,11 @@ bool WaitSaves(const std::vector<Doc*>* docs) {
   if (!pending()) return true;
   wstring names;
   int n = 0;
+  bool net = false;  // (else only large local files, saved on a worker)
   for (auto& w : g_writes) {
     if (docs && (w.doc.expired() || std::find(docs->begin(), docs->end(), w.raw) == docs->end())) continue;
     if (++n <= 6) names += L"\n" + w.target;
+    net = net || IsNetworkPath(w.target);
   }
   if (n > 6) names += Format(L"\n…（共 %d 个文件）", n);
   g_waitDone = false;
@@ -163,8 +220,8 @@ bool WaitSaves(const std::vector<Doc*>* docs) {
   g_waitPending = pending;
   SetTimer(g_mainHwnd, kWaitTimer, 100, WaitTick);
   g_waitHook = SetWindowsHookExW(WH_CBT, WaitHook, nullptr, GetCurrentThreadId());
-  g_wb->Ask(L"正在保存到网络位置:" + names +
-                L"\n\n保存完成后会自动继续。网络很慢或已断开时可能要等几十秒。\n"
+  g_wb->Ask((net ? L"正在保存到网络位置:" : L"正在保存:") + names +
+                (net ? L"\n\n保存完成后会自动继续。网络很慢或已断开时可能要等几十秒。\n" : L"\n\n保存完成后会自动继续。\n") +
                 L"“停止等待”: 先回到编辑器，保存仍在后台进行，完成或失败时会在状态栏提示。",
             MB_OK | MB_ICONINFORMATION);
   KillTimer(g_mainHwnd, kWaitTimer);
@@ -209,8 +266,9 @@ void AddStatusItems(std::vector<StatusItem>& items) {
     it.icon = ic::Sync;
     it.text = shown.size() == 1 ? L"正在保存 " + PathName(shown[0]->target) + L"…"
                                 : Format(L"正在保存 %d 个文件…", (int)shown.size());
-    it.tip = L"正在保存到网络位置:";
-    for (auto* w : shown) it.tip += L"\n" + w->target;
+    bool net = false;
+    for (auto* w : shown) it.tip += L"\n" + w->target, net = net || IsNetworkPath(w->target);
+    it.tip = (net ? L"正在保存到网络位置:" : L"正在保存:") + it.tip;
     it.tip += L"\n完成之前标签上的圆点不会消失；失败时会提示，更改仍保留在编辑器中。";
     items.push_back(std::move(it));
   }

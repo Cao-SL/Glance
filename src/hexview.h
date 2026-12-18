@@ -13,6 +13,11 @@
 // writes just the changed bytes in place (a 4 GB file is never read or copied): first asking 覆盖 / 取消 if the file
 // changed on disk since, and keeping the file's content in local history when it is a text file within its size
 // limit. Read-only files refuse edits.
+// On a network path (a share that may be slow or not answer) the UI thread never touches the file: blocks are read
+// on a worker (one read at a time per view; rows not read yet stay blank, 正在读取… over them once it takes long),
+// the size comes from the document (looked at on a worker when it was opened or changed), copying reads the
+// selection on a worker, and Ctrl+S looks at the file and writes the bytes on a worker (netio: 正在保存…, closing
+// waits for it; 覆盖 / 取消 is asked when it comes back).
 #pragma once
 #include "doc.h"
 #include "pane.h"
@@ -87,8 +92,19 @@ class HexView : public Pane {
   };
   std::vector<Block> cache_;
   uint64_t clock_ = 0;
+  // network path: blocks read on a worker
+  bool net_ = false;
+  bool reading_ = false;      // a worker reads blocks for this view
+  bool readLate_ = false;     // ... and it is taking long (正在读取… over the rows)
+  bool netSlow_ = false;      // the last read was late: the next one does not wait for it either
+  uint64_t gen_ = 0;          // SetDoc / Reload: what a worker read for an earlier one is dropped
+  uint64_t retryAt_ = 0;      // a failed open of the file is tried again from then (NowMs)
+  int readOnlyAttr_ = -1;     // the file's read-only attribute as the worker saw it (-1 not known yet)
+  std::shared_ptr<char> alive_ = std::make_shared<char>(0);  // (workers hold it weakly: the view went away)
 
   void Load(uint64_t from, uint64_t to);  // the blocks covering [from, to)
+  void LoadNet(const std::vector<uint64_t>& missing);  // on a worker; the view is repainted when they come
+  void CopyNet(uint64_t lo, uint64_t n, bool asText);  // Copy on a network path: read on a worker
   int ByteAt(uint64_t off);               // -1: not read / unreadable (the file's byte: Value adds the edits)
   int Value(uint64_t off);                // the byte as shown: typed over, or the file's (loaded if need be)
   bool Edited(uint64_t off) const;        // typed over, not saved

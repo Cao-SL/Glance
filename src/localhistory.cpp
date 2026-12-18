@@ -1268,6 +1268,16 @@ void CompareCurrentWith(const wstring& path, const Version& v, const string& lef
                                d && d->dirty ? L"当前 (编辑器中未保存的内容)" : gone ? L"当前 (已删除)" : L"当前",
                                Format(L"lh:cur:%llu:", (unsigned long long)v.time) + Lower(path), path);
   c->diffReload = load;
+  if (IsNetworkPath(path))  // the file on disk (not open in the editor) is read again on a worker
+    c->diffReloadOff = [weak, path, left]() -> Workbench::DiffRead {
+      DocPtr d = weak.lock();
+      if (d && d->kind == DocKind::Text && d->sdoc) return nullptr;  // (the buffer: right here)
+      return [path, left](string& l, string& r) {
+        l = left;
+        netio::TestDelay(path);
+        return CurrentText({}, path, r);
+      };
+    };
   if (d) {
     c->diffSource = d;
     c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);

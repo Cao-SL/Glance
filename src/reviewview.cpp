@@ -257,7 +257,9 @@ void ReviewView::OpenDiff(int row) {
 void ReviewView::OpenFile(int row) {
   if (row < 0 || row >= (int)review::Entries().size()) return;
   wstring path = review::Entries()[row].path;
-  if (IsFile(path)) g_wb->OpenFile(path);
+  // (a network path is not looked at here, the share may be slow: the entry says whether it was deleted, and OpenFile
+  // looks on a worker)
+  if (IsNetworkPath(path) ? review::Entries()[row].letter != L'D' : IsFile(path)) g_wb->OpenFile(path);
   else g_wb->Notify(L"文件已被删除: " + path, 1);
 }
 
@@ -281,6 +283,16 @@ void ReviewView::Revert(int row) {
                : e.letter == L'D' ? L"这个文件已被删除，还原会按检查点时的内容重新创建它。"
                                   : L"文件会恢复为检查点时的内容。" + RevertKeeps();
   if (g_wb->Ask(L"还原 " + PathName(e.path) + L"？\n\n" + what, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+  if (IsNetworkPath(e.path)) {  // (kept in local history, moved or written on a worker: the share may be slow)
+    auto late = std::make_shared<bool>(false);
+    wstring name = PathName(e.path);
+    *late = review::RevertSoon({e.path}, [late, name](const std::vector<wstring>& errors) {
+      if (!errors.empty()) g_wb->Notify(L"还原失败: " + errors[0], 2);
+      else if (*late) g_wb->Notify(L"已还原 " + name);
+    });
+    if (*late) g_wb->Notify(L"正在还原 " + name + L"（网络位置）…");
+    return;
+  }
   wstring err;
   if (!review::Revert(e.path, &err)) g_wb->Notify(L"还原失败: " + err, 2);
 }
@@ -307,6 +319,20 @@ void ReviewView::RevertAll() {
                 RevertKeeps();
   if (unknown) msg += Format(L"\n\n另有 %d 个文件更改前的内容未知，不会改动。", unknown);
   if (g_wb->Ask(msg, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+  std::vector<wstring> net;
+  for (auto& e : list)
+    if (e.hasBase && IsNetworkPath(e.path)) net.push_back(e.path);
+  if (!net.empty()) {  // a folder on a network path: all of them on a worker, one after another
+    for (auto& e : list)
+      if (e.hasBase && !IsNetworkPath(e.path)) net.push_back(e.path);
+    auto late = std::make_shared<bool>(false);
+    *late = review::RevertSoon(net, [late, n = (int)net.size()](const std::vector<wstring>& errors) {
+      if (!errors.empty()) g_wb->Notify(Format(L"有 %d 个文件还原失败。", (int)errors.size()) + L" " + errors[0], 2);
+      else if (*late) g_wb->Notify(Format(L"已还原 %d 个文件。", n));
+    });
+    if (*late) g_wb->Notify(Format(L"正在还原 %d 个文件（网络位置）…", (int)net.size()));
+    return;
+  }
   int failed = 0;
   for (auto& e : list) {
     if (!e.hasBase) continue;

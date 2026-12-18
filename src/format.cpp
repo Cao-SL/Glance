@@ -8,6 +8,7 @@
 #include "gfx.h"
 #include "languages.h"
 #include "linediff.h"
+#include "netio.h"
 #include "proc.h"
 #include "settings.h"
 #include "textio.h"
@@ -313,6 +314,10 @@ wstring ExpandVars(wstring s, const wstring& file, const wstring& folder) {
   return s;
 }
 
+// the folder open in the window (a resolve on a worker reads the copy taken when it was asked: ResolveSoon)
+thread_local const wstring* t_root = nullptr;
+wstring WindowRoot() { return t_root ? *t_root : g_wb ? g_wb->root : wstring(); }
+
 // user commands: .glance/format.json (nearest, walking up) and glance.ini [formatters]. Keys: "*.ext" patterns
 // (matched on the file name) or language ids; "" turns formatting off for those files.
 bool Override(const wstring& path, const wstring& langId, const std::vector<wstring>& dirs, Spec& sp) {
@@ -381,7 +386,7 @@ bool Override(const wstring& path, const wstring& langId, const std::vector<wstr
     size_t eq = kv.find(L'=');
     if (eq != wstring::npos && kv[0] != L';') entries.emplace_back(Trim(kv.substr(0, eq)), Trim(kv.substr(eq + 1)));
   }
-  wstring root = g_wb && !g_wb->root.empty() && PathUnder(path, g_wb->root) ? g_wb->root : PathParent(path);
+  wstring top = WindowRoot(), root = !top.empty() && PathUnder(path, top) ? top : PathParent(path);
   return pick(entries, L"glance.ini [formatters]", root);
 }
 
@@ -555,6 +560,10 @@ Spec Resolve(const wstring& path, const wstring& langId, const wstring& langName
 namespace {
 std::mutex g_cacheMu;
 std::unordered_map<wstring, std::pair<uint64_t, Spec>> g_cache;  // path|lang -> (when, spec)
+// path|lang -> who waits for it (ResolveSoon; UI thread)
+std::unordered_map<wstring, std::shared_ptr<std::vector<std::function<void(const Spec&)>>>> g_resolving;
+// a network path: looked up much less often (each lookup there can take seconds)
+uint64_t CacheMs(const wstring& path) { return IsNetworkPath(path) ? 30000 : 3000; }
 }  // namespace
 
 Spec ResolveFor(const Doc* d) {
@@ -568,13 +577,60 @@ Spec ResolveFor(const Doc* d) {
   uint64_t now = NowMs();
   {
     std::lock_guard lk(g_cacheMu);
-    if (auto it = g_cache.find(key); it != g_cache.end() && now - it->second.first < 3000) return it->second.second;
+    if (auto it = g_cache.find(key); it != g_cache.end() && now - it->second.first < CacheMs(d->path)) return it->second.second;
   }
   Spec sp = Resolve(d->path, id, name);
   std::lock_guard lk(g_cacheMu);
   if (g_cache.size() > 200) g_cache.clear();
   g_cache[key] = {now, sp};
   return sp;
+}
+
+// ResolveFor without waiting for a share that is slow to answer: a file on a network path is resolved on a worker
+// (each of the many files looked for walking up its folders can take long). True with *out when known within the
+// wait (or cached: kept 30 s there); else false and `then` runs on the UI thread with the answer (callers asking
+// for the same file meanwhile wait for the same resolve). A local file: ResolveFor, right here.
+bool ResolveSoon(const Doc* d, Spec* out, std::function<void(const Spec&)> then) {
+  if (!d || d->path.empty() || !IsNetworkPath(d->path)) {
+    if (out) *out = ResolveFor(d);
+    return true;
+  }
+  wstring id = d->lang ? d->lang->id : L"", name = d->lang ? d->lang->name : L"", path = d->path;
+  wstring key = Lower(path) + L"|" + id;
+  {
+    std::lock_guard lk(g_cacheMu);
+    if (auto it = g_cache.find(key); it != g_cache.end() && NowMs() - it->second.first < CacheMs(path)) {
+      if (out) *out = it->second.second;
+      return true;
+    }
+  }
+  if (auto it = g_resolving.find(key); it != g_resolving.end()) {
+    if (then) it->second->push_back(std::move(then));
+    return false;
+  }
+  auto waiters = std::make_shared<std::vector<std::function<void(const Spec&)>>>();
+  if (then) waiters->push_back(std::move(then));
+  g_resolving[key] = waiters;
+  auto sp = std::make_shared<Spec>();
+  auto late = std::make_shared<bool>(false);
+  wstring root = g_wb ? g_wb->root : wstring();
+  *late = RunSoon([sp, path, id, name, root] {
+    netio::TestDelay(path);
+    t_root = &root;
+    *sp = Resolve(path, id, name);
+    t_root = nullptr;
+  }, [sp, key, waiters, late] {
+    {
+      std::lock_guard lk(g_cacheMu);
+      if (g_cache.size() > 200) g_cache.clear();
+      g_cache[key] = {NowMs(), *sp};
+    }
+    g_resolving.erase(key);
+    if (*late)
+      for (auto& w : *waiters) w(*sp);
+  });
+  if (!*late && out) *out = *sp;
+  return !*late;
 }
 
 // ---------------------------------------------------------------- running a formatter
@@ -819,6 +875,8 @@ struct Job {
   bool save = false;      // save the document once done
   bool saved = false;     // the save's time budget ran out: saved without formatting already
   bool launched = false;
+  bool resolving = false;  // its formatter is still being looked for (a network path: ResolveSoon); not launched yet
+  sptr_t selA = 0, selB = 0;  // selection: the range asked for (in the snapshot)
   bool userCancel = false;
   uint64_t started = 0;   // launch time
   uint64_t saveFrom = 0;  // when a save was asked of a job already running (its budget counts from then)
@@ -874,7 +932,7 @@ void Pump() {
   int running = 0;
   for (auto& j : g_jobs) running += j->launched;
   for (auto& j : g_jobs)
-    if (!j->launched && running < kMaxParallel) Launch(j), running++;
+    if (!j->launched && !j->resolving && running < kMaxParallel) Launch(j), running++;
   if (!g_jobs.empty()) SetTimer(g_mainHwnd, kTickTimer, 200, Tick);
   else KillTimer(g_mainHwnd, kTickTimer);
 }
@@ -887,6 +945,8 @@ void SaveUnformatted(const std::shared_ptr<Job>& job) {
   if (!d) return;
   SaveNow(d);
   g_last = L"saved-unformatted";
+  if (job->resolving)  // (a network path: looking for its formatter's configuration took the whole budget)
+    return g_wb->Notify(Format(L"在 %.1f 秒内没有找到格式化工具的配置（网络位置）：已保存，未格式化。", SaveBudget() / 1000.0), 1);
   g_wb->Notify(Format(L"%s 在 %.1f 秒内没有完成：已保存，未格式化。可以稍后用 Shift+Alt+F 格式化。", job->spec.name.c_str(),
                       SaveBudget() / 1000.0),
                1);
@@ -896,11 +956,11 @@ void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD) {
   uint64_t now = NowMs();
   std::vector<std::shared_ptr<Job>> late;
   for (auto& j : g_jobs)
-    if (j->save && !j->saved && j->launched && now - std::max(j->started, j->saveFrom) > SaveBudget()) late.push_back(j);
+    if (j->save && !j->saved && (j->launched || j->resolving) && now - std::max(j->started, j->saveFrom) > SaveBudget()) late.push_back(j);
   for (auto& j : late) SaveUnformatted(j);
   int sec = -1;
   for (auto& j : g_jobs)
-    if (j->launched) sec = std::max(sec, (int)((now - j->started) / 1000));
+    if (j->launched || j->resolving) sec = std::max(sec, (int)((now - j->started) / 1000));
   if (sec != g_lastSecond) {
     g_lastSecond = sec;
     g_wb->UpdateStatus();
@@ -1016,13 +1076,16 @@ std::shared_ptr<Job> JobOf(const Doc* d) {
 }
 
 // the range arguments for the selection of view `g` (its main selection; empty: the caret's line)
-wstring RangeArgs(const Spec& sp, EditorGroup* g, const string& snap, int eol) {
-  sptr_t a = g->sci(SCI_GETSELECTIONSTART), b = g->sci(SCI_GETSELECTIONEND);
+void SelectionRange(EditorGroup* g, sptr_t& a, sptr_t& b) {
+  a = g->sci(SCI_GETSELECTIONSTART), b = g->sci(SCI_GETSELECTIONEND);
   if (a == b) {  // the caret's line
     sptr_t l = g->sci(SCI_LINEFROMPOSITION, a);
     a = g->sci(SCI_POSITIONFROMLINE, l);
     b = g->sci(SCI_GETLINEENDPOSITION, l);
   }
+}
+// the range arguments for bytes a..b of the snapshot
+wstring RangeArgs(const Spec& sp, sptr_t a, sptr_t b, const string& snap, int eol) {
   string lf = ToLf(snap, eol);
   size_t la = eol == SC_EOL_CRLF ? LfOffset(snap, (size_t)a) : (size_t)a, lb = eol == SC_EOL_CRLF ? LfOffset(snap, (size_t)b) : (size_t)b;
   LineCol ca = LineColOf(lf, la), cb = LineColOf(lf, lb);
@@ -1056,34 +1119,78 @@ bool Start(const DocPtr& d, bool selection, bool save) {
     }
     return say(L"正在格式化 " + d->title + L"…", 0);
   }
-  Spec sp = ResolveFor(d.get());
-  if (!sp.found) {
-    if (save) {
-      if (sp.configured && g_warnedMissing.insert(sp.name).second) g_wb->Notify(L"保存时没有格式化: " + sp.missing, 1);
+  // what the formatter is (found: the job takes it; else the reason is said, or a save goes on unformatted)
+  auto take = [save, selection](const Spec& sp, const std::function<bool(const wstring&)>& refuse) {
+    if (!sp.found) {
+      if (save) {
+        if (sp.configured && g_warnedMissing.insert(sp.name).second) g_wb->Notify(L"保存时没有格式化: " + sp.missing, 1);
+        return false;
+      }
+      g_last = L"none";
+      g_wb->Notify(sp.missing, 1);
       return false;
     }
-    g_last = L"none";
-    g_wb->Notify(sp.missing, 1);
-    return false;
+    if (selection && !sp.ranges) return refuse(sp.name + L" 不支持只格式化选定内容。可以用“格式化文档” (Shift+Alt+F)。");
+    return true;
+  };
+  string snapshot = DocText(d.get());
+  if (snapshot.size() > kMaxBytes) return say(L"文件太大 (超过 16 MB)，不做格式化。");
+  sptr_t selA = 0, selB = 0;
+  if (selection) {
+    EditorGroup* g = g_wb->ActiveGroup();
+    if (!g || g->Attached() != d.get()) return say(L"格式化选定内容只对当前编辑器有效。");
+    SelectionRange(g, selA, selB);
   }
-  if (selection && !sp.ranges) return say(sp.name + L" 不支持只格式化选定内容。可以用“格式化文档” (Shift+Alt+F)。");
   auto job = std::make_shared<Job>();
   job->id = ++g_jobSeq;
   job->doc = d;
   job->raw = d.get();
-  job->spec = sp;
-  job->snapshot = DocText(d.get());
-  if (job->snapshot.size() > kMaxBytes) return say(L"文件太大 (超过 16 MB)，不做格式化。");
+  job->snapshot = std::move(snapshot);
   job->eol = d->fmt.eol;
   job->save = save;
   job->selection = selection;
-  if (selection) {
-    EditorGroup* g = g_wb->ActiveGroup();
-    if (!g || g->Attached() != d.get()) return say(L"格式化选定内容只对当前编辑器有效。");
-    job->rangeArgs = RangeArgs(sp, g, job->snapshot, job->eol);
+  job->selA = selA;
+  job->selB = selB;
+  Spec sp;
+  // a network path: its formatter is looked for on a worker; the job waits for it (shown as formatting; a save's
+  // time budget counts from now; cancelled like a queued one)
+  bool known = ResolveSoon(d.get(), &sp, [job, take](const Spec& sp) {
+    if (std::find(g_jobs.begin(), g_jobs.end(), job) == g_jobs.end()) return;  // (cancelled meanwhile)
+    job->resolving = false;
+    DocPtr d = job->doc.lock();
+    auto drop = [&] {
+      g_jobs.erase(std::remove(g_jobs.begin(), g_jobs.end(), job), g_jobs.end());
+      Pump();
+      g_lastSecond = -1;
+      g_wb->UpdateStatus();
+    };
+    if (!d || !d->sdoc) return g_last = L"closed", drop();
+    if (job->saved) return drop();  // (its budget ran out: saved unformatted already)
+    if (!take(sp, [&](const wstring& m) {
+          if (!job->save) g_wb->Notify(m, 1), g_last = L"refused: " + m;
+          return false;
+        })) {
+      drop();
+      if (job->save) SaveNow(d);  // (the save waited for this job)
+      return;
+    }
+    job->spec = sp;
+    if (job->selection) job->rangeArgs = RangeArgs(sp, job->selA, job->selB, job->snapshot, job->eol);
+    g_last = L"running";
+    Pump();
+    g_lastSecond = -1;
+    g_wb->UpdateStatus();
+  });
+  if (known) {
+    if (!take(sp, say)) return false;
+    job->spec = sp;
+    if (selection) job->rangeArgs = RangeArgs(sp, selA, selB, job->snapshot, job->eol);
+  } else {
+    job->resolving = true;
+    job->started = NowMs();
   }
   g_jobs.push_back(job);
-  g_last = L"running";
+  g_last = known ? L"running" : L"resolving";
   Pump();
   g_lastSecond = -1;
   g_wb->UpdateStatus();
@@ -1299,8 +1406,9 @@ void ToggleOnSave() {
   }
   wstring m = L"保存时格式化: 开";
   if (Doc* d = g_wb->ActiveDoc(); d && !d->path.empty()) {
-    Spec sp = ResolveFor(d);
-    m += sp.found ? L" · 此文件将用 " + sp.name + L" 格式化" : L" · 此文件没有配置格式化工具，保存时不做更改";
+    Spec sp;
+    if (ResolveSoon(d, &sp, nullptr))  // (a network path not answering at once: said without the detail)
+      m += sp.found ? L" · 此文件将用 " + sp.name + L" 格式化" : L" · 此文件没有配置格式化工具，保存时不做更改";
   }
   g_wb->Notify(m);
 }
@@ -1310,7 +1418,9 @@ bool SelectionSupported(const Doc* d, wstring* why) {
     if (why) *why = L"文件未保存";
     return false;
   }
-  Spec sp = ResolveFor(d);
+  Spec sp;
+  // a network path not answering at once (asked on every right-click): offered, and said when it is run
+  if (!ResolveSoon(d, &sp, nullptr)) return true;
   if (!sp.found) {
     if (why) *why = L"未找到格式化工具";
     return false;
@@ -1344,9 +1454,10 @@ void AddStatusItems(std::vector<StatusItem>& items) {
     int sec = 0;
     wstring tip;
     for (auto& j : g_jobs) {
-      if (j->launched) sec = std::max(sec, (int)((now - j->started) / 1000));
+      if (j->launched || j->resolving) sec = std::max(sec, (int)((now - j->started) / 1000));
       DocPtr d = j->doc.lock();
-      tip += (tip.empty() ? L"" : L"\n") + j->spec.name + L" — " + (d ? d->title : L"?") + (j->launched ? L"" : L" (排队中)") +
+      tip += (tip.empty() ? L"" : L"\n") + (j->resolving ? wstring(L"查找格式化工具的配置（网络位置）") : j->spec.name) + L" — " +
+             (d ? d->title : L"?") + (j->launched || j->resolving ? L"" : L" (排队中)") +
              (j->save ? L"，完成后保存" : L"");
     }
     it.text = g_jobs.size() > 1 ? Format(L"正在格式化 %d 个文件…", (int)g_jobs.size()) : L"正在格式化…";

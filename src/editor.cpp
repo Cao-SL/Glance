@@ -29,6 +29,7 @@
 #include "languages.h"
 #include "linediff.h"
 #include "markdown.h"
+#include "mermaid.h"
 #include "proc.h"
 #include "quickpick.h"
 #include "scm.h"
@@ -57,10 +58,10 @@ inline int DiagSlot(int sev) { return 2 - std::clamp(sev, 0, 2); }  // indicator
 // line numbers, change markers, folding
 constexpr int kMarginDiag = 1, kMarginNumber = 2, kMarginChange = 3, kMarginFold = 4;
 
-// Markdown and SVG text documents can be shown in a preview tab.
+// Markdown, SVG and Mermaid (.mmd) text documents can be shown in a preview tab.
 bool Previewable(const Doc* d) {
   if (!d || d->kind != DocKind::Text || d->binary) return false;
-  return (d->lang && wcscmp(d->lang->id, L"markdown") == 0) || IsSvgDoc(d);
+  return (d->lang && wcscmp(d->lang->id, L"markdown") == 0) || IsSvgDoc(d) || mermaid::IsMermaidPath(d->path);
 }
 
 // ---------------------------------------------------------------- helper view & loading
@@ -91,7 +92,7 @@ void ReleaseDoc(Doc* d) {
     HelperSci()(SCI_RELEASEDOCUMENT, 0, d->sdoc);
     d->sdoc = 0;
   }
-  d->huge.reset();
+  HugeDoc::Discard(std::move(d->huge));  // (network path: its indexer may be waiting for the share; stopped on a worker)
 }
 
 static void DetectIndent(Doc* d, const char* p, size_t n) {
@@ -235,7 +236,18 @@ bool EditorGroup::CreateGroup(HWND parent) {
   sticky = std::make_unique<StickyScroll>(this);
   huge = std::make_unique<HugeView>();
   huge->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
-  huge->onState = [this] { g_wb->UpdateStatus(); };
+  huge->onState = [this] {
+    // the tab's unsaved mark follows the document's edits, as a text tab's follows its save point: closing the tab or
+    // the window asks about them (and waits for a save of them to a network path still being written)
+    Doc* d = Current();
+    if (d && d->kind == DocKind::Huge && d->huge && d->huge == huge->GetDoc() && d->huge->Dirty() != d->dirty) {
+      d->dirty = d->huge->Dirty();
+      if (int i = IndexOf(d); d->dirty && i == previewTab) previewTab = -1;
+      g_wb->DocChanged(d);
+      return;
+    }
+    g_wb->UpdateStatus();
+  };
   huge->onFocus = [this] { g_wb->SetActiveGroup(this); };
   md = std::make_unique<MarkdownView>();
   md->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
@@ -789,7 +801,7 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   if (d->kind == DocKind::Image || e == L"svg") return col = Hex(0xA074C4), ic::FileMedia;
   if (e == L"md" || e == L"markdown") return col = Hex(0x519ABA), ic::Markdown;
   if (e == L"csv" || e == L"tsv" || e == L"tab" || e == L"psv") return col = Hex(0x89D185), (wchar_t)0xEBB7;  // (codicon table)
-  if (e == L"json" || e == L"jsonc") return col = Hex(0xCBCB41), ic::Json;
+  if (e == L"json" || e == L"jsonc" || e == L"jsonl" || e == L"ndjson" || e == L"jsonlines") return col = Hex(0xCBCB41), ic::Json;
   if (e == L"cpp" || e == L"cc" || e == L"cxx" || e == L"c" || e == L"h" || e == L"hpp") return col = Hex(0x519ABA), ic::FileCode;
   if (e == L"js" || e == L"mjs" || e == L"ts" || e == L"tsx" || e == L"jsx") return col = Hex(0xCBCB41), ic::FileCode;
   if (e == L"py") return col = Hex(0x3572A5), ic::FileCode;
@@ -2246,6 +2258,7 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   if (!d) return false;
   if (d->kind == DocKind::Hex) {  // the bytes typed over, in place (never under another name, never auto-saved)
     if (saveAs) g_wb->Notify(L"十六进制视图不能另存为；Ctrl+S 把修改的字节写回原文件。", 1);
+    if (!saveAs && !autoSave && netio::HoldSave(g_wb->Share(d), 0)) return true;  // (renamed meanwhile: see below)
     return !saveAs && !autoSave && hexview::Save(d);
   }
   if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->binary)
@@ -2260,6 +2273,9 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
     netio::SaveAgain(d, autoSave);
     return true;
   }
+  // the file tree is renaming it (or a folder above it) on a network path: written once that is done, under the new
+  // name (written now, it would bring the old name back)
+  if (!saveAs && netio::HoldSave(g_wb->Share(d), autoSave)) return true;
   NetOverwriteOk ok = std::exchange(g_netOverwriteOk, {});  // (覆盖 answered for this save to a network path)
   bool asked = ok.doc == d;
   auto started = std::chrono::steady_clock::now();
@@ -2288,9 +2304,27 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
     if (!d->huge->Edited() && target == d->path) return true;
     g_wb->Notify(L"正在保存 " + PathName(target) + L"...");
     std::weak_ptr<Doc> wd = g_wb->Share(d);
-    d->huge->SaveAsync(target, [wd, target](bool ok, wstring err) {
+    // registered as a write in flight like a text save to a network path (closing the tab or the window waits for it,
+    // another save follows it, the watcher's report of it is ours). Local files too: the write runs on a worker for
+    // seconds, and a window closed meanwhile would end the process under it (the edits lost)
+    uint64_t token = netio::SaveBegin(g_wb->Share(d), target, 0);
+    d->huge->SaveAsync(target, [wd, target, token](bool ok, wstring err) {
+      netio::SaveEnded e;
+      if (token) {
+        e = netio::SaveEnd(token);
+        if (ok) netio::Wrote(target);
+      }
       DocPtr dp = wd.lock();
-      if (!dp) return;
+      auto& docs = g_wb->Docs();
+      if (!dp || std::find(docs.begin(), docs.end(), dp) == docs.end()) {  // closed meanwhile: a failure is still said
+        if (!ok) g_wb->Notify(L"无法保存 \"" + PathName(target) + L"\": " + err, 2);
+        return;
+      }
+      ScopeExit again([&] {  // (asked for while it was written; a change on disk seen meanwhile)
+        if (e.recheck && !netio::Saving(dp.get())) g_wb->ReloadIfChanged(dp.get());
+        if (e.again >= 0 && dp->dirty && !netio::Saving(dp.get()))
+          if (EditorGroup* g = g_wb->ActiveGroup()) g->Save(dp.get(), false, e.again);
+      });
       if (!ok) {
         g_wb->Notify(L"保存失败: " + err, 2);
         return;
@@ -2298,7 +2332,9 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
       dp->path = target;
       dp->title = PathName(target);
       dp->dirty = false;
-      dp->mtime = FileTime(target);
+      // (network path: taken where the file was opened again, on a worker)
+      dp->mtime = IsNetworkPath(target) && dp->huge ? dp->huge->SavedTime() : FileTime(target);
+      if (e.history) lhist::Saved(target);  // (a save before closing)
       g_wb->DocChanged(dp.get());
       g_wb->Notify(L"已保存 " + target);
     });

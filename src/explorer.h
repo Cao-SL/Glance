@@ -121,6 +121,7 @@ class ExplorerView : public Pane {
   void RunMenuCommand(int cmd, Node* n);
   void Rename(Node* n);
   bool RenameTo(Node* n, wstring name);
+  bool RenameNet(const wstring& from, const wstring& target, bool wasExpanded);  // net_: on a worker
   Node* Find(const wstring& path, bool load);
   Node* TargetDir();
 

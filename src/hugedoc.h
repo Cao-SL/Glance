@@ -4,9 +4,14 @@
 #include "findbar.h"
 #include "textio.h"
 
-class HugeDoc {
+class HugeDoc : public std::enable_shared_from_this<HugeDoc> {
  public:
+  // Any thread (a file on a network path is opened on a worker: OpenNetFile).
   static std::shared_ptr<HugeDoc> Open(const wstring& path, wstring* err);
+  // Lets go of a document (the caller's reference). On a network path, when nothing else holds it, its indexer is
+  // stopped and its file closed on a worker (a read may be waiting for a share that does not answer), and the last
+  // reference is dropped on the UI thread after that. Any thread.
+  static void Discard(std::shared_ptr<HugeDoc> d);
   ~HugeDoc();
   // The same file opened again after it grew by appends (follow mode, logview.h; the caller checked the bytes it
   // had did not change): a new document with this one's encoding whose index resumes from this one's last
@@ -41,6 +46,9 @@ class HugeDoc {
   // Streams to a temp file then replaces the target; re-indexes afterwards. Runs on a worker thread.
   void SaveAsync(const wstring& target, std::function<void(bool ok, wstring err)> done);
   bool Saving() const { return saving_; }
+  // The file's time stamp right after the last save ended (taken where the file was reopened: on a worker for a
+  // network path), 0 before any.
+  uint64_t SavedTime() const { return savedTime_; }
 
   struct Hit {
     uint64_t line = 0;
@@ -114,6 +122,21 @@ class HugeDoc {
 
   bool Map(const wstring& p, wstring* err, bool detect = true);  // detect: the encoding from the first bytes
   void Unmap();
+  // Map in two halves: opening the file and reading its head (any thread), taking it over (the document's thread)
+  struct Opened {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    uint64_t size = 0;
+    string head;  // the first 64 KB (detect)
+    wstring err;
+    ~Opened() {
+      if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+  };
+  static bool OpenAt(const wstring& p, Opened& o, bool detect);
+  void Install(Opened& o, bool detect);
+  // the end of a save to a network path: the temp file moved over the target and opened again on a worker
+  void FinishSaveNet(std::shared_ptr<HugeDoc> self, wstring tmp, wstring target, std::function<void(bool, wstring)> done);
+  uint64_t savedTime_ = 0;
   void StartIndex();
   // indexes from line `fromLine`, which starts at byte `fromPos` (checkpoints_ holds those before it)
   void StartIndexAt(uint64_t fromLine, uint64_t fromPos);

@@ -1169,7 +1169,8 @@ void DiffView::PaintHeader(Canvas& c) {
   }
   // counts: "+N −M  ·  2 / 5"
   float rx = btn_[0].x - 10;
-  wstring nav = identical_ ? L"无更改"
+  wstring nav = doc_->diffLoading ? L"正在读取…"
+                : identical_ ? L"无更改"
                 : curHunk_ >= 0 ? Format(L"%d / %d", curHunk_ + 1, (int)hunks_.size())
                                 : Format(L"%d 处更改", (int)hunks_.size());
   float nw = gfx::TextWidth(nav, f);
@@ -1268,8 +1269,10 @@ void DiffView::Paint(Canvas& c) {
     float y = HeaderH();
     c.Fill(0, y, W(), BannerH(), Alpha(t.accent, 0.12f));
     c.Line(0, y + BannerH() - 0.5f, W(), y + BannerH() - 0.5f, Alpha(t.border, 0.6f));
-    c.Icon(ic::Info, 20, y + BannerH() / 2, t.accent, gfx::Role::IconSmall);
-    wstring msg = rows_.empty() ? L"两个版本都是空的" : eolOnly_ ? L"两个版本内容相同（仅行尾序列不同）" : L"两个版本内容相同";
+    bool loading = doc_->diffLoading;  // (OpenCompareSoon: the texts are being read from a network path)
+    c.Icon(loading ? ic::Sync : ic::Info, 20, y + BannerH() / 2, t.accent, gfx::Role::IconSmall);
+    wstring msg = loading ? L"正在读取…（网络位置）"
+                  : rows_.empty() ? L"两个版本都是空的" : eolOnly_ ? L"两个版本内容相同（仅行尾序列不同）" : L"两个版本内容相同";
     c.Text(msg, 34, y, W() - 40, BannerH(), t.fg);
   }
   float top = BodyTop(), bh = BodyH(), colW = ColW();
@@ -2249,10 +2252,11 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     CaretInfo(line, col, sc, sl);
     return Format(L"rows=%d hunks=%d cur=%d added=%d removed=%d identical=%d eolOnly=%d inline=%d pref=%d top=%d "
                   L"scrollY=%.0f scrollX=%.0f maxX=%.0f lineH=%.0f side=%d caret=%d:%d anchor=%d:%d line=%lld sel=%lld "
-                  L"layouts=%d diffMs=%d paintMs=%d w=%.0f",
+                  L"layouts=%d diffMs=%d paintMs=%d w=%.0f loading=%d",
                   (int)rows_.size(), (int)hunks_.size(), curHunk_, added_, removed_, identical_, eolOnly_, inline_,
                   inlinePref_, TopRow(), scrollY_, scrollX_, MaxScrollX(), lineH_, selSide_, caret_.row, caret_.col,
-                  anchor_.row, anchor_.col, (long long)line, (long long)sc, (int)layouts_.size(), diffMs_, paintMs_, W());
+                  anchor_.row, anchor_.col, (long long)line, (long long)sc, (int)layouts_.size(), diffMs_, paintMs_, W(),
+                  (int)(doc_ && doc_->diffLoading));
   };
   auto nums = [&] {
     std::vector<float> v;

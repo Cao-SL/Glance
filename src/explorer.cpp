@@ -1305,6 +1305,43 @@ void ExplorerView::NewEntry(bool folder) {
   if (name.empty()) return;
   std::replace(name.begin(), name.end(), L'/', L'\\');
   wstring path = PathJoin(dir->path, name);
+  if (net_) {  // created on a worker (the share may not answer: 正在创建…); the tree shows it when it is listed
+    struct R {
+      bool exists = false, ok = false;
+      wstring err;
+    };
+    auto r = std::make_shared<R>();
+    auto late = std::make_shared<bool>(false);
+    *late = RunSoon([r, path, folder] {
+      netio::TestDelay(path);
+      if ((r->exists = Exists(path))) return;
+      wstring parent = folder ? path : PathParent(path);  // (intermediate folders: "a\b\c.txt")
+      if (!IsDir(parent)) SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
+      if (folder) {
+        if (!(r->ok = IsDir(path))) r->err = LastErrorText();
+        return;
+      }
+      HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (!(r->ok = h != INVALID_HANDLE_VALUE)) r->err = LastErrorText();
+      else CloseHandle(h);
+    }, [this, r, late, dirPath, path, name, folder, gen = gen_] {
+      if (r->exists) return g_wb->Notify(L"已存在: " + name, 1);
+      if (!r->ok) return g_wb->Notify(L"无法创建 " + name + L": " + r->err, 2);
+      if (gen == gen_ && root_) {  // (still the same folder in the tree)
+        if (Node* d = Find(dirPath, false)) {
+          d->expanded = true;
+          Reload(d);
+        }
+        Reveal(path, true);  // (when the listing under way is in, if it is not yet)
+        Flatten();
+        Invalidate();
+      }
+      if (*late) g_wb->Notify(L"已创建 " + name);
+      if (!folder) g_wb->OpenFile(path);
+    });
+    if (*late) g_wb->Notify(L"正在创建 " + name + L"（网络位置）…");
+    return;
+  }
   if (IsFile(path) || IsDir(path)) {
     g_wb->Notify(L"已存在: " + name, 1);
     return;
@@ -1344,7 +1381,6 @@ void ExplorerView::Rename(Node* n) {
 }
 
 bool ExplorerView::RenameTo(Node* n, wstring name) {
-  ListSync ls(sync_);  // (the rename itself works on the share right here: so does the listing after it, as before)
   name = Trim(name);
   if (name.empty() || name == n->name) return false;
   if (name.find_first_of(L":*?\"<>|") != wstring::npos) {  // "sub/new.txt" (into an existing folder) stays allowed
@@ -1353,6 +1389,8 @@ bool ExplorerView::RenameTo(Node* n, wstring name) {
   }
   wstring from = n->path, target = PathJoin(PathParent(n->path), name);
   bool wasExpanded = n->dir && n->expanded;
+  if (net_) return RenameNet(from, target, wasExpanded);
+  ListSync ls(sync_);
   if (!MoveFileExW(from.c_str(), target.c_str(), 0)) {
     g_wb->Notify(L"重命名失败: " + LastErrorText(), 2);
     return false;
@@ -1364,6 +1402,45 @@ bool ExplorerView::RenameTo(Node* n, wstring name) {
   if (Node* tp = Find(PathParent(target), false); tp && tp != oldParent && tp->loaded) Reload(tp);
   if (Node* m = wasExpanded ? Find(target, true) : nullptr) m->expanded = true;  // keep a renamed folder open
   Reveal(target, true);
+  return true;
+}
+
+// A rename on a network path: moved on a worker (the share may not answer: 正在重命名…); the open documents follow
+// once it is done. Refused while one of them is being saved there (that write would land at the old name).
+bool ExplorerView::RenameNet(const wstring& from, const wstring& target, bool wasExpanded) {
+  for (auto& d : g_wb->Docs())
+    if (!d->path.empty() && PathUnder(d->path, from) && netio::Saving(d.get())) {
+      g_wb->Notify(L"“" + d->title + L"” 正在保存，请保存完成后再重命名。", 1);
+      return false;
+    }
+  struct R {
+    bool ok = false;
+    wstring err;
+  };
+  auto r = std::make_shared<R>();
+  auto late = std::make_shared<bool>(false);
+  // a save of a file under it asked for meanwhile waits, and is written once the documents follow (to the new name)
+  netio::RenameBegin(from);
+  *late = RunSoon([r, from, target] {
+    netio::TestDelay(from);
+    if (!(r->ok = MoveFileExW(from.c_str(), target.c_str(), 0) != FALSE)) r->err = LastErrorText();
+  }, [this, r, late, from, target, wasExpanded, gen = gen_] {
+    ScopeExit saves([from] { netio::RenameEnd(from); });  // (after the documents follow; also when it failed)
+    if (!r->ok) return g_wb->Notify(L"重命名失败: " + r->err, 2);
+    RetargetDocs(from, target);
+    if (PathUnder(active_, from)) active_ = target + active_.substr(from.size());
+    if (gen == gen_ && root_) {  // (still the same folder in the tree)
+      Node* oldParent = Find(PathParent(from), false);
+      if (oldParent) Reload(oldParent);
+      if (Node* tp = Find(PathParent(target), false); tp && tp != oldParent && tp->loaded) Reload(tp);
+      if (Node* m = wasExpanded ? Find(target, false) : nullptr) m->expanded = true;  // (listed already: kept open)
+      Reveal(target, true);  // (when the listing under way is in, if it is not yet)
+      Flatten();
+      Invalidate();
+    }
+    if (*late) g_wb->Notify(L"已重命名为 " + PathName(target));
+  });
+  if (*late) g_wb->Notify(L"正在重命名 " + PathName(from) + L"（网络位置）…");
   return true;
 }
 

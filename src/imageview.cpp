@@ -20,19 +20,11 @@ bool IsSvgDoc(const Doc* d) {
   return d && d->kind == DocKind::Text && !d->binary && !d->path.empty() && PathExt(d->path) == L"svg";
 }
 
-struct ImageView::Pixels {
-  int w = 0, h = 0;          // decoded bitmap size
-  int srcW = 0, srcH = 0;    // natural size (after orientation)
-  int frames = 1;
-  wstring format;
-  std::vector<uint8_t> data;  // 32bpp premultiplied BGRA
-};
-
 ImageView::ImageView() = default;
 ImageView::~ImageView() = default;
 
 // ---------------------------------------------------------------- loading
-static std::shared_ptr<ImageView::Pixels> Decode(const wstring& path, wstring& err) {
+std::shared_ptr<ImageView::Pixels> ImageView::DecodeFile(const wstring& path, wstring& err, int maxDim) {
   struct Co {
     bool ok;
     Co() : ok(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {}
@@ -112,6 +104,7 @@ static std::shared_ptr<ImageView::Pixels> Decode(const wstring& path, wstring& e
   px->srcW = (int)w, px->srcH = (int)h;
   // keep the decoded bitmap within texture and memory limits
   double scale = std::min({1.0, 16384.0 / std::max(w, h), std::sqrt(64e6 / ((double)w * h))});
+  if (maxDim > 0) scale = std::min(scale, (double)maxDim / std::max(w, h));
   if (scale < 1) {
     UINT nw = std::max(1u, (UINT)(w * scale)), nh = std::max(1u, (UINT)(h * scale));
     ComPtr<IWICBitmapScaler> sc;
@@ -163,7 +156,7 @@ void ImageView::Load() {
   wstring path = doc_->path;
   std::thread([this, alive, path] {
     wstring err;
-    auto px = Decode(path, err);
+    auto px = DecodeFile(path, err);
     RunOnUI([this, alive, px, err] {
       if (!alive.lock()) return;
       loading_ = false;
@@ -207,13 +200,15 @@ void ImageView::LoadSvg() {
   DocPtr src = doc_->source.lock();
   svgText_ = src ? DocText(src.get()) : string();
   svgW_ = svgH_ = 0;
-  size_t a = svgText_.find("<svg");
-  if (a == string::npos) {
-    error_ = L"不是有效的 SVG 文档";
-    return;
-  }
-  size_t b = svgText_.find('>', a);
-  string tag = svgText_.substr(a, b == string::npos ? string::npos : b - a);
+  if (!SvgNaturalSize(svgText_, svgW_, svgH_)) error_ = L"不是有效的 SVG 文档";
+}
+
+bool SvgNaturalSize(const string& text, float& outW, float& outH) {
+  outW = outH = 0;
+  size_t a = text.find("<svg");
+  if (a == string::npos) return false;
+  size_t b = text.find('>', a);
+  string tag = text.substr(a, b == string::npos ? string::npos : b - a);
   for (auto& ch : tag)
     if (ch == '\t' || ch == '\r') ch = ' ';
   bool pw = false, ph = false;
@@ -230,7 +225,8 @@ void ImageView::LoadSvg() {
   if (pw || w <= 0) w = vw > 0 && vh > 0 && h > 0 && !ph ? h * vw / vh : vw;
   if (ph || h <= 0) h = vw > 0 && vh > 0 && w > 0 ? w * vh / vw : vh;
   if (w <= 0 || h <= 0) w = 300, h = 150;
-  svgW_ = w, svgH_ = h;
+  outW = w, outH = h;
+  return true;
 }
 
 void ImageView::ResetResources() {

@@ -4,6 +4,7 @@
 #include "editor.h"
 #include "languages.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "quickpick.h"
 #include "textio.h"
 #include "workbench.h"
@@ -97,6 +98,175 @@ LRESULT CALLBACK AskHook(int code, WPARAM wp, LPARAM lp) {
   }
   return CallNextHookEx(nullptr, code, wp, lp);
 }
+
+// 覆盖 / 取消 for d: the file changed on disk since it was read. True: overwrite.
+bool AskOverwrite(Doc* d) {
+  d->diskAsking = true;
+  g_askHook = SetWindowsHookExW(WH_CBT, AskHook, nullptr, GetCurrentThreadId());
+  int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改。\n\n覆盖: 把你修改的 " +
+                        FormatCount(d->hexEdits ? d->hexEdits->bytes.size() : 0) + L" 个字节写入磁盘上的文件（其余字节保持磁盘上现在的内容）\n"
+                        L"取消: 这次不保存，修改仍保留",
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+  if (g_askHook) UnhookWindowsHookEx(g_askHook), g_askHook = nullptr;
+  d->diskAsking = false;
+  d->diskRecheck = false;
+  return r == IDOK;
+}
+
+// The save of a Hex doc on a network path (hexview::Save): the file is looked at and the changed bytes are written on
+// a worker. What was written is taken off the document's edits when it is done, as long as it was not typed over again.
+struct NetHexSave {
+  enum Outcome { Written, Failed, Ask, Missing, Truncated, ReadOnly };
+  std::weak_ptr<Doc> doc;
+  wstring path;
+  std::map<uint64_t, uint8_t> bytes;  // offset -> the value written
+  uint64_t mtime = 0, size = 0;       // the document's when the save started
+  bool conflict = false;              // d->diskConflict then
+  bool asked = false;                 // 覆盖 was answered about the file at okTime / okSize
+  uint64_t okTime = 0, okSize = 0;
+  bool late = false;
+  uint64_t token = 0;
+  DWORD waited = 0;
+  // worker results
+  Outcome outcome = Failed;
+  uint64_t diskTime = 0, diskSize = 0, after = 0, afterSize = 0;
+  wstring err;
+
+  void Run() {
+    netio::TestDelay(path);
+    uint64_t t = FileTime(path);
+    if (!t) return void(outcome = Missing);
+    uint64_t sz = FileSize(path);
+    if (asked ? t != okTime || sz != okSize : conflict || t != mtime || sz != size)
+      return outcome = Ask, diskTime = t, diskSize = sz, void();
+    if (bytes.rbegin()->first >= sz) return void(outcome = Truncated);
+    if (ReadOnlyFile(path)) return void(outcome = ReadOnly);
+    lhist::Keep(path, "precopy");  // (a text file within its size limit; any thread)
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return outcome = Failed, err = L"无法写入文件: " + LastErrorText(), void();
+    bool ok = true;
+    string run;
+    uint64_t runAt = 0;
+    auto flush = [&] {
+      if (run.empty() || !ok) return;
+      OVERLAPPED ov{};
+      ov.Offset = (DWORD)runAt;
+      ov.OffsetHigh = (DWORD)(runAt >> 32);
+      DWORD put = 0;
+      if (!WriteFile(h, run.data(), (DWORD)run.size(), &put, &ov) || put != run.size()) ok = false, err = L"保存失败: " + LastErrorText();
+      run.clear();
+    };
+    for (auto& [off, v] : bytes) {
+      if (!run.empty() && (off != runAt + run.size() || run.size() >= (1u << 20))) flush();
+      if (run.empty()) runAt = off;
+      run += (char)v;
+    }
+    flush();
+    CloseHandle(h);
+    if (!ok) return void(outcome = Failed);
+    after = FileTime(path);
+    afterSize = FileSize(path);
+    outcome = Written;
+  }
+};
+// 覆盖 was answered for this document's save to a network path, about the file at that time stamp and size
+struct {
+  Doc* doc = nullptr;
+  uint64_t time = 0, size = 0;
+} g_hexOverwriteOk;
+
+bool NetSave(Doc* d);
+
+bool NetSaveDone(const std::shared_ptr<NetHexSave>& s) {
+  netio::SaveEnded e;
+  if (s->late) e = netio::SaveEnd(s->token);
+  DocPtr d = s->doc.lock();
+  auto& docs = g_wb->Docs();
+  if (s->outcome == NetHexSave::Written) netio::Wrote(s->path);
+  bool open = d && std::find(docs.begin(), docs.end(), d) != docs.end() && d->kind == DocKind::Hex && IEq(d->path, s->path);
+  bool ok = false;
+  switch (s->outcome) {
+    case NetHexSave::Written: {
+      ok = true;
+      lhist::Saved(s->path);
+      if (!open) break;
+      // what was written is no longer an edit; a byte typed over again meanwhile stays one (against the new file value)
+      if (d->hexEdits) {
+        auto& b = d->hexEdits->bytes;
+        for (auto& [off, v] : s->bytes)
+          if (auto it = b.find(off); it != b.end()) {
+            if (it->second.now == v) b.erase(it);
+            else it->second.file = v;
+          }
+        if (b.empty()) d->hexEdits->openNibble = UINT64_MAX;
+      }
+      d->mtime = s->after;
+      d->size = s->afterSize;
+      d->diskConflict = false;
+      SyncDirty(d.get());
+      ForViews(d.get(), [](HexView* v) { v->Reload(); });  // (their cached blocks hold the old bytes)
+      g_wb->Notify(L"已保存 " + FormatCount(s->bytes.size()) + L" 个字节的修改: " + s->path);
+      break;
+    }
+    case NetHexSave::Ask:
+      if (!open) break;
+      if (d->diskAsking) {  // (a question about this file is open already)
+        d->diskConflict = true;
+        break;
+      }
+      if (AskOverwrite(d.get())) {
+        if (std::find(docs.begin(), docs.end(), d) == docs.end()) break;  // closed meanwhile
+        // the version asked about may be written over; changed once more meanwhile: the worker asks again
+        g_hexOverwriteOk = {d.get(), s->diskTime, s->diskSize};
+        ok = NetSave(d.get());
+        g_hexOverwriteOk = {};
+      } else if (std::find(docs.begin(), docs.end(), d) != docs.end()) {
+        d->diskConflict = true;  // (the next Ctrl+S asks again)
+      }
+      break;
+    case NetHexSave::Missing: g_wb->Notify(L"无法保存: 文件已不存在: " + s->path, 2); break;
+    case NetHexSave::Truncated:
+      g_wb->Notify(L"无法保存: 文件已被其他程序截短，有修改的字节已在文件末尾之后。", 2);
+      break;
+    case NetHexSave::ReadOnly: g_wb->Notify(L"无法保存: “" + PathName(s->path) + L"” 是只读文件。", 2); break;
+    case NetHexSave::Failed: g_wb->Notify(s->err, 2); break;
+  }
+  if (open) {
+    if (e.recheck && !netio::Saving(d.get())) g_wb->ReloadIfChanged(d.get());  // (seen on disk meanwhile)
+    if (e.again >= 0 && d->dirty && !netio::Saving(d.get())) NetSave(d.get());
+  }
+  g_wb->UpdateStatus();
+  return ok;
+}
+
+// hexview::Save for a file on a network path. Done within the wait: as a local save; else true (going on: 正在保存…
+// in the status bar, the tab keeps its dot until it is written).
+bool NetSave(Doc* d) {
+  if (!d->hexEdits || d->hexEdits->bytes.empty()) return true;
+  if (netio::Saving(d)) {  // one write of a file at a time: this one follows once the one in flight has ended
+    netio::SaveAgain(d, 0);
+    return true;
+  }
+  DocPtr keep = g_wb->Share(d);
+  if (!keep) return false;
+  auto s = std::make_shared<NetHexSave>();
+  s->doc = keep;
+  s->path = d->path;
+  for (auto& [off, b] : d->hexEdits->bytes) s->bytes[off] = b.now;
+  s->mtime = d->mtime;
+  s->size = d->size;
+  s->conflict = d->diskConflict;
+  if (g_hexOverwriteOk.doc == d) s->asked = true, s->okTime = g_hexOverwriteOk.time, s->okSize = g_hexOverwriteOk.size;
+  s->waited = netio::WaitMs(true);
+  if (!RunSoon([s] { s->Run(); }, [s] {
+        if (s->late) NetSaveDone(s);
+      }, s->waited))
+    return NetSaveDone(s);
+  s->late = true;
+  s->token = netio::SaveBegin(keep, s->path, s->waited);
+  return true;
+}
 }  // namespace
 
 // ---------------------------------------------------------------- documents
@@ -111,16 +281,18 @@ bool SniffBinary(const wstring& path) {
   return ok && got > 0 && LooksBinary(buf, got);
 }
 
-void InitDoc(Doc* d, bool binary) {
+static void InitDocAs(Doc* d, bool binary, uint64_t size, uint64_t mtime) {
   d->kind = DocKind::Hex;
   d->binary = binary;
   d->readOnly = true;
   d->lang = PlainLang();
-  d->size = FileSize(d->path);
-  d->mtime = FileTime(d->path);
+  d->size = size;
+  d->mtime = mtime;
   d->title = binary ? PathName(d->path) : PathName(d->path) + L" (十六进制)";
   d->tip = d->path;
 }
+
+void InitDoc(Doc* d, bool binary) { InitDocAs(d, binary, FileSize(d->path), FileTime(d->path)); }
 
 void OpenAsHex(const wstring& raw) {
   if (raw.empty()) return;
@@ -129,6 +301,36 @@ void OpenAsHex(const wstring& raw) {
   if (!g) return;
   for (auto& d : g_wb->Docs())
     if (d->kind == DocKind::Hex && IEq(d->path, path)) return g->ShowDoc(d, true);
+  if (IsNetworkPath(path)) {  // looked at on a worker (the share may not answer); the tab comes when it has
+    struct R {
+      DWORD attr = INVALID_FILE_ATTRIBUTES;
+      uint64_t size = 0, mtime = 0;
+      wstring err;
+    };
+    auto r = std::make_shared<R>();
+    bool late = RunSoon([r, path] {
+      netio::TestDelay(path);
+      r->attr = GetFileAttributesW(path.c_str());
+      if (r->attr == INVALID_FILE_ATTRIBUTES) return void(r->err = LastErrorText());
+      r->size = FileSize(path);
+      r->mtime = FileTime(path);
+    }, [r, path] {
+      if (!g_wb) return;
+      EditorGroup* g = g_wb->ActiveGroup();
+      if (!g) return;
+      for (auto& d : g_wb->Docs())  // (asked twice meanwhile: one tab)
+        if (d->kind == DocKind::Hex && IEq(d->path, path)) return g->ShowDoc(d, true);
+      if (r->attr == INVALID_FILE_ATTRIBUTES) return g_wb->Notify(L"无法打开 " + path + L": " + r->err, 2);
+      if (r->attr & FILE_ATTRIBUTE_DIRECTORY) return g_wb->Notify(L"文件不存在: " + path, 2);
+      auto d = std::make_shared<Doc>();
+      d->path = path;
+      InitDocAs(d.get(), false, r->size, r->mtime);
+      g_wb->Docs().push_back(d);
+      g->ShowDoc(d, true);
+    }, netio::WaitMs(false));
+    if (late) g_wb->Notify(L"正在打开 " + PathName(path) + L"（网络位置）…");
+    return;
+  }
   if (!IsFile(path)) return g_wb->Notify(L"文件不存在: " + path, 2);
   auto d = std::make_shared<Doc>();
   d->path = path;
@@ -163,6 +365,10 @@ bool ParseOffset(const wstring& in, uint64_t& off) {
 bool Save(Doc* d) {
   if (!d || d->kind != DocKind::Hex || d->path.empty()) return false;
   if (!d->hexEdits || d->hexEdits->bytes.empty()) return true;
+  if (IsNetworkPath(d->path)) {  // (the share may not answer: looked at and written on a worker)
+    if (d->diskAsking) return false;  // (a question about this file is open already)
+    return NetSave(d);
+  }
   DocPtr keep = g_wb->Share(d);
   if (!keep) return false;
   wstring path = d->path;
@@ -171,18 +377,10 @@ bool Save(Doc* d) {
   // changed on disk since it was read (or since the watcher said so): the other version is overwritten only if asked
   if (d->diskConflict || d->DiskDiffers(t)) {
     if (d->diskAsking) return false;  // (a question about this file is open already)
-    d->diskAsking = true;
-    g_askHook = SetWindowsHookExW(WH_CBT, AskHook, nullptr, GetCurrentThreadId());
-    int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改。\n\n覆盖: 把你修改的 " +
-                          FormatCount(d->hexEdits->bytes.size()) + L" 个字节写入磁盘上的文件（其余字节保持磁盘上现在的内容）\n"
-                          L"取消: 这次不保存，修改仍保留",
-                      MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
-    if (g_askHook) UnhookWindowsHookEx(g_askHook), g_askHook = nullptr;
-    d->diskAsking = false;
-    d->diskRecheck = false;
+    bool overwrite = AskOverwrite(d);
     auto& docs = g_wb->Docs();
     if (std::find(docs.begin(), docs.end(), keep) == docs.end()) return false;  // closed meanwhile
-    if (r != IDOK) {
+    if (!overwrite) {
       d->diskConflict = true;  // (the next Ctrl+S asks again)
       return false;
     }
@@ -241,7 +439,13 @@ void HexView::SetDoc(DocPtr d) {
   doc_ = std::move(d);
   cache_.clear();
   readError_.clear();
-  size_ = doc_ ? FileSize(doc_->path) : 0;
+  gen_++;
+  reading_ = readLate_ = false;
+  retryAt_ = 0;
+  readOnlyAttr_ = -1;
+  net_ = doc_ && IsNetworkPath(doc_->path);
+  // (on a network path the size the document was opened / last changed with: the share is not asked here)
+  size_ = !doc_ ? 0 : net_ ? doc_->size : FileSize(doc_->path);
   top_ = caret_ = anchor_ = 0;
   selecting_ = false;
   nibble_ = 0;
@@ -254,7 +458,12 @@ void HexView::Reload() {
   if (!doc_) return;
   cache_.clear();
   readError_.clear();
-  size_ = FileSize(doc_->path);
+  gen_++;
+  reading_ = readLate_ = false;
+  retryAt_ = 0;
+  readOnlyAttr_ = -1;
+  // (network path: the size the caller put in the document, looked at on a worker; ReloadIfChanged, a save)
+  size_ = net_ ? doc_->size : FileSize(doc_->path);
   uint64_t last = size_ ? size_ - 1 : 0;
   caret_ = std::min(caret_, last);
   anchor_ = std::min(anchor_, last);
@@ -376,6 +585,7 @@ void HexView::Load(uint64_t from, uint64_t to) {
     else missing.push_back(b);
   }
   if (missing.empty()) return;
+  if (net_) return LoadNet(missing);
   HANDLE h = OpenShared(doc_->path);
   if (h == INVALID_HANDLE_VALUE) {  // (not cached: tried again at the next paint)
     readError_ = LastErrorText();
@@ -403,6 +613,82 @@ void HexView::Load(uint64_t from, uint64_t to) {
     }
   }
   CloseHandle(h);
+}
+
+// The blocks read on a worker, one read at a time for the view: what is still missing when it is done is asked for
+// by the paint that follows. Waits up to 150 ms for it (a share that answers at once looks like a local disk), none
+// once a read was late (a share that does not answer must not hold up every paint).
+void HexView::LoadNet(const std::vector<uint64_t>& missing) {
+  if (reading_ || NowMs() < retryAt_) return;
+  struct R {
+    wstring path;
+    uint64_t size = 0;
+    std::vector<Block> blocks;
+    bool opened = false;
+    DWORD attr = INVALID_FILE_ATTRIBUTES;
+    wstring err;
+    uint64_t ms = 0;  // how long the worker took
+  };
+  auto r = std::make_shared<R>();
+  r->path = doc_->path;
+  r->size = size_;
+  for (uint64_t b : missing) {
+    Block blk;
+    blk.index = b;
+    r->blocks.push_back(std::move(blk));
+  }
+  reading_ = true;
+  auto late = std::make_shared<bool>(false);
+  std::weak_ptr<char> alive = alive_;
+  uint64_t gen = gen_;
+  *late = RunSoon([r] {
+    uint64_t t0 = NowMs();
+    ScopeExit took{[&] { r->ms = NowMs() - t0; }};
+    netio::TestDelay(r->path);
+    HANDLE h = OpenShared(r->path);
+    if (h == INVALID_HANDLE_VALUE) return void(r->err = LastErrorText());
+    r->opened = true;
+    r->attr = GetFileAttributesW(r->path.c_str());
+    for (auto& blk : r->blocks) {
+      blk.data.resize((size_t)std::min<uint64_t>(kBlock, r->size - blk.index * kBlock));
+      DWORD got = 0;
+      if (ReadAt(h, blk.index * kBlock, blk.data.data(), (DWORD)blk.data.size(), got)) {
+        blk.data.resize(got);  // (shorter: the file shrank; the watcher reloads it)
+        blk.ok = true;
+      } else {
+        if (r->err.empty()) r->err = LastErrorText();
+        blk.data.clear();
+      }
+    }
+    CloseHandle(h);
+  }, [this, r, alive, gen, late] {
+    if (!alive.lock() || gen != gen_) return;  // (the view went away, or shows another file / version now)
+    reading_ = readLate_ = false;
+    netSlow_ = r->ms > 150;  // (a share that answers at once again gets its wait again)
+    readError_ = r->err;
+    if (!r->opened) {
+      retryAt_ = NowMs() + 3000;  // (not at every paint: a share that is gone answers each open after a long wait)
+    } else {
+      if (r->attr != INVALID_FILE_ATTRIBUTES) readOnlyAttr_ = (r->attr & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+      for (auto& blk : r->blocks) {
+        blk.used = ++clock_;
+        auto it = std::find_if(cache_.begin(), cache_.end(), [&](const Block& k) { return k.index == blk.index; });
+        if (it != cache_.end()) *it = std::move(blk);
+        else if (cache_.size() >= kMaxBlocks) {
+          auto lru = std::min_element(cache_.begin(), cache_.end(), [](const Block& a, const Block& c) { return a.used < c.used; });
+          *lru = std::move(blk);
+        } else {
+          cache_.push_back(std::move(blk));
+        }
+      }
+    }
+    if (*late) Changed();  // (repaint: the rows, and the status bar's byte value; in time: the caller goes on with them)
+  }, netSlow_ ? 0 : netio::WaitMs(false));
+  if (*late) {
+    readLate_ = true;
+    netSlow_ = true;
+    Invalidate();  // (正在读取…)
+  }
 }
 
 int HexView::ByteAt(uint64_t off) {
@@ -459,6 +745,13 @@ bool HexView::Edited(uint64_t off) const { return doc_ && doc_->hexEdits && doc_
 
 bool HexView::CanEdit() {
   if (!doc_ || !size_) return false;
+  if (net_) {  // (the share is not asked here: what the worker that read the bytes saw; a save checks again)
+    if (doc_->deleted) return g_wb->Notify(L"文件已不存在，不能修改。", 1), false;
+    if (readOnlyAttr_ == 1) return g_wb->Notify(L"“" + doc_->title + L"” 是只读文件，不能修改。", 1), false;
+    if (Value(caret_) < 0)
+      return g_wb->Notify(readError_.empty() ? L"正在读取光标处的字节（网络位置），请稍候再修改。" : L"无法读取光标处的字节，不能修改。", 1), false;
+    return true;
+  }
   if (doc_->deleted || !IsFile(doc_->path)) return g_wb->Notify(L"文件已不存在，不能修改。", 1), false;
   if (ReadOnlyFile(doc_->path)) return g_wb->Notify(L"“" + doc_->title + L"” 是只读文件，不能修改。", 1), false;
   if (!doc_->dirty) {  // (the first change: a read-only volume, e.g. a CD, refuses too)
@@ -574,9 +867,84 @@ wstring HexView::SelectionHex() {
   return s;
 }
 
+namespace {
+wstring HexText(const string& bytes) {
+  wstring s;
+  s.reserve(bytes.size() * 3 + bytes.size() / 8);
+  for (size_t i = 0; i < bytes.size(); i++) {
+    if (i) s += i % 16 == 0 ? L"\r\n" : L" ";
+    unsigned char v = (unsigned char)bytes[i];
+    s += kHexDigits[v >> 4];
+    s += kHexDigits[v & 15];
+  }
+  return s;
+}
+wstring AsciiText(const string& bytes) {
+  wstring s;
+  s.reserve(bytes.size());
+  for (char ch : bytes) s += Printable((unsigned char)ch) ? (wchar_t)ch : L'.';
+  return s;
+}
+}  // namespace
+
+// Copy on a network path: the selection read on a worker (the bytes as shown when it was asked: typed over), put on
+// the clipboard when they come, unless the view went away or shows another file meanwhile.
+void HexView::CopyNet(uint64_t lo, uint64_t n, bool asText) {
+  struct R {
+    wstring path;
+    uint64_t lo = 0;
+    size_t n = 0;
+    string bytes;
+    bool ok = false;
+    wstring err;
+  };
+  auto r = std::make_shared<R>();
+  r->path = doc_->path;
+  r->lo = lo;
+  r->n = (size_t)n;
+  std::map<uint64_t, uint8_t> typed;
+  if (doc_->hexEdits)
+    for (auto it = doc_->hexEdits->bytes.lower_bound(lo); it != doc_->hexEdits->bytes.end() && it->first < lo + n; ++it)
+      typed[it->first] = it->second.now;
+  std::weak_ptr<char> alive = alive_;
+  std::weak_ptr<Doc> wd = doc_;
+  bool more = n < (std::max(anchor_, caret_) - lo + 1);
+  auto late = std::make_shared<bool>(false);
+  *late = RunSoon([r] {
+    netio::TestDelay(r->path);
+    HANDLE h = OpenShared(r->path);
+    if (h == INVALID_HANDLE_VALUE) return void(r->err = LastErrorText());
+    r->bytes.resize(r->n);
+    size_t done = 0;
+    r->ok = true;
+    while (done < r->n) {
+      DWORD got = 0;
+      if (!ReadAt(h, r->lo + done, r->bytes.data() + done, (DWORD)std::min<size_t>(r->n - done, 1u << 20), got)) {
+        r->err = LastErrorText();
+        r->ok = false;
+        break;
+      }
+      if (!got) break;
+      done += got;
+    }
+    CloseHandle(h);
+    r->bytes.resize(done);
+  }, [this, r, alive, wd, typed = std::move(typed), asText, more, late] {
+    if (!alive.lock() || !wd.lock() || doc_ != wd.lock()) return;  // (the view went away or shows another file)
+    if (!r->ok) return g_wb->Notify(L"无法读取文件: " + r->err, 2);
+    for (auto& [off, v] : typed)
+      if (off - r->lo < r->bytes.size()) r->bytes[(size_t)(off - r->lo)] = (char)v;
+    SetClipboardText(hwnd, asText ? AsciiText(r->bytes) : HexText(r->bytes));
+    if (more) g_wb->Notify(L"选区超过 4 MB，只复制了前 4 MB。", 1);
+    else if (*late) g_wb->Notify(L"已复制 " + FormatCount(r->bytes.size()) + L" 个字节。");  // (replaces 正在读取…)
+  }, netio::WaitMs(false));
+  if (*late) g_wb->Notify(L"正在读取选定的字节（网络位置）…");
+}
+
 void HexView::Copy(bool asText) {
   if (!size_) return;
   uint64_t lo = std::min(anchor_, caret_), hi = std::max(anchor_, caret_);
+  if (net_) return CopyNet(lo, std::min<uint64_t>(hi - lo + 1, kCopyLimit), asText);
   wstring s;
   if (asText) {
     string bytes;
@@ -625,6 +993,7 @@ void HexView::Paint(Canvas& c) {
   bool focus = HasFocus();
   const hexview::Edits* edits = doc_->hexEdits && !doc_->hexEdits->bytes.empty() ? doc_->hexEdits.get() : nullptr;
   D2D1_COLOR_F modCol = t.gitModified;
+  bool unread = net_ && readError_.empty();  // (network path: a byte not in the cache is still being read)
   for (int r = 0; r <= vis; r++) {
     uint64_t off = top_ + (uint64_t)r * bpr_;
     if (off >= size_) break;
@@ -656,6 +1025,8 @@ void HexView::Paint(Canvas& c) {
         anyMod = true;
         c.Fill(HexX(i) - cw * 0.25f, y + 2, cw * 2.5f, rh - 4, Alpha(modCol, t.dark ? 0.2f : 0.13f));
         c.Fill(XAsc() + i * cw, y + 2, cw, rh - 4, Alpha(modCol, t.dark ? 0.2f : 0.13f));
+      } else if (v < 0 && unread) {
+        continue;  // (not read yet: blank until the worker brings it)
       } else if (v < 0) {
         hexZero[p] = hexZero[p + 1] = L'?';
         ascDots[i] = L'?';
@@ -694,6 +1065,9 @@ void HexView::Paint(Canvas& c) {
   if (!readError_.empty()) {
     c.Fill(0, hh, W(), rh + 8, Alpha(Hex(0xF14C4C), t.dark ? 0.25f : 0.15f));
     c.Text(L"无法读取文件: " + readError_, XOff(), hh + 4, W() - 40, rh, fg, ui);
+  } else if (readLate_) {
+    c.Fill(0, hh, W(), rh + 8, Alpha(Hex(t.edLineNo), t.dark ? 0.18f : 0.12f));
+    c.Text(L"正在读取 " + PathName(doc_->path) + L"（网络位置）…", XOff(), hh + 4, W() - 40, rh, fg, ui);
   }
   c.PopClip();
   vbar_.total = (double)Rows();

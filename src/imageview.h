@@ -6,6 +6,9 @@
 
 bool IsImagePath(const wstring& path);
 bool IsSvgDoc(const Doc* d);  // a text document with an .svg extension
+// The natural size of an SVG document (CSS px), from the root element's width / height / viewBox; false when the
+// text has no <svg element.
+bool SvgNaturalSize(const string& text, float& w, float& h);
 
 class ImageView : public Pane {
  public:
@@ -40,7 +43,16 @@ class ImageView : public Pane {
   void FocusChanged(bool f) override;
 
  public:
-  struct Pixels;  // decoded pixels (defined in imageview.cpp)
+  struct Pixels {  // decoded pixels
+    int w = 0, h = 0;        // decoded bitmap size
+    int srcW = 0, srcH = 0;  // natural size (after orientation)
+    int frames = 1;
+    wstring format;
+    std::vector<uint8_t> data;  // 32bpp premultiplied BGRA
+  };
+  // Decodes the first frame of an image file with WIC (any thread), EXIF orientation applied; scaled down to fit
+  // maxDim pixels on its longer side when maxDim > 0 (and always within texture and memory limits).
+  static std::shared_ptr<Pixels> DecodeFile(const wstring& path, wstring& err, int maxDim = 0);
 
  private:
   DocPtr doc_;

@@ -40,11 +40,18 @@ uint64_t CheckpointTime();            // wall clock ms
 void NewCheckpoint();                 // accept everything: the list empties
 void Accept(const wstring& path);
 bool Revert(const wstring& path, wstring* err);  // restore the base content (or delete a created file)
+// Revert for each path on a worker (a network path: the share may be slow); true when it is still running, and
+// `done` (UI thread) gets the failures ("name: reason") then; false: done already ran.
+bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done);
 // Unified diff (UTF-8) from the base to the file on disk; false when there is no base.
 bool DiffText(const wstring& path, string& out);
 // Both versions as UTF-8 text: the checkpoint's ("" when the file did not exist) and the current one
 // ("" when it is gone). False when there is no base for the file or a side cannot be read.
 bool Sides(const wstring& path, string& base, string& cur);
+// The same readings as functions to run on a worker (a file on a network path: the share may be slow). They hold
+// the tracker as it is now; null when nothing is tracked.
+std::function<bool(string& base, string& cur)> SidesReader(const wstring& path);
+std::function<bool(string& out)> DiffTextReader(const wstring& path);
 wstring TimeText(uint64_t ms);        // "14:05" (today) or "12-03 14:05"
 extern std::function<void()> onChanged;  // UI thread: Entries() changed
 }  // namespace review

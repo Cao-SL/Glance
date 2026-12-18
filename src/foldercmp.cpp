@@ -8,6 +8,7 @@
 #include "files.h"
 #include "fswatch.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "settings.h"
 #include "textio.h"
 #include "workbench.h"
@@ -1115,31 +1116,52 @@ void FolderCompareView::Open(int row, bool pin) {
   const Entry& e = res_->entries[r.entry];
   if (e.kind == kOnlyLeft || e.kind == kOnlyRight) return OpenSide(r.entry, e.kind == kOnlyRight);
   wstring lp = Join(left_, e.rel), rp = Join(right_, e.rel);
-  string l, rt;
-  if (!ReadText(lp, l) || !ReadText(rp, rt)) {
-    if (!IsFile(lp) || !IsFile(rp)) return g_wb->Notify(L"文件已不存在，请刷新比较: " + e.rel, 1);
-    if (e.kind == kSame)
-      return g_wb->Notify(Format(L"%s 两侧内容相同 (%s)。它不是文本文件或大于 64 MB，不打开差异视图。", e.rel.c_str(),
-                                 FormatSize(e.lsize).c_str()));
-    return g_wb->Notify(Format(L"%s 不是文本文件 (或大于 64 MB)，无法逐行比较。左侧 %s，右侧 %s。", e.rel.c_str(),
-                               FormatSize(e.lsize).c_str(), FormatSize(e.rsize).c_str()),
-                        1);
-  }
+  // why the two cannot be compared line by line (when the reading fails; looked at where it was read)
+  auto failed = [rel = e.rel, kind = e.kind, lsize = e.lsize, rsize = e.rsize](bool gone) {
+    if (gone) return g_wb->Notify(L"文件已不存在，请刷新比较: " + rel, 1);
+    if (kind == kSame)
+      return g_wb->Notify(Format(L"%s 两侧内容相同 (%s)。它不是文本文件或大于 64 MB，不打开差异视图。", rel.c_str(),
+                                 FormatSize(lsize).c_str()));
+    g_wb->Notify(Format(L"%s 不是文本文件 (或大于 64 MB)，无法逐行比较。左侧 %s，右侧 %s。", rel.c_str(),
+                        FormatSize(lsize).c_str(), FormatSize(rsize).c_str()),
+                 1);
+  };
   // labels: each folder's name and the relative path (full paths when the two folders have the same name)
   wstring ln = PathName(left_), rn = PathName(right_);
   bool full = ln.empty() || rn.empty() || IEq(ln, rn);
   wstring ll = full ? lp : Join(ln, e.rel), rl = full ? rp : Join(rn, e.rel);
-  DocPtr d = g_wb->OpenCompare(PathName(e.rel) + L" (左 ↔ 右)", l, rt, ll, rl, L"foldercmp:" + Lower(lp) + L"|" + Lower(rp),
-                               rp, pin, !pin);
-  d->diffLeftPath = lp;
-  d->tip = lp + L" ↔ " + rp;
-  d->diffReload = [lp, rp](string& a, string& b) { return ReadText(lp, a) && ReadText(rp, b); };
+  wstring title = PathName(e.rel) + L" (左 ↔ 右)", key = L"foldercmp:" + Lower(lp) + L"|" + Lower(rp);
+  auto reload = [lp, rp](string& a, string& b) {
+    netio::TestDelay(IsNetworkPath(lp) ? lp : rp);
+    return ReadText(lp, a) && ReadText(rp, b);
+  };
+  auto setUp = [lp, rp, reload](const DocPtr& d) {
+    d->diffLeftPath = lp;
+    d->tip = lp + L" ↔ " + rp;
+    d->diffReload = reload;
+    if (IsNetworkPath(lp) || IsNetworkPath(rp)) d->diffReloadOff = [reload]() -> Workbench::DiffRead { return reload; };
+  };
+  if (IsNetworkPath(lp) || IsNetworkPath(rp)) {  // read on a worker (a share may be slow): 正在读取… meanwhile
+    auto gone = std::make_shared<std::atomic<bool>>(false);
+    auto read = [lp, rp, gone](string& a, string& b) {
+      netio::TestDelay(IsNetworkPath(lp) ? lp : rp);
+      if (ReadText(lp, a) && ReadText(rp, b)) return true;
+      *gone = !IsFile(lp) || !IsFile(rp);
+      return false;
+    };
+    g_wb->OpenCompareSoon(title, ll, rl, key, rp, pin, !pin, read, setUp, [failed, gone] { failed(*gone); });
+    return;
+  }
+  string l, rt;
+  if (!ReadText(lp, l) || !ReadText(rp, rt)) return failed(!IsFile(lp) || !IsFile(rp));
+  setUp(g_wb->OpenCompare(title, l, rt, ll, rl, key, rp, pin, !pin));
 }
 
 void FolderCompareView::OpenSide(int entry, bool right) {
   if (!res_ || entry < 0 || entry >= (int)res_->entries.size()) return;
   wstring p = Join(right ? right_ : left_, res_->entries[entry].rel);
-  if (!IsFile(p)) return g_wb->Notify(L"文件已不存在，请刷新比较: " + p, 1);
+  // (a network path: looked at by OpenFile, on a worker)
+  if (!IsNetworkPath(p) && !IsFile(p)) return g_wb->Notify(L"文件已不存在，请刷新比较: " + p, 1);
   g_wb->OpenFile(p);
 }
 

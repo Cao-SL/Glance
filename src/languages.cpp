@@ -203,6 +203,11 @@ static std::vector<Lang> BuildLangs() {
        {{1, S_NUM}, {2, S_STR}, {3, S_STR}, {4, S_PROP}, {5, S_ESC}, {6, S_COM}, {7, S_COM}, {8, S_DEF}, {9, S_LINK},
         {10, S_LINK}, {11, S_CONST}, {12, S_KW}, {13, S_ERR}},
        true, {{"fold", "1"}, {"fold.compact", "0"}, {"lexer.json.allow.comments", "1"}, {"lexer.json.escape.sequence", "1"}}});
+  // JSON Lines: a JSON value per line (the JSON lexer colours each line; the table view reads it as records)
+  add({L"jsonl", L"JSON Lines", "json", L"jsonl ndjson jsonlines", L"", {"true false null"}, nullptr, nullptr, nullptr,
+       {{1, S_NUM}, {2, S_STR}, {3, S_STR}, {4, S_PROP}, {5, S_ESC}, {6, S_COM}, {7, S_COM}, {8, S_DEF}, {9, S_LINK},
+        {10, S_LINK}, {11, S_CONST}, {12, S_KW}, {13, S_ERR}},
+       true, {{"fold", "0"}, {"lexer.json.escape.sequence", "1"}}});
   add({L"yaml", L"YAML", "yaml", L"yaml yml", L".clang-format .clangd", {kYaml}, "#", nullptr, nullptr,
        {{1, S_COM}, {2, S_PROP}, {3, S_CONST}, {4, S_NUM}, {5, S_VAR}, {6, S_KW}, {7, S_STR}, {8, S_ERR}, {9, S_OP}},
        true, {{"fold", "1"}, {"fold.compact", "0"}, {"fold.comment.yaml", "1"}}});

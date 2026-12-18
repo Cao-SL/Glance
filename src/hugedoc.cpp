@@ -2,6 +2,8 @@
 
 #include <regex>
 
+#include "netio.h"
+
 static constexpr uint64_t kSoftBreak = 16384;  // max bytes per displayed line
 static constexpr int kCheckpointEvery = 64;
 
@@ -18,6 +20,17 @@ HugeDoc::~HugeDoc() {
   stop_ = true;
   if (indexer_.joinable()) indexer_.join();
   Unmap();
+}
+
+void HugeDoc::Discard(std::shared_ptr<HugeDoc> d) {
+  if (!d || d.use_count() > 1 || !IsNetworkPath(d->path)) return;  // (let go right here: the destructor)
+  d->stop_ = true;
+  std::thread([d = std::move(d)]() mutable {
+    if (d->indexer_.joinable()) d->indexer_.join();  // (a read of the indexer may wait for the share)
+    d->Unmap();
+    // the last reference on the UI thread, behind what the indexer posted there (it holds the raw document)
+    RunOnUI([d = std::move(d)] {});
+  }).detach();
 }
 
 std::shared_ptr<HugeDoc> HugeDoc::Grown(wstring* err) const {
@@ -82,31 +95,56 @@ void HugeDoc::ForEachLine(uint64_t fromLine, const std::function<bool(uint64_t, 
   if (size_ <= bom_ || endedWithEol) fn(line, std::string_view());  // the trailing empty line
 }
 
-bool HugeDoc::Map(const wstring& p, wstring* err, bool detect) {
-  file_ = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file_ == INVALID_HANDLE_VALUE) {
-    if (err) *err = LastErrorText();
+bool HugeDoc::OpenAt(const wstring& p, Opened& o, bool detect) {
+  o.h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (o.h == INVALID_HANDLE_VALUE) {
+    o.err = LastErrorText();
     return false;
   }
   LARGE_INTEGER sz;
-  if (!GetFileSizeEx(file_, &sz)) {
-    if (err) *err = LastErrorText();
-    Unmap();
+  if (!GetFileSizeEx(o.h, &sz)) {
+    o.err = LastErrorText();
+    CloseHandle(o.h);
+    o.h = INVALID_HANDLE_VALUE;
     return false;
   }
-  size_ = sz.QuadPart;
+  o.size = sz.QuadPart;
+  if (!detect) return true;
+  o.head.assign((size_t)std::min<uint64_t>(o.size, 1 << 16), '\0');  // (zeros where it cannot be read, as ReadRange)
+  size_t got = 0;
+  while (got < o.head.size()) {
+    OVERLAPPED ov{};
+    ov.Offset = (DWORD)got;
+    DWORD r = 0;
+    if (!ReadFile(o.h, o.head.data() + got, (DWORD)(o.head.size() - got), &r, &ov) || r == 0) break;
+    got += r;
+  }
+  return true;
+}
+
+void HugeDoc::Install(Opened& o, bool detect) {
+  file_ = std::exchange(o.h, INVALID_HANDLE_VALUE);
+  size_ = o.size;
   {
     std::lock_guard l(cacheMu_);
     cache_.clear();
   }
-  if (!detect) return true;
-  string head;
-  ReadRange(0, (size_t)std::min<uint64_t>(size_, 1 << 16), head);
+  if (!detect) return;
+  const string& head = o.head;
   fmt = DetectFormat(head.data(), head.size(), true);
   DetectBom(head.data(), std::min<size_t>(head.size(), 4), &bom_);
   if (fmt.enc == Enc::UTF8) bom_ = 0;
   unit_ = (fmt.enc == Enc::UTF16LE || fmt.enc == Enc::UTF16BE) ? 2 : 1;
+}
+
+bool HugeDoc::Map(const wstring& p, wstring* err, bool detect) {
+  Opened o;
+  if (!OpenAt(p, o, detect)) {
+    if (err) *err = o.err;
+    return false;
+  }
+  Install(o, detect);
   return true;
 }
 
@@ -519,7 +557,8 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
   saving_ = true;
   auto pieces = std::make_shared<std::vector<Piece>>(pieces_);
   int gen = gen_;
-  std::thread([this, pieces, target, done, gen] {
+  // (holds the document until the end has run on the UI thread: closed meanwhile, it is not freed under the writer)
+  std::thread([this, self = shared_from_this(), pieces, target, done, gen]() mutable {
     wstring tmp = target + L".glance-tmp";
     wstring err;
     bool ok = true;
@@ -596,16 +635,19 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       if (ok) FlushFileBuffers(h);
       CloseHandle(h);
     }
-    RunOnUI([this, ok, err, tmp, target, done, gen]() mutable {
+    RunOnUI([this, self = std::move(self), ok, err, tmp, target, done, gen]() mutable {
       if (gen != gen_) return;
+      bool net = IsNetworkPath(target) || IsNetworkPath(path);
       if (!ok) {
-        DeleteFileW(tmp.c_str());
+        if (net) std::thread([tmp] { DeleteFileW(tmp.c_str()); }).detach();  // (the share may not answer)
+        else DeleteFileW(tmp.c_str());
         saving_ = false;
         done(false, err);
         return;
       }
       stop_ = true;
       if (indexer_.joinable()) indexer_.join();
+      if (net) return FinishSaveNet(std::move(self), tmp, target, std::move(done));
       Unmap();
       BOOL moved = MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
       wstring e2 = moved ? L"" : LastErrorText();
@@ -614,6 +656,7 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       wstring mapErr;
       if (Map(reopen, &mapErr)) {
         path = reopen;
+        savedTime_ = FileTime(reopen);
         saving_ = false;
         StartIndex();
       } else {
@@ -622,6 +665,49 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       done(moved != FALSE, moved ? L"" : e2);
     });
   }).detach();
+}
+
+// The end of a save to or from a network path: the file is let go here, and the temp file moved over the target and the
+// file opened again on a worker (the share may not answer); taken over here when that is done (at once when it is
+// done within 150 ms). Meanwhile the document has no file (its lines are not shown) and edits wait (saving_).
+void HugeDoc::FinishSaveNet(std::shared_ptr<HugeDoc> self, wstring tmp, wstring target, std::function<void(bool, wstring)> done) {
+  HANDLE old = std::exchange(file_, INVALID_HANDLE_VALUE);
+  {
+    std::lock_guard l(cacheMu_);
+    cache_.clear();
+  }
+  struct R {
+    bool moved = false, opened = false;
+    wstring err, reopen;
+    Opened o;
+    uint64_t time = 0;
+  };
+  auto r = std::make_shared<R>();
+  wstring was = path;
+  int gen = gen_;
+  RunSoon([r, old, tmp, target, was] {
+    netio::TestDelay(target);
+    if (old != INVALID_HANDLE_VALUE) CloseHandle(old);
+    r->moved = MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!r->moved) {
+      r->err = LastErrorText();
+      DeleteFileW(tmp.c_str());
+    }
+    r->reopen = r->moved ? target : was;
+    if ((r->opened = OpenAt(r->reopen, r->o, true))) r->time = FileTime(r->reopen);
+  }, [this, self = std::move(self), r, done = std::move(done), gen]() mutable {
+    // (closed meanwhile: this is the last reference, let go on a worker, as the tab's own would have been)
+    ScopeExit last([&] { Discard(std::move(self)); });
+    if (gen != gen_) return;
+    if (r->opened) {
+      Install(r->o, true);
+      path = r->reopen;
+      savedTime_ = r->time;
+    }
+    saving_ = false;
+    if (r->opened) StartIndex();
+    done(r->moved, r->moved ? L"" : r->err);
+  });
 }
 
 // ---------------------------------------------------------------- search

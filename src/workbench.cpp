@@ -28,10 +28,13 @@
 #include "hexview.h"
 #include "csvview.h"
 #include "hugedoc.h"
+#include "hugeview.h"
 #include "imageview.h"
 #include "languages.h"
 #include "localhistory.h"
 #include "logview.h"
+#include "markdown.h"
+#include "mermaid.h"
 #include "netio.h"
 #include "proc.h"
 #include "quickpick.h"
@@ -662,7 +665,9 @@ struct NetOpen {
   uint64_t size = 0, mtime = 0;
   bool image = false, binary = false, huge = false, readOk = false;
   std::shared_ptr<string> data;
+  std::shared_ptr<HugeDoc> hugeDoc;  // huge: opened here (its index is built in the background)
 
+  ~NetOpen() { HugeDoc::Discard(std::move(hugeDoc)); }  // (not taken: the tab was closed meanwhile)
   void Run() {
     netio::TestDelay(path);
     attr = GetFileAttributesW(path.c_str());
@@ -676,7 +681,10 @@ struct NetOpen {
     mtime = FileTime(path);
     if ((image = IsImagePath(path))) return;
     if ((binary = hexview::SniffBinary(path))) return;
-    if ((huge = size >= kHugeLimit)) return;
+    if ((huge = size >= kHugeLimit)) {
+      if (!(hugeDoc = HugeDoc::Open(path, &err))) readOk = false;
+      return;
+    }
     data = std::make_shared<string>();
     if (!(readOk = ReadAll(path, *data))) err = LastErrorText();
   }
@@ -703,10 +711,10 @@ bool FillNetDoc(Doc* d, const DocPtr& keep, NetOpen& r, wstring* err) {
     return true;
   }
   if (r.binary) return hex(), true;
-  if (r.huge) {  // (maps the file here: see DESIGN, what is left for network paths)
+  if (r.huge) {  // (opened by the worker)
+    if (!r.hugeDoc) return *err = r.err, false;
     d->kind = DocKind::Huge;
-    d->huge = HugeDoc::Open(d->path, err);
-    if (!d->huge) return false;
+    d->huge = std::move(r.hugeDoc);
     d->fmt = d->huge->fmt;
     d->lang = LangForPath(d->path);
     return true;
@@ -823,14 +831,36 @@ wstring SlashPath(wstring p) {
   std::replace(p.begin(), p.end(), L'\\', L'/');
   return p;
 }
+
+// "与已保存的版本比较" for a file on a network path: the disk side, read on a worker and kept (the comparison follows
+// the edits from it); read again when the file changes on disk (RefreshCompares) or was saved (its time differs).
+struct SavedSide {
+  string text;
+  uint64_t seen = 0;  // the file's time stamp (as the document knows it) when it was last read
+  bool reading = false;
+  std::weak_ptr<Doc> compare;  // the comparison it is the left side of
+};
+struct SavedRead {
+  wstring path;
+  string text;
+  bool ok = false;
+  void Run() {
+    netio::TestDelay(path);
+    ok = ReadTextFile(path, text, true);
+  }
+};
+bool g_comparesFromDisk = false;  // RefreshCompares is running (a change on disk: the disk sides are read again)
 }  // namespace
 
 void Workbench::OpenDiff(const wstring& path, bool staged) {
   auto st = git::RepoFor(path);
   if (!st->repo) return;
+  wstring top = st->top, name = SlashPath(PathRel(path, top));
+  // a repository on a network path: git and the working tree are read on a worker (the share may be slow)
+  bool net = IsNetworkPath(path) || IsNetworkPath(top);
+  bool sbs = settings::GetBool(L"diff", L"sideBySide", true);
   string left, right;
-  if (settings::GetBool(L"diff", L"sideBySide", true) && GitSides(path, staged, left, right)) {
-    wstring name = SlashPath(PathRel(path, st->top));
+  if (sbs && !net && GitSides(path, staged, left, right)) {
     DocPtr d = OpenCompare(PathName(path) + (staged ? L" (已暂存)" : L" (工作区)"), left, right,
                            name + (staged ? L" (HEAD)" : L" (暂存区)"), name + (staged ? L" (暂存区)" : L" (工作区)"),
                            (staged ? L"git:s:" : L"git:w:") + Lower(path), path, false, true);
@@ -839,35 +869,50 @@ void Workbench::OpenDiff(const wstring& path, bool staged) {
     d->diffReload = [this, path, staged](string& l, string& r) { return GitSides(path, staged, l, r); };
     return;
   }
-  wstring rel = PathRel(path, st->top);
-  std::replace(rel.begin(), rel.end(), L'\\', L'/');
   bool untracked = false;
   for (auto& c : st->changes)
     if (IEq(c.path, path) && c.x == L'?') untracked = true;
-  wstring args = untracked ? L"diff --no-index -- /dev/null " + QuoteArg(rel)
-                           : (staged ? L"diff --cached -- " : L"diff -- ") + QuoteArg(rel);
-  ProcResult r = Git(st->top, args);
-  if (r.out.empty()) {
-    if (!r.ok() && !r.err.empty()) Notify(L"git diff 失败: " + Trim(Widen(r.err)), 2);
-    else OpenFile(path, -1, -1, -1, false);
-    return;
-  }
-  wstring title = PathName(path) + (staged ? L" (已暂存)" : L" (工作区)");
-  // reuse an existing diff document for the same file/state
-  for (auto& d : docs_) {
-    if (d->kind == DocKind::Diff && IEq(d->diffPath, path) && d->diffStaged == staged) {
-      ReplaceDocText(d.get(), r.out, true);
-      ActiveGroup()->ShowDoc(d, false, true);
+  wstring args = untracked ? L"diff --no-index -- /dev/null " + QuoteArg(name)
+                           : (staged ? L"diff --cached -- " : L"diff -- ") + QuoteArg(name);
+  // git's own diff text (binary content, a merge conflict, side by side switched off)
+  auto unified = [this, path, staged](const ProcResult& r) {
+    if (r.out.empty()) {
+      if (!r.ok() && !r.err.empty()) Notify(L"git diff 失败: " + Trim(Widen(r.err)), 2);
+      else OpenFile(path, -1, -1, -1, false);
       return;
     }
-  }
-  DocPtr d = MakeTextDoc(title, r.out, LangById(L"diff"), true);
-  d->kind = DocKind::Diff;
-  d->diffPath = path;
-  d->diffStaged = staged;
-  d->tip = path + (staged ? L" — 暂存区与 HEAD 的差异" : L" — 工作区与暂存区的差异");
-  docs_.push_back(d);
-  ActiveGroup()->ShowDoc(d, false, true);
+    wstring title = PathName(path) + (staged ? L" (已暂存)" : L" (工作区)");
+    // reuse an existing diff document for the same file/state
+    for (auto& d : docs_) {
+      if (d->kind == DocKind::Diff && !d->sideBySide && IEq(d->diffPath, path) && d->diffStaged == staged) {
+        ReplaceDocText(d.get(), r.out, true);
+        ActiveGroup()->ShowDoc(d, false, true);
+        return;
+      }
+    }
+    DocPtr d = MakeTextDoc(title, r.out, LangById(L"diff"), true);
+    d->kind = DocKind::Diff;
+    d->diffPath = path;
+    d->diffStaged = staged;
+    d->tip = path + (staged ? L" — 暂存区与 HEAD 的差异" : L" — 工作区与暂存区的差异");
+    docs_.push_back(d);
+    ActiveGroup()->ShowDoc(d, false, true);
+  };
+  if (!net) return unified(Git(top, args));
+  auto plain = [top, args, unified] { GitAsync(top, args, unified); };
+  DiffRead read = sbs ? GitSidesReader(path, staged) : nullptr;
+  if (!read) return plain();
+  OpenCompareSoon(PathName(path) + (staged ? L" (已暂存)" : L" (工作区)"), name + (staged ? L" (HEAD)" : L" (暂存区)"),
+                  name + (staged ? L" (暂存区)" : L" (工作区)"), (staged ? L"git:s:" : L"git:w:") + Lower(path), path,
+                  false, true, read, [this, path, staged](const DocPtr& d) {
+                    d->diffStaged = staged;
+                    d->diffGit = true;
+                    d->diffReload = [this, path, staged](string& l, string& r) { return GitSides(path, staged, l, r); };
+                    d->diffReloadOff = [this, path, staged]() -> DiffRead {
+                      DiffRead r = GitSidesReader(path, staged);  // (a conflict now: the texts are kept)
+                      return r ? r : [](string&, string&) { return false; };
+                    };
+                  }, plain);  // (not readable side by side: binary content)
 }
 
 DocPtr Workbench::OpenCompare(const wstring& title, const string& left, const string& right, const wstring& leftLabel,
@@ -892,21 +937,130 @@ DocPtr Workbench::OpenCompare(const wstring& title, const string& left, const st
   doc->diffLeftLabel = leftLabel;
   doc->diffRightLabel = rightLabel;
   doc->diffVersion++;
+  doc->diffLoading = false;
+  doc->diffShownSeq = ++doc->diffReadSeq;  // (newer than any reading still in flight)
   ActiveGroup()->ShowDoc(doc, focus, preview);
   for (auto& g : groups_) g->DiffRefresh(doc.get());
   return doc;
 }
 
-void Workbench::RefreshCompares(const wstring* path) {
-  for (auto& d : docs_) {
-    if (d->kind != DocKind::Diff || !d->sideBySide || !d->diffReload) continue;
-    if (path ? !(IEq(d->diffPath, *path) || IEq(d->diffLeftPath, *path)) : !d->diffGit) continue;
+// The texts the reading numbered `seq` got for d: shown unless a newer reading (or a replacement right here) is shown
+// already. The first texts of a tab that said 正在读取… are always shown (even when both are empty).
+void Workbench::ShowCompareRead(const DocPtr& d, string l, string r, uint64_t seq) {
+  if (seq <= d->diffShownSeq) return;
+  d->diffShownSeq = seq;
+  bool first = std::exchange(d->diffLoading, false);
+  if (!first && l == d->diffLeft && r == d->diffRight) return;
+  d->diffLeft = std::move(l);
+  d->diffRight = std::move(r);
+  d->diffVersion++;
+  for (auto& g : groups_) g->DiffRefresh(d.get());
+}
+
+// A comparison's reading on a worker (diffReloadOff): applied when done, if the tab is still open and nothing newer was
+// shown meanwhile; asked for again meanwhile, read once more after it (never two of one tab in flight from here).
+void Workbench::ReloadCompare(const DocPtr& d) {
+  if (!d || d->kind != DocKind::Diff || !d->sideBySide) return;
+  if (d->diffLoading || d->diffReads > 0) {  // (the first reading, or a reload, is in flight: once more after it)
+    d->diffReadAgain = true;
+    return;
+  }
+  DiffRead read = d->diffReloadOff ? d->diffReloadOff() : nullptr;
+  if (!read) {  // right here (local files, an open buffer): as it always was
     string l, r;
-    if (!d->diffReload(l, r) || (l == d->diffLeft && r == d->diffRight)) continue;
-    d->diffLeft = std::move(l);
-    d->diffRight = std::move(r);
-    d->diffVersion++;
-    for (auto& g : groups_) g->DiffRefresh(d.get());
+    if (!d->diffReload || !d->diffReload(l, r)) return;
+    ShowCompareRead(d, std::move(l), std::move(r), ++d->diffReadSeq);  // (also when unchanged: the newest word)
+    return;
+  }
+  struct R {
+    string l, r;
+    bool ok = false;
+  };
+  auto res = std::make_shared<R>();
+  uint64_t seq = ++d->diffReadSeq;
+  d->diffReads++;
+  std::weak_ptr<Doc> weak = d;
+  RunSoon([res, read] { res->ok = read(res->l, res->r); }, [this, res, weak, seq] {
+    DocPtr d = weak.lock();
+    if (!d) return;
+    d->diffReads--;
+    if (std::find(docs_.begin(), docs_.end(), d) == docs_.end()) return;  // the tab was closed meanwhile
+    if (res->ok) ShowCompareRead(d, std::move(res->l), std::move(res->r), seq);  // (else: the texts are kept)
+    if (!d->diffReads && std::exchange(d->diffReadAgain, false)) ReloadCompare(d);
+  }, 0);
+}
+
+DocPtr Workbench::OpenCompareSoon(const wstring& title, const wstring& leftLabel, const wstring& rightLabel,
+                                  const wstring& key, const wstring& path, bool focus, bool preview, DiffRead read,
+                                  std::function<void(const DocPtr&)> opened, std::function<void()> failed) {
+  struct R {
+    string l, r;
+    bool ok = false;
+  };
+  auto res = std::make_shared<R>();
+  auto tab = std::make_shared<std::weak_ptr<Doc>>();  // once late: the tab that waits for it
+  auto seq = std::make_shared<uint64_t>(0);
+  bool late = RunSoon([res, read] { res->ok = read(res->l, res->r); }, [this, res, tab, seq, failed, title] {
+    DocPtr d = tab->lock();
+    if (!d) return;  // (answered at once: below; or the tab is gone)
+    d->diffReads--;
+    if (std::find(docs_.begin(), docs_.end(), d) == docs_.end()) return;  // the tab was closed meanwhile
+    if (res->ok) {
+      ShowCompareRead(d, std::move(res->l), std::move(res->r), *seq);
+      if (d->diffShownSeq == *seq) Notify(L"已读取: " + title);  // (replaces 正在读取…)
+    } else if (*seq > d->diffShownSeq) {  // (opened again meanwhile: that one has the say)
+      bool fresh = std::exchange(d->diffLoading, false);
+      if (fresh) {  // nothing to show: the tab goes again
+        d->diffReadAgain = false;
+        for (auto& g : groups_)
+          if (int i = g->IndexOf(d.get()); i >= 0) g->CloseTab(i, false);
+        UpdateStatus();
+      }
+      if (failed) failed();
+      if (fresh) return;
+    }
+    if (!d->diffReads && std::exchange(d->diffReadAgain, false)) ReloadCompare(d);
+  }, netio::WaitMs(false));
+  if (!late) {  // answered at once: as OpenCompare
+    if (!res->ok) {
+      if (failed) failed();
+      return nullptr;
+    }
+    DocPtr d = OpenCompare(title, res->l, res->r, leftLabel, rightLabel, key, path, focus, preview);
+    if (opened) opened(d);
+    return d;
+  }
+  DocPtr d;
+  for (auto& x : docs_)
+    if (x->kind == DocKind::Diff && x->sideBySide && x->diffKey == key) d = x;
+  if (!d) {  // a new tab: 正在读取… until the texts are there
+    d = OpenCompare(title, "", "", leftLabel, rightLabel, key, path, focus, preview);
+    d->diffLoading = true;
+  } else {  // open already: shown with its texts, replaced once read
+    d->title = title;
+    d->tip = leftLabel + L" ↔ " + rightLabel;
+    d->diffPath = path;
+    d->diffLeftLabel = leftLabel;
+    d->diffRightLabel = rightLabel;
+    ActiveGroup()->ShowDoc(d, focus, preview);
+  }
+  *seq = ++d->diffReadSeq;
+  d->diffReads++;
+  *tab = d;
+  if (opened) opened(d);
+  for (auto& g : groups_) g->DiffRefresh(d.get());
+  Notify(L"正在读取 " + title + L"（网络位置）…");
+  return d;
+}
+
+void Workbench::RefreshCompares(const wstring* path) {
+  g_comparesFromDisk = true;
+  ScopeExit fromDisk([] { g_comparesFromDisk = false; });
+  for (size_t i = 0; i < docs_.size(); i++) {
+    DocPtr d = docs_[i];  // (a copy: a reading done at once may close nothing, but stays safe if it did)
+    if (d->kind != DocKind::Diff || !d->sideBySide || (!d->diffReload && !d->diffReloadOff)) continue;
+    if (path ? !(IEq(d->diffPath, *path) || IEq(d->diffLeftPath, *path)) : !d->diffGit) continue;
+    ReloadCompare(d);
   }
 }
 
@@ -915,39 +1069,37 @@ void Workbench::RefreshCompares(const wstring* path) {
 bool Workbench::GitSides(const wstring& path, bool staged, string& left, string& right) {
   left.clear();
   right.clear();
+  DiffRead read = GitSidesReader(path, staged);
+  return read && read(left, right);
+}
+
+Workbench::DiffRead Workbench::GitSidesReader(const wstring& path, bool staged) {
   auto st = git::RepoFor(path);
-  if (!st->repo) return false;
+  if (!st->repo) return nullptr;
   bool untracked = false;
   for (auto& c : st->changes) {
     if (!IEq(c.path, path)) continue;
-    if (c.Conflict()) return false;
+    if (c.Conflict()) return nullptr;
     if (c.x == L'?') untracked = true;
   }
-  wstring rel = SlashPath(PathRel(path, st->top));
-  // a path that does not exist in that tree (added / deleted file) reads as empty
-  auto blob = [&](const wchar_t* rev, string& out) {
-    ProcResult r = Git(st->top, L"show " + QuoteArg(rev + (L":" + rel)));
-    return !r.ok() || DecodeText(r.out, out);
+  wstring top = st->top, rel = SlashPath(PathRel(path, top));
+  return [top, rel, path, staged, untracked](string& left, string& right) {
+    left.clear();
+    right.clear();
+    netio::TestDelay(IsNetworkPath(path) ? path : top);
+    // a path that does not exist in that tree (added / deleted file) reads as empty
+    auto blob = [&](const wchar_t* rev, string& out) {
+      ProcResult r = Git(top, L"show " + QuoteArg(rev + (L":" + rel)));
+      return !r.ok() || DecodeText(r.out, out);
+    };
+    if (staged) return blob(L"HEAD", left) && blob(L"", right);
+    if (!untracked && !blob(L"", left)) return false;
+    return ReadTextFile(path, right, true);
   };
-  if (staged) return blob(L"HEAD", left) && blob(L"", right);
-  if (!untracked && !blob(L"", left)) return false;
-  return ReadTextFile(path, right, true);
 }
 
 DocPtr Workbench::CompareFiles(const wstring& leftPath, const wstring& rightPath, const wstring& leftLabel,
                                const wstring& rightLabel, const wstring& title) {
-  string l, r;
-  for (auto* p : {&leftPath, &rightPath}) {
-    if (p->empty()) continue;  // an empty side
-    if (!IsFile(*p)) {
-      Notify(L"文件不存在: " + *p, 2);
-      return nullptr;
-    }
-    if (!ReadTextFile(*p, p == &leftPath ? l : r)) {
-      Notify(L"无法比较，不是文本文件或文件过大: " + PathName(*p), 1);
-      return nullptr;
-    }
-  }
   wstring ln = PathName(leftPath), rn = PathName(rightPath);
   auto shown = [this](const wstring& p) {  // labels: relative inside the folder
     return p.empty() ? wstring(L"(空)") : root.empty() ? p : SlashPath(PathRel(p, root));
@@ -956,13 +1108,44 @@ DocPtr Workbench::CompareFiles(const wstring& leftPath, const wstring& rightPath
               : ln.empty() || rn.empty() ? ln + rn + L" (比较)"
               : IEq(ln, rn)              ? ln + L" (比较)"
                                          : ln + L" ↔ " + rn;
-  DocPtr d = OpenCompare(t, l, r, leftLabel.empty() ? shown(leftPath) : leftLabel,
-                         rightLabel.empty() ? shown(rightPath) : rightLabel,
-                         L"files:" + Lower(leftPath) + L"|" + Lower(rightPath), rightPath);
-  d->diffLeftPath = leftPath;
-  d->diffReload = [leftPath, rightPath](string& a, string& b) {
+  // both files (on a worker when one is on a network path); why it failed is said on the UI thread
+  struct Why {
+    wstring text;
+    int level = 0;
+  };
+  auto why = std::make_shared<Why>();
+  DiffRead read = [leftPath, rightPath, why](string& l, string& r) {
+    for (const wstring* p : {&leftPath, &rightPath}) {
+      if (p->empty()) continue;  // an empty side
+      netio::TestDelay(*p);
+      if (!IsFile(*p)) return why->text = L"文件不存在: " + *p, why->level = 2, false;
+      if (!ReadTextFile(*p, p == &leftPath ? l : r))
+        return why->text = L"无法比较，不是文本文件或文件过大: " + PathName(*p), why->level = 1, false;
+    }
+    return true;
+  };
+  auto reload = [leftPath, rightPath](string& a, string& b) {
+    netio::TestDelay(IsNetworkPath(leftPath) ? leftPath : rightPath);
     return ReadTextFile(leftPath, a, true) && ReadTextFile(rightPath, b, true);
   };
+  auto setUp = [leftPath, reload](const DocPtr& d) {
+    d->diffLeftPath = leftPath;
+    d->diffReload = reload;
+    if (IsNetworkPath(leftPath) || IsNetworkPath(d->diffPath))  // (reloaded on a worker: the share may be slow)
+      d->diffReloadOff = [reload]() -> DiffRead { return reload; };
+  };
+  wstring ll = leftLabel.empty() ? shown(leftPath) : leftLabel, rl = rightLabel.empty() ? shown(rightPath) : rightLabel;
+  wstring key = L"files:" + Lower(leftPath) + L"|" + Lower(rightPath);
+  if (IsNetworkPath(leftPath) || IsNetworkPath(rightPath))
+    return OpenCompareSoon(t, ll, rl, key, rightPath, true, false, read, setUp,
+                           [this, why] { Notify(why->text, why->level); });
+  string l, r;
+  if (!read(l, r)) {
+    Notify(why->text, why->level);
+    return nullptr;
+  }
+  DocPtr d = OpenCompare(t, l, r, ll, rl, key, rightPath);
+  setUp(d);
   return d;
 }
 
@@ -996,6 +1179,60 @@ void Workbench::CompareWithSaved(Doc* which, bool conflict) {
   if (!d) return;
   wstring path = d->path, name = root.empty() ? path : SlashPath(PathRel(path, root));
   std::weak_ptr<Doc> weak = d;
+  auto open = [this, conflict, path, name](const DocPtr& d, const string& l, const string& r) {
+    return conflict ? OpenCompare(d->title + L" (磁盘上的版本 ↔ 编辑器)", l, r, name + L" (磁盘上的版本，已被其他程序修改)",
+                                  name + L" (编辑器中的内容)", L"saved:" + Lower(path), path)
+                    : OpenCompare(d->title + L" (已保存 ↔ 未保存)", l, r, name + L" (磁盘上已保存的内容)",
+                                  name + L" (未保存的更改)", L"saved:" + Lower(path), path);
+  };
+  if (IsNetworkPath(path)) {  // the disk side read on a worker (SavedSide); the tab opens when it is there
+    auto side = std::make_shared<SavedSide>();
+    auto first = std::make_shared<SavedRead>();
+    first->path = path;
+    auto late = std::make_shared<bool>(false);
+    *late = RunSoon([first] { first->Run(); }, [this, first, side, weak, path, open, late] {
+      DocPtr d = weak.lock();
+      if (!d || !d->sdoc || std::find(docs_.begin(), docs_.end(), d) == docs_.end() || !IEq(d->path, path)) return;
+      if (!first->ok) return Notify(L"无法读取磁盘上的文件: " + path, 2);
+      side->text = std::move(first->text);
+      side->seen = d->mtime;
+      // edits follow from the kept disk side; a change on disk (or a save) reads it again, on a worker
+      auto load = [this, weak, side, path](string& l, string& r) {
+        DocPtr doc = weak.lock();
+        if (!doc || !doc->sdoc) return false;
+        if (!side->reading && (g_comparesFromDisk || doc->mtime != side->seen)) {
+          side->seen = doc->mtime;
+          side->reading = true;
+          auto again = std::make_shared<SavedRead>();
+          again->path = path;
+          RunSoon([again] { again->Run(); }, [this, again, side, weak] {
+            side->reading = false;
+            DocPtr doc = weak.lock();
+            DocPtr c = side->compare.lock();
+            if (!again->ok || !doc || !doc->sdoc || !c || std::find(docs_.begin(), docs_.end(), c) == docs_.end()) return;
+            if (again->text == side->text) return;
+            side->text = std::move(again->text);
+            c->diffLeft = side->text;
+            c->diffRight = DocText(doc.get());
+            c->diffVersion++;
+            for (auto& g : groups_) g->DiffRefresh(c.get());
+          }, 0);
+        }
+        r = DocText(doc.get());
+        l = side->text;
+        return true;
+      };
+      DocPtr c = open(d, side->text, DocText(d.get()));
+      side->compare = c;
+      c->diffReload = load;
+      c->diffSource = d;
+      c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);
+      SetTimer(hwnd, TIMER_COMPARE, 500, nullptr);
+      if (*late) Notify(L"已读取磁盘上的版本: " + PathName(path));
+    }, netio::WaitMs(false));
+    if (*late) Notify(L"正在读取磁盘上的版本（网络位置）: " + PathName(path) + L" …");
+    return;
+  }
   auto load = [weak, path](string& l, string& r) {
     DocPtr doc = weak.lock();
     if (!doc || !doc->sdoc) return false;
@@ -1004,10 +1241,7 @@ void Workbench::CompareWithSaved(Doc* which, bool conflict) {
   };
   string l, r;
   if (!load(l, r)) return Notify(L"无法读取磁盘上的文件: " + path, 2);
-  DocPtr c = conflict ? OpenCompare(d->title + L" (磁盘上的版本 ↔ 编辑器)", l, r, name + L" (磁盘上的版本，已被其他程序修改)",
-                                    name + L" (编辑器中的内容)", L"saved:" + Lower(path), path)
-                      : OpenCompare(d->title + L" (已保存 ↔ 未保存)", l, r, name + L" (磁盘上已保存的内容)",
-                                    name + L" (未保存的更改)", L"saved:" + Lower(path), path);
+  DocPtr c = open(d, l, r);
   c->diffReload = load;
   c->diffSource = d;
   c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);
@@ -1026,12 +1260,7 @@ void Workbench::RefreshBufferCompares() {
     uint64_t stamp = src->version * 2 + (src->dirty ? 1 : 0);
     if (stamp == d->diffSourceStamp) continue;
     d->diffSourceStamp = stamp;
-    string l, r;
-    if (!d->diffReload(l, r) || (l == d->diffLeft && r == d->diffRight)) continue;
-    d->diffLeft = std::move(l);
-    d->diffRight = std::move(r);
-    d->diffVersion++;
-    for (auto& g : groups_) g->DiffRefresh(d.get());
+    ReloadCompare(d);  // (the buffer's side: right here)
   }
   if (!any) KillTimer(hwnd, TIMER_COMPARE);
 }
@@ -1128,17 +1357,37 @@ void Workbench::CompareWithRevisionOf(const wstring& path, const wstring& top, c
       if (doc && doc->sdoc) return rt = DocText(doc.get()), true;
       return ReadTextFile(path, rt, true);
     };
+    // the file on disk (not open) on a network path: read on a worker
+    std::function<DiffRead()> off;
+    if (IsNetworkPath(path))
+      off = [weak, path, left]() -> DiffRead {
+        DocPtr doc = weak.lock();
+        if (doc && doc->sdoc) return nullptr;  // (the buffer: right here)
+        return [path, left](string& l, string& rt) {
+          l = left;
+          netio::TestDelay(path);
+          return ReadTextFile(path, rt, true);
+        };
+      };
+    wstring shown = root.empty() ? path : SlashPath(PathRel(path, root));
+    wstring title = PathName(path) + L" (" + label + L" ↔ 当前)", ll = name + L" (" + label + L")",
+            rl = shown + (d && d->dirty ? L" (编辑器中的内容)" : L" (当前)"), key = L"rev:" + rev + L":" + Lower(path);
+    auto setUp = [this, d, load, off](const DocPtr& c) {
+      c->diffReload = load;
+      c->diffReloadOff = off;
+      if (d) {
+        c->diffSource = d;
+        c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);
+        SetTimer(hwnd, TIMER_COMPARE, 500, nullptr);
+      }
+    };
+    if (DiffRead read = off ? off() : nullptr) {
+      OpenCompareSoon(title, ll, rl, key, path, true, false, read, setUp, [this, path] { Notify(L"无法读取文件: " + path, 2); });
+      return;
+    }
     string l, rt;
     if (!load(l, rt)) return Notify(L"无法读取文件: " + path, 2);
-    wstring shown = root.empty() ? path : SlashPath(PathRel(path, root));
-    DocPtr c = OpenCompare(PathName(path) + L" (" + label + L" ↔ 当前)", l, rt, name + L" (" + label + L")",
-                           shown + (d && d->dirty ? L" (编辑器中的内容)" : L" (当前)"), L"rev:" + rev + L":" + Lower(path), path);
-    c->diffReload = load;
-    if (d) {
-      c->diffSource = d;
-      c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);
-      SetTimer(hwnd, TIMER_COMPARE, 500, nullptr);
-    }
+    setUp(OpenCompare(title, l, rt, ll, rl, key, path));
   });
 }
 
@@ -1146,7 +1395,7 @@ void Workbench::CompareWithRevisionOf(const wstring& path, const wstring& top, c
 // compare = true: branches, tags and those commits; Enter compares that version with the file as it is now.
 void Workbench::FileHistory(bool compare) {
   Doc* d = ActiveDoc();
-  if (!d || d->path.empty() || !IsFile(d->path)) return Notify(L"请先打开一个已保存的文件。", 1);
+  if (!d || d->path.empty() || (IsNetworkPath(d->path) ? d->deleted : !IsFile(d->path))) return Notify(L"请先打开一个已保存的文件。", 1);
   auto st = git::RepoFor(d->path);
   if (!st->repo) return Notify(L"此文件不在 Git 仓库中。", 1);
   wstring top = st->top, path = d->path, rel = SlashPath(PathRel(path, top));
@@ -1209,7 +1458,7 @@ void Workbench::FileHistory(bool compare) {
 
 void Workbench::CompareWithFile() {
   Doc* d = ActiveDoc();
-  if (!d || d->path.empty() || !IsFile(d->path)) return Notify(L"请先打开一个文件。");
+  if (!d || d->path.empty() || (IsNetworkPath(d->path) ? d->deleted : !IsFile(d->path))) return Notify(L"请先打开一个文件。");
   wstring left = d->path;
   bool unsaved = d->dirty;
   auto index = fileindex::Get();
@@ -1268,10 +1517,53 @@ void Workbench::CopyAsMarkdown() {
 
 void Workbench::OpenReviewDiff(const wstring& path) {
   string base, cur;
-  if (settings::GetBool(L"diff", L"sideBySide", true) && review::Sides(path, base, cur)) {
-    wstring name = SlashPath(!root.empty() && PathUnder(path, root) ? PathRel(path, root) : path);
-    DocPtr d = OpenCompare(PathName(path) + L" (审阅)", base, cur, name + L" (检查点 " + review::TimeText(review::CheckpointTime()) + L")",
-                           name + L" (当前)", L"review:" + Lower(path), path, false, true);
+  bool sbs = settings::GetBool(L"diff", L"sideBySide", true);
+  wstring name = SlashPath(!root.empty() && PathUnder(path, root) ? PathRel(path, root) : path);
+  wstring title = PathName(path) + L" (审阅)", ll = name + L" (检查点 " + review::TimeText(review::CheckpointTime()) + L")",
+          rl = name + L" (当前)", key = L"review:" + Lower(path);
+  if (IsNetworkPath(path)) {  // the current side read on a worker (the share may be slow)
+    // git-like text when it cannot be shown side by side; the file itself when there is no base
+    auto unified = [this, path] {
+      struct R {
+        string text;
+        bool ok = false, exists = false;
+      };
+      auto r = std::make_shared<R>();
+      auto diffText = review::DiffTextReader(path);
+      auto late = std::make_shared<bool>(false);
+      *late = RunSoon([r, path, diffText] {
+        netio::TestDelay(path);
+        r->ok = diffText && diffText(r->text);
+        if (!r->ok) r->exists = IsFile(path);
+      }, [this, r, path, late] {
+        if (r->ok) return OpenReviewText(path, r->text);
+        if (r->exists) OpenFile(path, -1, -1, -1, false);
+        else Notify(L"没有可显示的差异: " + PathName(path), 1);
+      }, netio::WaitMs(false));
+      if (*late) Notify(L"正在读取 " + PathName(path) + L"（网络位置）…");
+    };
+    auto sides = sbs ? review::SidesReader(path) : nullptr;
+    if (!sides) return unified();
+    auto read = [sides, path](string& l, string& r) {
+      netio::TestDelay(path);
+      return sides(l, r);
+    };
+    OpenCompareSoon(title, ll, rl, key, path, false, true, read, [path](const DocPtr& d) {
+      d->diffReview = true;
+      d->diffReload = [path](string& l, string& r) { return review::Sides(path, l, r); };
+      d->diffReloadOff = [path]() -> DiffRead {
+        auto s = review::SidesReader(path);
+        if (!s) return [](string&, string&) { return false; };
+        return [s, path](string& l, string& r) {
+          netio::TestDelay(path);
+          return s(l, r);
+        };
+      };
+    }, unified);
+    return;
+  }
+  if (sbs && review::Sides(path, base, cur)) {
+    DocPtr d = OpenCompare(title, base, cur, ll, rl, key, path, false, true);
     d->diffReview = true;
     d->diffReload = [path](string& l, string& r) { return review::Sides(path, l, r); };
     return;
@@ -1282,8 +1574,13 @@ void Workbench::OpenReviewDiff(const wstring& path) {
     else Notify(L"没有可显示的差异: " + PathName(path), 1);
     return;
   }
+  OpenReviewText(path, text);
+}
+
+// The changes since the review checkpoint as unified diff text (side by side switched off, or binary content)
+void Workbench::OpenReviewText(const wstring& path, const string& text) {
   for (auto& d : docs_) {
-    if (d->kind == DocKind::Diff && d->diffReview && IEq(d->diffPath, path)) {
+    if (d->kind == DocKind::Diff && !d->sideBySide && d->diffReview && IEq(d->diffPath, path)) {
       ReplaceDocText(d.get(), text, true);
       ActiveGroup()->ShowDoc(d, false, true);
       return;
@@ -1379,7 +1676,10 @@ void Workbench::OpenPreview(DocPtr src, bool beside) {
     pv->source = src;
     pv->svgPreview = IsSvgDoc(src.get());
     pv->title = L"预览 " + src->title;
-    pv->tip = (pv->svgPreview ? L"SVG 预览: " : L"Markdown 预览: ") + src->DisplayPath();
+    pv->tip = (pv->svgPreview                         ? L"SVG 预览: "
+               : mermaid::IsMermaidPath(src->path) ? L"Mermaid 预览: "
+                                                   : L"Markdown 预览: ") +
+              src->DisplayPath();
     pv->readOnly = true;
     pv->lang = src->lang;
     docs_.push_back(pv);
@@ -1797,8 +2097,8 @@ std::function<void(bool)> Workbench::StopConnecting() {
   return std::exchange(connectAfter_, nullptr);
 }
 
-void Workbench::ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool)> after) {
-  bool quiet = (bool)after;  // (the last folder at startup: not there is no news)
+void Workbench::ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool)> after, bool loud) {
+  bool quiet = after && !loud;  // (the last folder at startup: not there is no news)
   // a newer request replaces one still waiting; what was to follow that one (at startup) follows this one
   if (auto prev = StopConnecting()) {
     after = [after, prev](bool opened) {
@@ -2398,22 +2698,36 @@ void Workbench::HandleArgs(const std::vector<wstring>& args, const wstring& cwd)
     if (IsDir(p)) folder = p;
     else files.push_back(line > 0 ? p + L"\t" + std::to_wstring(line) : p);
   }
+  auto openFiles = [this](const std::vector<wstring>& files) {
+    for (auto& f : files) {
+      auto parts = Split(f, L'\t');
+      int line = parts.size() > 1 ? _wtoi(parts[1].c_str()) : -1;
+      if (!IsNetworkPath(parts[0]) && !IsFile(parts[0])) {  // (a network path: looked at by OpenFile, on a worker)
+        // create on save: open an empty document bound to the path
+        Notify(L"文件不存在: " + parts[0], 1);
+        continue;
+      }
+      OpenFile(parts[0], line, -1, -1, true);
+    }
+  };
   if (!slow.empty()) {
     if (paths == 1) ConnectFolder(NormPath(FullPath(slow)), true, nullptr);
-    else if (IsDir(slow)) folder = slow;  // (with others: waited for, as before)
-    else files.insert(files.begin(), slow);
+    else if (!folder.empty()) files.insert(files.begin(), slow);  // (as any other network path given with others)
+    else {
+      // with others: looked for in the background (正在连接…) while the others open; a folder becomes the window's
+      // folder when it answers (the others then open again in it), a file opens as a file, else it is said
+      auto done = std::make_shared<bool>(false);
+      ConnectFolder(NormPath(FullPath(slow)), false, [openFiles, files, done](bool switched) {
+        if (switched || !*done) openFiles(files);  // (answered at once: the others open after it, in it)
+        *done = true;
+      }, true);
+      if (!*done) openFiles(files);
+      *done = true;
+      files.clear();
+    }
   }
   if (!folder.empty()) OpenFolder(folder, files.empty(), true);  // (IsDir answered: the files opened next go in it)
-  for (auto& f : files) {
-    auto parts = Split(f, L'\t');
-    int line = parts.size() > 1 ? _wtoi(parts[1].c_str()) : -1;
-    if (!IsNetworkPath(parts[0]) && !IsFile(parts[0])) {  // (a network path: looked at by OpenFile, on a worker)
-      // create on save: open an empty document bound to the path
-      Notify(L"文件不存在: " + parts[0], 1);
-      continue;
-    }
-    OpenFile(parts[0], line, -1, -1, true);
-  }
+  openFiles(files);
   if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
   SetForegroundWindow(hwnd);
 }
@@ -3771,7 +4085,8 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
       string u = Narrow(arg);
       for (size_t i; (i = u.find("\\n")) != string::npos;) u.replace(i, 2, "\n");
       g->sci(SCI_REPLACESEL, 0, (sptr_t)u.c_str());
-    } else out = L"error: no text editor";
+    } else if (g && d && d->kind == DocKind::Huge && g->huge) g->huge->Type(arg);
+    else out = L"error: no text editor";
   } else if (cmd == L"goto") {
     int line = 0, col = -1;
     swscanf_s(arg.c_str(), L"%d:%d", &line, &col);
@@ -3923,7 +4238,13 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     else if (name == L"outline") out = outline->Remote(op, oparg);
     else if (name == L"editor" && ActiveGroup()) out = ActiveGroup()->Remote(op, oparg);
     else if (name == L"csv") out = csvview::Remote(op, oparg);  // the CSV table (csvview.h)
-    else out = L"error: view explorer|search|scm|outline|editor <op> [arg]";
+    else if (name == L"markdown") {  // the Markdown preview (markdown.h): the active group's, else one shown beside it
+      EditorGroup* mg = ActiveGroup();
+      for (auto& g : groups_)
+        if ((!mg || !mg->md->Current()) && g->md->Current()) mg = g.get();
+      out = mg ? mg->md->Remote(op, oparg) : L"error: no group";
+    }
+    else out = L"error: view explorer|search|scm|outline|editor|csv|markdown <op> [arg]";
   }
   else if (cmd == L"termlink") {  // termlink <x> <y>: Ctrl+click at a point of the terminal (DIPs)
     auto p = Split(arg, L' ');
@@ -3936,6 +4257,10 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     else if (p[0] == L"diff") OpenReviewDiff(path);
     else if (p[0] == L"accept") review::Accept(path);
     else if (p[0] == L"checkpoint") review::NewCheckpoint();
+    else if (p[0] == L"revert" && IsNetworkPath(path))  // (as the view does: on a worker; the outcome is notified)
+      out = review::RevertSoon({path}, [this](const std::vector<wstring>& e) {
+              Notify(e.empty() ? L"reverted" : L"还原失败: " + e[0], e.empty() ? 0 : 2);
+            }) ? L"ok pending" : L"ok";
     else if (p[0] == L"revert" && !review::Revert(path, &err)) out = L"error: " + err;
   }
   else if (cmd == L"tree") {
@@ -3968,6 +4293,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
   else if (cmd == L"net") out = netio::Remote(arg);  // net state|delay <ms> (netio.h; the delay is a test hook)
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
   else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
+  else if (cmd == L"mermaid") out = mermaid::Remote(arg);  // mermaid dump|check|time|fuzz <file>, blocks (mermaid.h)
   else if (cmd == L"quit") PostMessageW(hwnd, WM_CLOSE, 0, 0);
   else out = L"error: unknown remote command " + cmd;
   reply = Narrow(out);

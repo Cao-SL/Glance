@@ -33,6 +33,15 @@ bool WroteRecently(const wstring& path);  // within the last 5 s
 bool WaitSaves(const std::vector<Doc*>* docs);
 bool Waiting();  // inside WaitSaves (closing): a save that ends there asks no question about the disk
 
+// ---- renames in flight (the file tree on a network path: moved on a worker, the documents follow once it is done).
+// A save of a file under one waits for it and is then written under the name the file has by then (written at once,
+// it would bring the old name back). Meanwhile it counts as a write in flight: Saving, SaveAgain, WaitSaves.
+void RenameBegin(const wstring& from);
+// The rename ended (moved or not), after the documents followed it: the saves that waited are started now.
+void RenameEnd(const wstring& from);
+// d is under a rename in flight (and not being written already): its save waits for it (true).
+bool HoldSave(const DocPtr& d, int autoSave);
+
 // ---- opens in flight (the tab shows 正在打开… until the file was read)
 void OpenBegin(const DocPtr& d);
 void OpenEnd(const Doc* d);

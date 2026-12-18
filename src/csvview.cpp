@@ -8,6 +8,7 @@
 #include "editor.h"
 #include "languages.h"
 #include "quickpick.h"
+#include "settings.h"
 #include "workbench.h"
 
 namespace {
@@ -16,6 +17,32 @@ constexpr UINT_PTR kPollTimer = 1, kFilterTimer = 2;
 constexpr float kMinCol = 36, kMaxAuto = 320, kMaxFit = 1200, kPad = 7;
 constexpr uint64_t kCopyRows = 100000;  // rows Ctrl+C copies at most
 constexpr uint64_t kSampleRows = 200;   // rows the column widths are sized from
+
+// the JSONL record detail (settings [jsonl]): shown, beside (else below) the grid, its width / height (DIPs)
+struct DetailPrefs {
+  bool loaded = false, shown = true, right = true;
+  float w = 420, h = 260;
+  void Load() {
+    if (loaded) return;
+    loaded = true;
+    shown = settings::GetBool(L"jsonl", L"detail", true);
+    right = settings::GetBool(L"jsonl", L"detailRight", true);
+    w = (float)std::clamp(settings::GetInt(L"jsonl", L"detailWidth", 420), 160, 4000);
+    h = (float)std::clamp(settings::GetInt(L"jsonl", L"detailHeight", 260), 80, 4000);
+  }
+  void Save() const {
+    settings::SetBool(L"jsonl", L"detail", shown);
+    settings::SetBool(L"jsonl", L"detailRight", right);
+    settings::SetInt(L"jsonl", L"detailWidth", (int)w);
+    settings::SetInt(L"jsonl", L"detailHeight", (int)h);
+  }
+};
+DetailPrefs g_det;
+
+void LayoutAllDetails() {
+  for (int i = 0; i < g_wb->GroupCount(); i++)
+    if (auto& v = g_wb->Group(i)->table) v->ApplyDetailLayout();
+}
 
 EditorGroup* GroupOf(const CsvView* v) {
   for (int i = 0; i < g_wb->GroupCount(); i++)
@@ -125,8 +152,31 @@ void PickDelimiter(Doc* src) {
 Doc* CsvSource() {
   Doc* d = g_wb->ActiveDoc();
   if (csv::IsCsvDoc(d)) return d;
-  if (csvview::IsTable(d)) return d->source.lock().get();
+  if (csvview::IsTable(d)) {
+    Doc* s = d->source.lock().get();
+    return csv::IsCsvDoc(s) ? s : nullptr;
+  }
   return nullptr;
+}
+
+// the active JSONL table's view (the active group's)
+CsvView* JsonlView() {
+  EditorGroup* g = g_wb->ActiveGroup();
+  if (!g || !g->table || !csvview::IsTable(g->Current()) || g->table->Current() != g->Current()) return nullptr;
+  return g->table->Model() && g->table->Model()->Jsonl() ? g->table.get() : nullptr;
+}
+
+void ViewAsJsonl() {
+  EditorGroup* g = g_wb->ActiveGroup();
+  Doc* d = g ? g->Current() : nullptr;
+  if (!d || !(d->kind == DocKind::Text || d->kind == DocKind::Huge) || d->binary) return;
+  const Lang* l = LangById(L"jsonl");
+  if (d->kind == DocKind::Text) g->SetLanguage(l);
+  else {
+    d->lang = l;
+    g_wb->UpdateStatus();
+  }
+  csvview::OpenTable(g_wb->Share(d), false);
 }
 
 void ViewAsCsv() {
@@ -149,21 +199,22 @@ namespace csvview {
 bool IsTable(const Doc* d) { return d && d->kind == DocKind::Preview && d->csvTable; }
 
 void OpenTable(const DocPtr& src, bool beside) {
-  if (!src || !csv::IsCsvDoc(src.get())) return;
+  if (!src || !csv::IsTableSource(src.get())) return;
   DocPtr tv;
   for (auto& d : g_wb->Docs())
     if (d->csvTable && d->source.lock() == src) tv = d;
+  bool jsonl = csv::IsJsonlDoc(src.get());
   if (!tv) {
     tv = std::make_shared<Doc>();
     tv->kind = DocKind::Preview;
     tv->source = src;
     tv->title = src->title + L" (表格)";
-    tv->tip = L"CSV 表格: " + src->DisplayPath();
     tv->readOnly = true;
-    tv->lang = src->lang;
     tv->csvTable = std::make_shared<csv::Table>(src);
     g_wb->Docs().push_back(tv);
-  }
+  } else if (tv->csvTable->Jsonl() != jsonl) tv->csvTable->Refresh(true);  // (按 CSV / JSONL 查看: the other format)
+  tv->tip = (jsonl ? L"JSONL 表格: " : L"CSV 表格: ") + src->DisplayPath();
+  tv->lang = src->lang;
   EditorGroup* srcGroup = g_wb->ActiveGroup();
   EditorGroup* target = beside ? g_wb->SplitEditor(false) : srcGroup;
   if (!target) return;
@@ -204,8 +255,47 @@ void AddStatusItems(std::vector<StatusItem>&, std::vector<StatusItem>& R, Doc* d
     if (g && g->table && g->table->Current() == d) g->table->StatusItems(R);
     return;
   }
-  if (!csv::IsCsvDoc(d)) return;
   std::vector<StatusItem> mine;
+  if (csv::IsJsonlDoc(d)) {  // 记录 N: the caret line's record (blank lines are none); a line that is not JSON
+    if (!g || g->Attached() != d) return;
+    const Sci& s = g->sci;
+    int64_t line = (int64_t)s(SCI_LINEFROMPOSITION, s(SCI_GETCURRENTPOS));
+    int64_t rec = csv::JsonlRecordAt(s, d, line);
+    if (rec < 0) return;
+    StatusItem c;
+    c.text = L"记录 " + FormatCount((uint64_t)rec + 1);
+    c.tip = L"光标所在的 JSONL 记录 (空行不计)\n点击以表格查看并选中此记录 (Ctrl+Shift+V)";
+    int64_t a = (int64_t)s(SCI_POSITIONFROMLINE, line), b = (int64_t)s(SCI_GETLINEENDPOSITION, line);
+    if (b - a <= (1 << 20)) {  // (longer lines: not checked on every caret move)
+      string text = s.Text((sptr_t)a, (sptr_t)b);
+      size_t pos = 0;
+      wstring why;
+      if (!jsonl::Validate(text, &pos, &why)) {
+        c.text += L" · 无效 JSON";
+        c.tip = L"此行不是有效的 JSON: " + why + Format(L" (第 %zu 字节)", pos + 1) + L"\n\n" + c.tip;
+      }
+    }
+    std::weak_ptr<Doc> wd = g_wb->Share(d);
+    c.onClick = [wd, rec] {
+      auto s = wd.lock();
+      if (!s) return;
+      OpenTable(s, false);
+      for (auto& t : g_wb->Docs())
+        if (t->csvTable && t->source.lock() == s) {
+          csv::Table* m = t->csvTable.get();
+          if (m->Ready() && m->Jsonl() && (uint64_t)rec < m->DataRows()) {
+            int64_t v = m->ViewOf((uint64_t)rec);
+            if (v >= 0) {
+              m->caretRow = m->anchorRow = (uint64_t)v;
+              m->revealCaret = true;
+              if (m->onChange) m->onChange();
+            }
+          } else m->gotoRecord = (uint64_t)rec;
+        }
+    };
+    mine.push_back(c);
+  } else if (!csv::IsCsvDoc(d)) return;
+  else {
   uint32_t col = 0;
   wstring name;
   if (g && g->Attached() == d && csv::CaretField(g->sci, d, col, name)) {
@@ -225,6 +315,7 @@ void AddStatusItems(std::vector<StatusItem>&, std::vector<StatusItem>& R, Doc* d
            L"\n点击更改";
   dl.onClick = [d] { PickDelimiter(d); };
   mine.push_back(dl);
+  }
   // next to 行 x，列 y
   size_t at = R.size();
   for (size_t i = 0; i < R.size(); i++)
@@ -233,7 +324,7 @@ void AddStatusItems(std::vector<StatusItem>&, std::vector<StatusItem>& R, Doc* d
 }
 
 wchar_t TitleAction(Doc* d, wstring* tip) {
-  if (csv::IsCsvDoc(d)) {
+  if (csv::IsTableSource(d)) {
     if (tip) *tip = L"在侧边以表格查看 (Ctrl+K V)";
     return kTableGlyph;
   }
@@ -246,19 +337,21 @@ wchar_t TitleAction(Doc* d, wstring* tip) {
 
 void RunTitleAction(EditorGroup* g) {
   Doc* d = g->Current();
-  if (csv::IsCsvDoc(d)) OpenTable(g_wb->Share(d), true);
+  if (csv::IsTableSource(d)) OpenTable(g_wb->Share(d), true);
   else if (IsTable(d)) ShowSource(g, d);
 }
 
 void AddTabMenu(HMENU m, Doc* d) {
-  if (csv::IsCsvDoc(d)) {
+  bool jsonlTable = IsTable(d) && d->csvTable->Jsonl();
+  if (csv::IsTableSource(d)) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 80, L"以表格查看\tCtrl+Shift+V");
-    AppendMenuW(m, MF_STRING, 81, L"设置 CSV 分隔符...");
+    if (csv::IsCsvDoc(d)) AppendMenuW(m, MF_STRING, 81, L"设置 CSV 分隔符...");
   } else if (IsTable(d)) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 82, L"显示源文本\tCtrl+Shift+V");
-    AppendMenuW(m, MF_STRING, 81, L"设置 CSV 分隔符...");
+    if (jsonlTable) AppendMenuW(m, MF_STRING, 83, L"添加列（路径）...");
+    else AppendMenuW(m, MF_STRING, 81, L"设置 CSV 分隔符...");
   }
 }
 
@@ -266,9 +359,12 @@ void TabMenuPick(int id, const DocPtr& d) {
   if (!d) return;
   if (id == 80) OpenTable(d, false);
   else if (id == 81) PickDelimiter(IsTable(d.get()) ? d->source.lock().get() : d.get());
-  else if (id == 82) {
+  else if (id == 82 || id == 83) {
     for (int i = 0; i < g_wb->GroupCount(); i++)
-      if (g_wb->Group(i)->Current() == d.get()) return ShowSource(g_wb->Group(i), d.get());
+      if (g_wb->Group(i)->Current() == d.get()) {
+        if (id == 82) return ShowSource(g_wb->Group(i), d.get());
+        if (auto& v = g_wb->Group(i)->table; v && v->Current() == d.get()) return v->PromptAddColumn();
+      }
   }
 }
 
@@ -295,20 +391,51 @@ void RegisterCommands() {
   cmds::Add(L"csv.toggleHeader", L"CSV: 切换首行为标题", L"", [] {
     if (Doc* s = CsvSource()) csv::SetHeader(s, !csv::OptsOf(s).header);
   }, either);
-  cmds::Add(L"csv.viewAsCsv", L"按 CSV 查看", L"", [] { ViewAsCsv(); }, [] {
+  auto textDoc = [] {
     Doc* d = g_wb->ActiveDoc();
     return d && (d->kind == DocKind::Text || d->kind == DocKind::Huge) && !d->binary;
-  });
+  };
+  cmds::Add(L"csv.viewAsCsv", L"按 CSV 查看", L"", [] { ViewAsCsv(); }, textDoc);
+  // JSON Lines (the same keys: the commands' conditions do not overlap)
+  auto jsonlDoc = [] { return csv::IsJsonlDoc(g_wb->ActiveDoc()); };
+  auto jsonlTable = [] { return JsonlView() != nullptr; };
+  cmds::Add(L"jsonl.showTable", L"JSONL: 以表格查看", L"Ctrl+Shift+V", [] { OpenTable(g_wb->Share(g_wb->ActiveDoc()), false); }, jsonlDoc);
+  cmds::Add(L"jsonl.showTableSide", L"JSONL: 在侧边以表格查看", L"Ctrl+K V", [] { OpenTable(g_wb->Share(g_wb->ActiveDoc()), true); }, jsonlDoc);
+  cmds::Add(L"jsonl.viewAsJsonl", L"按 JSONL 查看", L"", [] { ViewAsJsonl(); }, textDoc);
+  cmds::Add(L"jsonl.addColumn", L"JSONL: 添加列（路径）...", L"", [] {
+    if (CsvView* v = JsonlView()) v->PromptAddColumn();
+  }, jsonlTable);
+  cmds::Add(L"jsonl.toggleDetail", L"JSONL: 显示/隐藏记录详情", L"", [] {
+    if (CsvView* v = JsonlView()) v->SetDetail(-1);
+  }, jsonlTable);
+  cmds::Add(L"jsonl.detailPosition", L"JSONL: 切换记录详情位置 (右侧 / 底部)", L"", [] {
+    if (CsvView* v = JsonlView()) v->SetDetailRight(!g_det.right);
+  }, jsonlTable);
 }
 
 wstring Remote(const wstring& op, const wstring& arg) {
   if (op == L"open") {
     Doc* d = g_wb->ActiveDoc();
-    if (!csv::IsCsvDoc(d)) return L"error: the active document is not CSV";
+    if (!csv::IsTableSource(d)) return L"error: the active document is not CSV / JSONL";
     OpenTable(g_wb->Share(d), arg == L"side");
     return L"ok";
   }
   if (op == L"viewas") return ViewAsCsv(), L"ok";
+  if (op == L"viewjsonl") return ViewAsJsonl(), L"ok";
+  if (op == L"statusbar") {  // the editor's items as the status bar shows them (记录 N for JSONL)
+    std::vector<StatusItem> L, R;
+    AddStatusItems(L, R, g_wb->ActiveDoc());
+    wstring s;
+    for (auto& i : R) s += (s.empty() ? L"" : L" | ") + i.text + L" {" + i.tip + L"}";
+    return s;
+  }
+  if (op == L"clickrecord") {  // a click on 记录 N
+    std::vector<StatusItem> L, R;
+    AddStatusItems(L, R, g_wb->ActiveDoc());
+    for (auto& i : R)
+      if (i.text.rfind(L"记录 ", 0) == 0 && i.onClick) return i.onClick(), L"ok";
+    return L"error: no 记录 item";
+  }
   if (op == L"editor") {  // the editor's caret field and delimiter (as the status bar shows them)
     EditorGroup* g = g_wb->ActiveGroup();
     Doc* d = g ? g->Current() : nullptr;
@@ -382,6 +509,9 @@ bool CsvView::CreateView(HWND parent) {
     if (f && onFocus) onFocus();
     Invalidate();
   };
+  detail_ = std::make_unique<JsonDetail>(this);
+  detail_->Create(hwnd, WS_CHILD | WS_CLIPSIBLINGS);
+  g_det.Load();
   ApplyZoom(0);
   return true;
 }
@@ -391,8 +521,10 @@ void CsvView::SetDoc(DocPtr d) {
   doc_ = std::move(d);
   t_ = doc_ ? doc_->csvTable.get() : nullptr;
   resizeCol_ = -1;
-  selecting_ = hdragging_ = false;
+  selecting_ = hdragging_ = splitDrag_ = false;
   tipRow_ = -2;
+  if (detail_) detail_->Reset();
+  LayoutDetail();
   if (!t_) {
     KillTimer(hwnd, kPollTimer);
     return;
@@ -420,14 +552,104 @@ void CsvView::ApplyZoom(int zoom) {
   rowH_ = std::round(fontSize_ * 1.75f);
   charW_ = gfx::TextWidth(L"0123456789", cell_.Get()) / 10;
   if (charW_ <= 0) charW_ = fontSize_ * 0.55f;
+  if (detail_) detail_->ApplyZoom(scale_);
   ClampScroll();
   Invalidate();
 }
 
 void CsvView::Resized() {
   LayoutFilter();
+  LayoutDetail();
   ClampScroll();
   Invalidate();
+}
+
+// ---------------------------------------------------------------- the record detail (JSONL)
+bool CsvView::DetailRight() const { return g_det.right; }
+bool CsvView::DetailOn() const { return t_ && t_->Jsonl() && t_->Ready() && g_det.shown; }
+
+float CsvView::DetailSize() const {
+  // (a narrow view keeps at least about half of itself for the table)
+  if (g_det.right) return std::round(std::clamp(g_det.w, 160.f, std::max(160.f, std::min(W() - 220, W() * 0.5f))));
+  return std::round(std::clamp(g_det.h, 80.f, std::max(80.f, std::min(H() - BarH() - 120, (H() - BarH()) * 0.6f))));
+}
+
+float CsvView::TW() const { return DetailOn() && g_det.right ? std::max(60.f, W() - DetailSize() - SplitW()) : W(); }
+float CsvView::TH() const { return DetailOn() && !g_det.right ? std::max(BarH() + 40, H() - DetailSize() - SplitW()) : H(); }
+
+bool CsvView::SplitterAt(float x, float y) const {
+  if (!DetailOn()) return false;
+  if (g_det.right) return y >= BarH() && x >= TW() - 1 && x < TW() + SplitW() + 1;
+  return y >= TH() - 1 && y < TH() + SplitW() + 1;
+}
+
+void CsvView::LayoutDetail() {
+  if (!detail_) return;
+  bool on = DetailOn();
+  if (on) {
+    if (g_det.right) detail_->Move(Px(TW() + SplitW()), Px(BarH()), Px(W()) - Px(TW() + SplitW()), Px(H()) - Px(BarH()));
+    else detail_->Move(0, Px(TH() + SplitW()), Px(W()), Px(H()) - Px(TH() + SplitW()));
+    detail_->Sync();
+  }
+  if (on != detail_->Visible()) {
+    if (!on && GetFocus() == detail_->hwnd) Focus();
+    detail_->Show(on);
+  }
+}
+
+void CsvView::ApplyDetailLayout() {
+  LayoutDetail();
+  ClampScroll();
+  Invalidate();
+}
+
+void CsvView::SetDetail(int on) {
+  bool want = on < 0 ? !g_det.shown : on > 0;
+  if (want == g_det.shown) return;
+  g_det.shown = want;
+  g_det.Save();
+  LayoutAllDetails();
+  if (want && t_ && t_->ViewRows()) EnsureVisible(t_->caretRow, t_->caretCol);
+  if (onState) onState();
+}
+
+void CsvView::SetDetailRight(bool right) {
+  g_det.shown = true;
+  g_det.right = right;
+  g_det.Save();
+  LayoutAllDetails();
+  if (t_ && t_->ViewRows()) EnsureVisible(t_->caretRow, t_->caretCol);
+}
+
+void CsvView::FocusDetail() {
+  if (!DetailOn()) SetDetail(1);
+  if (detail_ && detail_->Visible()) detail_->Focus();
+}
+
+bool CsvView::AddPathColumn(const wstring& path, wstring* err) {
+  if (!t_ || !t_->Jsonl()) return false;
+  uint32_t idx = 0;
+  if (!t_->AddColumn(path, err, &idx)) return false;
+  EnsureWidths();
+  t_->caretCol = t_->anchorCol = idx;
+  if (t_->ViewRows()) EnsureVisible(t_->caretRow, idx);
+  Changed();
+  return true;
+}
+
+void CsvView::PromptAddColumn() {
+  if (!t_ || !t_->Jsonl() || !t_->Ready()) return;
+  CsvView* self = this;
+  std::weak_ptr<Doc> wd = doc_;
+  wstring init = detail_ ? detail_->SelectedPath() : L"";
+  if (!init.empty() && init[0] == L'.') init.erase(0, 1);
+  g_wb->quick->OpenInput(L"添加列: 值的路径，例如 message.role、usage.input_tokens、messages[0].content", init,
+                         [self, wd](const wstring& text) {
+                           auto d = wd.lock();
+                           if (!d || !GroupOf(self) || self->doc_ != d) return;
+                           wstring err;
+                           if (!self->AddPathColumn(text, &err)) g_wb->Notify(L"无法添加列: " + err, 1);
+                         });
 }
 
 void CsvView::LayoutFilter() {
@@ -499,7 +721,7 @@ void CsvView::EnsureWidths() {
   float narrow = gfx::TextWidth(L"abcdefghijklmnopqrstuvwxyz0123456789", cell_.Get()) / 36;
   auto width = [&](const wstring& s) {
     float w = 0;
-    for (wchar_t ch : s) w += ch >= 0x1100 ? fontSize_ : narrow;
+    for (wchar_t ch : s) w += ch >= 0x1100 ? fontSize_ : ch >= L'0' && ch <= L'9' ? std::max(narrow, charW_) : narrow;
     return w;
   };
   uint64_t first = t_->Header() ? 1 : 0, last = std::min<uint64_t>(t_->Records(), first + kSampleRows);
@@ -510,7 +732,8 @@ void CsvView::EnsureWidths() {
   }
   for (uint32_t c = (uint32_t)had; c < cols; c++) {
     float head = 0;
-    if (t_->Header() && c < 500) head = gfx::TextWidth(t_->ColumnName(c), head_.Get()) + 20;  // (+ the sort arrow)
+    if (t_->Named() && c < 500)  // (+ the padding and the sort arrow)
+      head = gfx::TextWidth(t_->ColumnName(c), head_.Get()) + (2 * kPad + 18) * scale_;
     else head = width(Format(L"列 %u", c + 1)) + 20;
     float w = std::max(est[c] + 2 * kPad + 2, head);
     t_->widths.push_back(std::clamp(w / scale_, kMinCol, kMaxAuto));
@@ -583,17 +806,25 @@ void CsvView::SelectAll() {
 
 void CsvView::Changed() {
   Invalidate();
+  if (detail_ && detail_->Visible()) detail_->Sync();
   if (onState) onState();
 }
 
 void CsvView::TableChanged() {
   if (!t_) return;
+  LayoutDetail();  // (shown once a JSONL table is read; the grid's size first)
   EnsureWidths();
   ClampScroll();
   if (t_->revealCaret) {
     t_->revealCaret = false;
-    if (t_->ViewRows()) EnsureVisible(t_->caretRow, t_->caretCol);
+    if (t_->ViewRows()) {
+      uint64_t vis = (uint64_t)VisibleRows();
+      if (t_->caretRow < t_->top || t_->caretRow >= t_->top + vis)  // (from elsewhere: in the middle)
+        t_->top = t_->caretRow > vis / 2 ? t_->caretRow - vis / 2 : 0;
+      EnsureVisible(t_->caretRow, t_->caretCol);
+    }
   }
+  if (detail_ && detail_->Visible()) detail_->Sync();
   LayoutFilter();
   Invalidate();
   if (onState) onState();
@@ -611,9 +842,10 @@ void CsvView::PartRect(int part, float& x, float& w) const {
     w = gfx::TextWidth(label, ui) + 30;
     return;
   }
-  float hw = gfx::TextWidth(L"首行为标题", ui) + 34;
+  bool jsonl = t_ && t_->Jsonl();  // (JSONL: 添加列 and 详情 in place of the delimiter and the header)
+  float hw = gfx::TextWidth(jsonl ? L"详情" : L"首行为标题", ui) + 34;
   if (part == kHeaderToggle) return x = W() - 8 - hw, w = hw, void();
-  wstring dl = L"分隔符: " + (t_ ? csv::DelimShort(t_->Delim()) : wstring(L"逗号"));
+  wstring dl = jsonl ? L"添加列" : L"分隔符: " + (t_ ? csv::DelimShort(t_->Delim()) : wstring(L"逗号"));
   float dw = gfx::TextWidth(dl, ui) + 30;
   x = W() - 8 - hw - 6 - dw;
   w = dw;
@@ -639,7 +871,7 @@ int CsvView::PartAt(float x, float y) const {
 }
 
 bool CsvView::HitCell(float x, float y, int64_t& row, int& col) const {
-  if (!t_ || !t_->Ready() || y < BarH() || x < 0 || x >= W()) return false;
+  if (!t_ || !t_->Ready() || y < BarH() || x < 0 || x >= TW() || y >= TH()) return false;
   if (y < GridY()) row = -1;
   else {
     uint64_t r = t_->top + (uint64_t)((y - GridY()) / rowH_);
@@ -658,13 +890,13 @@ bool CsvView::HitCell(float x, float y, int64_t& row, int& col) const {
       return true;
     }
     cx += w;
-    if (cx > W()) break;
+    if (cx > TW()) break;
   }
   return false;
 }
 
 int CsvView::EdgeAt(float x, float y) const {
-  if (!t_ || !t_->Ready() || y < BarH() || y >= GridY() || x < GutterW() + 3) return -1;
+  if (!t_ || !t_->Ready() || y < BarH() || y >= GridY() || x < GutterW() + 3 || x >= TW()) return -1;
   float cx = GutterW() - t_->xoff * scale_;
   for (uint32_t c = 0; c < t_->Cols(); c++) {
     cx += ColW(c);
@@ -680,11 +912,12 @@ wstring CsvView::InfoText() const {
   if (!busy.empty() && !t_->Ready()) return busy;
   if (!t_->Error().empty() && !t_->Ready()) return t_->Error();
   wstring s;
+  const wchar_t* unit = t_->Jsonl() ? L" 条记录" : L" 行";
   if (!t_->Filter().empty() && t_->Ready())
-    s = L"已筛选 " + FormatCount(t_->ViewRows()) + L" / " + FormatCount(t_->DataRows()) + L" 行";
-  else s = FormatCount(t_->DataRows()) + L" 行";
+    s = L"已筛选 " + FormatCount(t_->ViewRows()) + L" / " + FormatCount(t_->DataRows()) + unit;
+  else s = FormatCount(t_->DataRows()) + unit;
   s += L" × " + FormatCount(t_->Cols()) + L" 列";
-  if (size_t bad = t_->BadCount()) s += L" · " + FormatCount(bad) + L" 行字段数不一致";
+  if (size_t bad = t_->BadCount()) s += L" · " + FormatCount(bad) + (t_->Jsonl() ? L" 条无效 JSON" : L" 行字段数不一致");
   if (!busy.empty()) s += L" · " + busy;
   return s;
 }
@@ -729,18 +962,20 @@ void CsvView::Paint(Canvas& c) {
     PartRect(kDelim, dx, dw);
     bool chips = dx > after + 8;
     float infoEnd = chips ? dx - 10 : W() - 8;
+    bool jsonl = t_->Jsonl();
     if (chips) {
-      chip(kDelim, L"分隔符: " + csv::DelimShort(t_->Delim()), ic::ChevronDown, false);
+      if (jsonl) chip(kDelim, L"添加列", ic::Add, false);
+      else chip(kDelim, L"分隔符: " + csv::DelimShort(t_->Delim()), ic::ChevronDown, false);
       float hx, hw;
       PartRect(kHeaderToggle, hx, hw);
-      bool on = t_->Header();
+      bool on = jsonl ? g_det.shown : t_->Header();
       if (hoverPart_ == kHeaderToggle) c.FillRound(hx, by, hw, bh, 4, th.hover);
       c.StrokeRound(hx + 8.5f, by + bh / 2 - 6.5f, 13, 13, 2, on ? th.accent : th.inputBorder);
       if (on) {
         c.FillRound(hx + 8, by + bh / 2 - 7, 14, 14, 2, th.accent);
         c.Icon(ic::Check, hx + 15, by + bh / 2, th.buttonFg, gfx::Role::IconSmall);
       }
-      c.Text(L"首行为标题", hx + 28, by, hw - 30, bh, th.fg, ui);
+      c.Text(jsonl ? L"详情" : L"首行为标题", hx + 28, by, hw - 30, bh, th.fg, ui);
     }
     wstring info = InfoText();
     bool err = !t_->Error().empty();
@@ -755,20 +990,32 @@ void CsvView::Paint(Canvas& c) {
     c.Text(msg, 20, BarH() + 30, W() - 40, 30, th.fgMuted, ui, DWRITE_TEXT_ALIGNMENT_CENTER);
     return;
   }
-  // ---- grid
+  // ---- grid (TW x TH; the record detail, a child window, beside or below)
   float gw = GutterW(), gy = GridY(), hh = HeadH(), rh = rowH_;
+  float tw = TW(), tH = TH();
   float xo = t_->xoff * scale_;
   uint32_t cols = t_->Cols();
   uint64_t rows = t_->ViewRows(), top = t_->top;
   int vis = VisibleRows();
   uint64_t last = std::min<uint64_t>(rows, top + vis + 1);
   if (last > top) t_->Prefetch(top, last - 1);
+  bool jsonl = t_->Jsonl();
+  if (DetailOn()) {  // the splitter
+    if (g_det.right) {
+      c.Fill(tw, BarH(), SplitW(), H() - BarH(), splitDrag_ || hoverPart_ == 101 ? Alpha(th.accent, 0.5f) : bg);
+      c.Line(tw + 0.5f, BarH(), tw + 0.5f, H(), th.border);
+    } else {
+      c.Fill(0, tH, W(), SplitW(), splitDrag_ || hoverPart_ == 101 ? Alpha(th.accent, 0.5f) : bg);
+      c.Line(0, tH + 0.5f, W(), tH + 0.5f, th.border);
+    }
+  }
+  c.PushClip(0, BarH(), tw, tH - BarH());
   // visible columns
   uint32_t c0 = 0;
   float x0 = 0;
   while (c0 < cols && x0 + ColW(c0) <= xo) x0 += ColW(c0++);
   uint32_t c1 = c0;
-  for (float x = x0; c1 < cols && x < xo + (W() - gw); c1++) x += ColW(c1);
+  for (float x = x0; c1 < cols && x < xo + (tw - gw); c1++) x += ColW(c1);
   uint64_t r0 = std::min(t_->anchorRow, t_->caretRow), r1 = std::max(t_->anchorRow, t_->caretRow);
   uint32_t s0 = std::min(t_->anchorCol, t_->caretCol), s1 = std::max(t_->anchorCol, t_->caretCol);
   bool multi = r0 != r1 || s0 != s1;
@@ -776,8 +1023,8 @@ void CsvView::Paint(Canvas& c) {
   D2D1_COLOR_F badCol = Hex(th.dark ? 0xCCA700 : 0xBF8803);
   D2D1_COLOR_F sel = Hex(focus ? th.edSelection : th.edSelectionInactive);
   // header row
-  c.Fill(0, BarH(), W(), hh, band);
-  c.PushClip(gw, BarH(), W() - gw, hh);
+  c.Fill(0, BarH(), tw, hh, band);
+  c.PushClip(gw, BarH(), tw - gw, hh);
   {
     float x = gw + x0 - xo;
     for (uint32_t col = c0; col < c1; col++) {
@@ -787,10 +1034,11 @@ void CsvView::Paint(Canvas& c) {
       bool sorted = t_->SortCol() == (int)col && t_->SortDir() != 0;
       bool filtered = t_->FilterCol() == (int)col && !t_->Filter().empty();
       float icons = (sorted ? 16.f : 0.f) + (filtered ? 16.f : 0.f);
-      wstring name = t_->Header() ? t_->ColumnName(col) : Format(L"列 %u", col + 1);
+      wstring name = t_->Named() ? t_->ColumnName(col) : Format(L"列 %u", col + 1);
       bool numeric = t_->Numeric(col);
-      c.Text(name, x + kPad, BarH(), w - 2 * kPad - icons, hh, t_->Header() ? fg : th.fgMuted, head_.Get(),
-             numeric ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+      bool user = jsonl && col < t_->Columns().size() && t_->Columns()[col].user;  // (a path added by hand)
+      c.Text(name, x + kPad, BarH(), w - 2 * kPad - icons, hh, user ? Hex(th.synProperty) : t_->Named() ? fg : th.fgMuted,
+             head_.Get(), numeric ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
       float ix = numeric ? x + w - kPad - 6 : x + w - kPad - 6;
       if (sorted) {
         c.Icon(t_->SortDir() > 0 ? ic::ArrowUp : ic::ArrowDown, ix, BarH() + hh / 2, th.accent, gfx::Role::IconSmall);
@@ -802,29 +1050,35 @@ void CsvView::Paint(Canvas& c) {
     }
   }
   c.PopClip();
-  c.Line(0, gy - 0.5f, W(), gy - 0.5f, th.border);
+  c.Line(0, gy - 0.5f, tw, gy - 0.5f, th.border);
   // rows
-  c.PushClip(0, gy, W(), GridH());
+  c.PushClip(0, gy, tw, GridH());
   if (!rows) {
-    c.Text(t_->Filter().empty() ? L"没有数据行" : L"没有符合筛选条件的行", gw + 12, gy + 8, W() - gw - 24, rh, th.fgMuted, ui);
+    c.Text(t_->Filter().empty() ? (jsonl ? L"没有记录" : L"没有数据行") : (jsonl ? L"没有符合筛选条件的记录" : L"没有符合筛选条件的行"),
+           gw + 12, gy + 8, tw - gw - 24, rh, th.fgMuted, ui);
   }
+  // JSONL cells by what they hold: null and missing muted, objects / arrays dimmed, true / false as keywords
+  D2D1_COLOR_F kindCol[9] = {fg, fg, fg, Hex(th.synKeyword), Hex(th.synKeyword), th.fgMuted,
+                             Alpha(fg, 0.62f), Alpha(fg, 0.62f), badCol};
   for (uint64_t v = top; v < last; v++) {
     float y = gy + (float)(v - top) * rh;
     uint64_t row = t_->RowAt(v), rec = t_->RecordOf(row);
     const auto& cells = t_->Cells(rec);
+    const std::vector<uint8_t>* kinds = jsonl ? t_->Kinds(rec) : nullptr;
     int bad = t_->BadFields(rec);
     bool caretRow = v == t_->caretRow;
-    if (bad >= 0) c.Fill(0, y, W(), rh, Alpha(badCol, th.dark ? 0.10f : 0.09f));
-    else if (caretRow && !multi) c.Fill(0, y, W(), rh, Hex(th.edCaretLine));
+    if (bad >= 0) c.Fill(0, y, tw, rh, Alpha(badCol, th.dark ? 0.10f : 0.09f));
+    else if (caretRow && !multi) c.Fill(0, y, tw, rh, Hex(th.edCaretLine));
     bool rowSel = multi && v >= r0 && v <= r1;
-    c.PushClip(gw, y, W() - gw, rh);
+    c.PushClip(gw, y, tw - gw, rh);
     float x = gw + x0 - xo;
     for (uint32_t col = c0; col < c1; col++) {
       float w = ColW(col);
       if (rowSel && col >= s0 && col <= s1) c.Fill(x, y, w, rh, sel);
       if (col < cells.size() && !cells[col].empty()) {
         bool numeric = t_->Numeric(col);
-        c.Text(cells[col], x + kPad, y, w - 2 * kPad, rh, fg, cell_.Get(),
+        D2D1_COLOR_F tc = kinds && col < kinds->size() && (*kinds)[col] < 9 ? kindCol[(*kinds)[col]] : fg;
+        c.Text(cells[col], x + kPad, y, w - 2 * kPad, rh, tc, cell_.Get(),
                numeric ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
       }
       x += w;
@@ -835,7 +1089,7 @@ void CsvView::Paint(Canvas& c) {
       c.Stroke(cx + 0.5f, y + 0.5f, cw - 1, rh - 1, focus ? th.focusBorder : Alpha(th.fgMuted, 0.7f), focus ? 1.5f : 1.f);
     }
     c.PopClip();
-    c.Line(gw, y + rh - 0.5f, W(), y + rh - 0.5f, lineCol);
+    c.Line(gw, y + rh - 0.5f, tw, y + rh - 0.5f, lineCol);
     // row number (the data row in the file)
     c.Fill(0, y, gw, rh, band);
     if (rowSel) c.Fill(0, y, gw, rh, Alpha(sel, 0.6f));
@@ -845,25 +1099,28 @@ void CsvView::Paint(Canvas& c) {
   }
   c.PopClip();
   c.Fill(0, BarH(), gw, hh, band);
+  if (jsonl) c.Text(L"#", 4, BarH(), gw - 10, hh, th.fgMuted, num_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
   c.Line(gw - 0.5f, BarH(), gw - 0.5f, gy + std::min<float>(GridH(), (float)(last - top) * rh), th.border);
   // scroll bars
   vbar_.total = (double)rows;
   vbar_.page = vis;
   vbar_.pos = (double)top;
   vbar_.w = 14;
-  vbar_.SetTrack(W() - 14, gy, GridH());
+  vbar_.SetTrack(tw - 14, gy, GridH());
   vbar_.Paint(c);
   if (HBarShown()) {
-    float tx = gw, tw = W() - 14 - gw, ty = H() - HBarH();
-    float thumbW = std::max(24.f, tw * ViewW() / TotalW());
-    float thumbX = tx + (tw - thumbW) * (MaxXOff() > 0 ? xo / MaxXOff() : 0);
+    float tx = gw, trackW = tw - 14 - gw, ty = tH - HBarH();
+    float thumbW = std::max(24.f, trackW * ViewW() / TotalW());
+    float thumbX = tx + (trackW - thumbW) * (MaxXOff() > 0 ? xo / MaxXOff() : 0);
     c.Fill(thumbX, ty + 2, thumbW, HBarH() - 3, hdragging_ || hoverPart_ == 100 ? th.scrollThumbHover : th.scrollThumb);
   }
+  c.PopClip();
   paintGen_ = t_->Generation();
 }
 
 // ---------------------------------------------------------------- input
 HCURSOR CsvView::CursorAt(float x, float y) {
+  if (splitDrag_ || SplitterAt(x, y)) return LoadCursor(nullptr, g_det.right ? IDC_SIZEWE : IDC_SIZENS);
   if (resizeCol_ >= 0 || EdgeAt(x, y) >= 0) return LoadCursor(nullptr, IDC_SIZEWE);
   if (PartAt(x, y)) return LoadCursor(nullptr, IDC_HAND);
   return LoadCursor(nullptr, IDC_ARROW);
@@ -879,11 +1136,22 @@ void CsvView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
       ApplyFilterText();
       filter_->Focus();
     } else if (part == kFilterCol) ColumnMenu();
+    else if (part == kDelim && t_->Jsonl()) PromptAddColumn();
+    else if (part == kHeaderToggle && t_->Jsonl()) SetDetail(-1);
     else if (part == kDelim) {
       if (DocPtr s = doc_->source.lock()) PickDelimiter(s.get());
     } else if (part == kHeaderToggle) {
       if (DocPtr s = doc_->source.lock()) csv::SetHeader(s.get(), !csv::OptsOf(s.get()).header);
     }
+    return;
+  }
+  if (b == 0 && SplitterAt(x, y)) {
+    if (dbl) return SetDetailRight(!g_det.right);  // (double click: the other side)
+    splitDrag_ = true;
+    splitPos0_ = g_det.right ? x : y;
+    splitSize0_ = DetailSize();
+    Capture(true);
+    Invalidate();
     return;
   }
   if (y < BarH()) {
@@ -904,8 +1172,8 @@ void CsvView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
     Invalidate();
     return;
   }
-  if (b == 0 && HBarShown() && y >= H() - HBarH() && x >= GutterW()) {
-    float tx = GutterW(), tw = W() - 14 - tx;
+  if (b == 0 && HBarShown() && y >= TH() - HBarH() && y < TH() && x >= GutterW() && x < TW()) {
+    float tx = GutterW(), tw = TW() - 14 - tx;
     float thumbW = std::max(24.f, tw * ViewW() / TotalW());
     float xo = t_->xoff * scale_;
     float thumbX = tx + (tw - thumbW) * (MaxXOff() > 0 ? xo / MaxXOff() : 0);
@@ -968,6 +1236,16 @@ void CsvView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
 
 void CsvView::MouseMove(float x, float y, unsigned) {
   if (!t_) return;
+  if (splitDrag_) {
+    float d = (g_det.right ? x : y) - splitPos0_;
+    if (g_det.right) g_det.w = std::clamp(splitSize0_ - d, 160.f, std::max(160.f, W() - 220));
+    else g_det.h = std::clamp(splitSize0_ - d, 80.f, std::max(80.f, H() - BarH() - 120));
+    LayoutDetail();
+    ClampScroll();
+    Invalidate();
+    UpdateWindow(hwnd);
+    return;
+  }
   if (vbar_.dragging) {
     if (vbar_.Move(x, y)) {
       t_->top = (uint64_t)vbar_.pos;
@@ -977,7 +1255,7 @@ void CsvView::MouseMove(float x, float y, unsigned) {
     return;
   }
   if (hdragging_) {
-    float tw = W() - 14 - GutterW(), thumbW = std::max(24.f, tw * ViewW() / TotalW());
+    float tw = TW() - 14 - GutterW(), thumbW = std::max(24.f, tw * ViewW() / TotalW());
     float span = tw - thumbW;
     float xo = hdragOff0_ + (span > 0 ? (x - hdragX0_) * MaxXOff() / span : 0);
     t_->xoff = std::clamp(xo, 0.f, MaxXOff()) / scale_;
@@ -997,12 +1275,12 @@ void CsvView::MouseMove(float x, float y, unsigned) {
     else if (y > gy + GridH()) t_->top++;
     float xo = t_->xoff * scale_;
     if (x < GutterW()) xo -= 20;
-    else if (x > W() - 14) xo += 20;
+    else if (x > TW() - 14) xo += 20;
     t_->xoff = std::clamp(xo, 0.f, MaxXOff()) / scale_;
     ClampScroll();
     int64_t row;
     int col;
-    float cy = std::clamp(y, gy, gy + GridH() - 1), cx = std::clamp(x, GutterW() + 1, W() - 15);
+    float cy = std::clamp(y, gy, gy + GridH() - 1), cx = std::clamp(x, GutterW() + 1, TW() - 15);
     if (HitCell(cx, cy, row, col) && row >= 0 && col >= 0 && ((uint64_t)row != t_->caretRow || (uint32_t)col != t_->caretCol)) {
       t_->caretRow = (uint64_t)row;
       t_->caretCol = (uint32_t)col;
@@ -1011,7 +1289,8 @@ void CsvView::MouseMove(float x, float y, unsigned) {
     return;
   }
   int part = PartAt(x, y);
-  if (HBarShown() && y >= H() - HBarH() && x >= GutterW()) part = 100;
+  if (HBarShown() && y >= TH() - HBarH() && y < TH() && x >= GutterW() && x < TW()) part = 100;
+  if (SplitterAt(x, y)) part = 101;
   bool vh = vbar_.Hit(x, y);
   if (part != hoverPart_ || vh != vbar_.hot) {
     hoverPart_ = part;
@@ -1027,10 +1306,15 @@ void CsvView::UpdateTip(float x, float y) {
   wstring tip;
   if (int part = PartAt(x, y)) {
     row = -10 - part;
+    bool jsonl = t_->Jsonl();
     tip = part == kFilterClear ? L"清除筛选 (Esc)"
           : part == kFilterCol ? L"筛选的范围: 所有列或某一列"
-          : part == kDelim     ? L"分隔符: " + csv::DelimName(t_->Delim()) + L" — 点击更改"
-                               : L"第一行是否为列名 (标题行)";
+          : part == kDelim     ? (jsonl ? L"添加列: 按路径取嵌套的值，例如 message.role"
+                                        : L"分隔符: " + csv::DelimName(t_->Delim()) + L" — 点击更改")
+                               : (jsonl ? L"显示/隐藏当前记录的详情 (F6 切换焦点)" : L"第一行是否为列名 (标题行)");
+  } else if (SplitterAt(x, y)) {
+    row = -21;
+    tip = L"拖动调整详情的大小，双击切换到" + wstring(g_det.right ? L"底部" : L"右侧");
   } else if (EdgeAt(x, y) >= 0) {
     row = -20;
     tip = L"拖动调整列宽，双击适应内容";
@@ -1039,16 +1323,22 @@ void CsvView::UpdateTip(float x, float y) {
       wstring name = t_->ColumnName((uint32_t)col);
       tip = name + Format(L" (第 %d 列%s)", col + 1, t_->Numeric((uint32_t)col) ? L"，数字" : L"") +
             L"\n点击排序: 升序 → 降序 → 原顺序";
+      if (t_->Jsonl() && (uint32_t)col < t_->Columns().size() && t_->Columns()[col].user)
+        tip += L"\n手动添加的列 (右键菜单可移除)";
     } else if (row >= 0) {
       uint64_t rec = t_->RecordOf(t_->RowAt((uint64_t)row));
       int bad = t_->BadFields(rec);
-      if (bad >= 0)
+      wstring why;
+      int64_t el = 0, ec = 0;
+      if (bad >= 0 && t_->Jsonl() && t_->RecordError(rec, why, &el, &ec))
+        tip = L"此记录不是有效的 JSON: " + why + (el > 0 ? Format(L"\n位置: 第 %lld 行，第 %lld 列", el, ec) : L"");
+      else if (bad >= 0)
         tip = Format(L"此行有 %d 个字段，%s有 %u 个", bad, t_->Header() ? L"标题行" : L"第一行", t_->FirstCols());
       if (col >= 0) {
         auto& cells = t_->Cells(rec);
         if ((size_t)col < cells.size() && !cells[col].empty() &&
             gfx::TextWidth(cells[col], cell_.Get()) > ColW((uint32_t)col) - 2 * kPad) {
-          wstring full = Widen(t_->RawField(rec, (uint32_t)col));
+          wstring full = Widen(t_->RawField(rec, (uint32_t)col, 8000));
           if (full.size() > 2000) full = full.substr(0, 2000) + L"…";
           tip = tip.empty() ? full : full + L"\n\n" + tip;
         }
@@ -1065,6 +1355,11 @@ void CsvView::UpdateTip(float x, float y) {
 
 void CsvView::MouseUp(float, float, int, unsigned) {
   vbar_.Up();
+  if (splitDrag_) {
+    splitDrag_ = false;
+    g_det.Save();
+    LayoutAllDetails();  // (the other tables: the same size)
+  }
   selecting_ = hdragging_ = false;
   if (resizeCol_ >= 0) {
     resizeCol_ = -1;
@@ -1109,6 +1404,7 @@ bool CsvView::KeyDown(UINT vk, unsigned mods) {
   if (ctrl && !shift && vk == 'F') return FocusFilter(), true;
   if (ctrl && !shift && vk == 'G') return PromptGoto(), true;
   if (!t_->Ready()) return false;
+  if (vk == VK_F6 && !ctrl && !shift && t_->Jsonl()) return FocusDetail(), true;
   if (ctrl && !shift && (vk == 'C' || vk == VK_INSERT)) return Copy(), true;
   if (ctrl && !shift && vk == 'A') return SelectAll(), true;
   int64_t row = (int64_t)t_->caretRow, col = (int64_t)t_->caretCol;
@@ -1175,18 +1471,26 @@ wstring CsvView::SelectionTsv(size_t* rowsCopied, bool* capped) {
   uint32_t s0 = std::min(t_->anchorCol, t_->caretCol), s1 = std::max(t_->anchorCol, t_->caretCol);
   if (r0 == r1 && s0 == s1) {  // one cell: its text as is
     if (rowsCopied) *rowsCopied = 1;
-    return Widen(t_->RawField(t_->RecordOf(t_->RowAt(r0)), s0));
+    uint64_t rec = t_->RecordOf(t_->RowAt(r0));
+    if (t_->Jsonl() && s0 < t_->Columns().size()) {  // the value: a string's text, an object / array pretty-printed
+      string u;
+      std::string_view raw;
+      t_->ReadRecord(rec, u);
+      const auto& col = t_->Columns()[s0];
+      if (t_->BadFields(rec) >= 0 && s0 == 0 && !jsonl::Find(u, col.path, raw)) return Widen(u);  // (not JSON: the line)
+      if (!jsonl::Find(u, col.path, raw) || (col.path.empty() && raw[0] == '{')) return L"";
+      return Widen(jsonl::Pretty(raw));
+    }
+    return Widen(t_->RawField(rec, s0));
   }
   bool cap = r1 - r0 + 1 > kCopyRows;
   if (cap) r1 = r0 + kCopyRows - 1;
   if (capped) *capped = cap;
   wstring out;
   HANDLE h = INVALID_HANDLE_VALUE;
-  string u;
   std::vector<string> f;
-  for (uint64_t v = r0; v <= r1; v++) {
-    t_->ReadRecord(t_->RecordOf(t_->RowAt(v)), u, &h);
-    csv::SplitRecord(u, t_->Delim(), f);
+  for (uint64_t v = r0; v <= r1; v++) {  // (JSONL: strings decoded, objects / arrays as compact JSON)
+    t_->FieldTexts(t_->RecordOf(t_->RowAt(v)), f, &h);
     for (uint32_t c = s0; c <= s1; c++) {
       if (c > s0) out += L'\t';
       if (c < f.size()) out += Quote(f[c]);
@@ -1212,7 +1516,11 @@ void CsvView::Jump() {
   int64_t line = 0, col = 0, len = 0;
   uint64_t rec = t_->RecordOf(t_->RowAt(t_->caretRow));
   if (!t_->SourcePos(rec, t_->caretCol, line, col, len)) return g_wb->Notify(L"无法确定此单元格在源文本中的位置。", 1);
-  DocPtr src = doc_->source.lock();
+  JumpToSource(line, col, len);
+}
+
+void CsvView::JumpToSource(int64_t line, int64_t col, int64_t len) {
+  DocPtr src = doc_ ? doc_->source.lock() : nullptr;
   EditorGroup* self = GroupOf(this);
   if (!src) {
     if (!t_->srcPath.empty()) g_wb->OpenFile(t_->srcPath, (int)line, (int)col);
@@ -1299,9 +1607,18 @@ void CsvView::ShowMenu() {
   AppendMenuW(m, MF_STRING, 9, L"适应列宽");
   AppendMenuW(m, MF_STRING, 10, L"重置所有列宽");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  UINT s = src ? 0 : MF_GRAYED;
-  AppendMenuW(m, MF_STRING | s | (t_->Header() ? MF_CHECKED : 0), 11, L"首行为标题");
-  AppendMenuW(m, MF_STRING | s, 12, L"设置分隔符...");
+  bool jsonl = t_->Jsonl();
+  if (jsonl) {
+    AppendMenuW(m, MF_STRING, 20, L"添加列（路径）...");
+    bool user = col < t_->Columns().size() && t_->Columns()[col].user;
+    if (user) AppendMenuW(m, MF_STRING, 21, (L"移除列“" + name + L"”").c_str());
+    AppendMenuW(m, MF_STRING | (g_det.shown ? MF_CHECKED : 0), 22, L"显示记录详情\tF6");
+    AppendMenuW(m, MF_STRING | (g_det.shown ? 0 : MF_GRAYED), 23, g_det.right ? L"详情显示在底部" : L"详情显示在右侧");
+  } else {
+    UINT s = src ? 0 : MF_GRAYED;
+    AppendMenuW(m, MF_STRING | s | (t_->Header() ? MF_CHECKED : 0), 11, L"首行为标题");
+    AppendMenuW(m, MF_STRING | s, 12, L"设置分隔符...");
+  }
   AppendMenuW(m, MF_STRING, 13, L"显示源文本\tCtrl+Shift+V");
   POINT p;
   GetCursorPos(&p);
@@ -1336,6 +1653,12 @@ void CsvView::ShowMenu() {
     case 13:
       if (EditorGroup* gr = GroupOf(this)) ShowSource(gr, doc_.get());
       break;
+    case 20: PromptAddColumn(); break;
+    case 21:
+      t_->RemoveColumn(col);
+      break;
+    case 22: SetDetail(-1); break;
+    case 23: SetDetailRight(!g_det.right); break;
   }
   Changed();
 }
@@ -1350,10 +1673,12 @@ void CsvView::StatusItems(std::vector<StatusItem>& out) {
   }
   StatusItem pos;
   uint64_t rows = t_->ViewRows();
-  pos.text = rows ? L"行 " + FormatCount(t_->RowAt(t_->caretRow) + 1) + L" / " + FormatCount(t_->DataRows())
-                  : L"行 - / " + FormatCount(t_->DataRows());
+  bool jsonl = t_->Jsonl();
+  const wchar_t* unit = jsonl ? L"记录 " : L"行 ";
+  pos.text = rows ? unit + FormatCount(t_->RowAt(t_->caretRow) + 1) + L" / " + FormatCount(t_->DataRows())
+                  : unit + (L"- / " + FormatCount(t_->DataRows()));
   pos.text += Format(L" · 列 %u / %u", t_->caretCol + 1, t_->Cols());
-  if (!t_->Filter().empty()) pos.text += L" · 已筛选 " + FormatCount(rows) + L" 行";
+  if (!t_->Filter().empty()) pos.text += L" · 已筛选 " + FormatCount(rows) + (jsonl ? L" 条" : L" 行");
   pos.tip = L"转到行 (Ctrl+G)";
   pos.onClick = [this] { PromptGoto(); };
   out.push_back(pos);
@@ -1370,15 +1695,22 @@ void CsvView::StatusItems(std::vector<StatusItem>& out) {
     b.text = busy;
     out.push_back(b);
   }
-  StatusItem dl;
-  dl.text = csv::DelimShort(t_->Delim());
-  dl.tip = L"CSV 分隔符: " + csv::DelimName(t_->Delim()) + L"\n点击更改";
-  std::weak_ptr<Doc> wd = doc_;
-  dl.onClick = [wd] {
-    if (auto d = wd.lock())
-      if (auto s = d->source.lock()) PickDelimiter(s.get());
-  };
-  out.push_back(dl);
+  if (jsonl) {
+    StatusItem f;
+    f.text = L"JSONL";
+    f.tip = L"JSON Lines: 每行一条 JSON 记录";
+    out.push_back(f);
+  } else {
+    StatusItem dl;
+    dl.text = csv::DelimShort(t_->Delim());
+    dl.tip = L"CSV 分隔符: " + csv::DelimName(t_->Delim()) + L"\n点击更改";
+    std::weak_ptr<Doc> wd = doc_;
+    dl.onClick = [wd] {
+      if (auto d = wd.lock())
+        if (auto s = d->source.lock()) PickDelimiter(s.get());
+    };
+    out.push_back(dl);
+  }
   StatusItem enc;
   enc.text = t_->EncodingName();
   enc.tip = L"源文件的编码";
@@ -1505,7 +1837,7 @@ wstring CsvView::Remote(const wstring& op, const wstring& arg) {
     } keys[] = {{L"left", VK_LEFT},     {L"right", VK_RIGHT},   {L"up", VK_UP},          {L"down", VK_DOWN},
                 {L"pageup", VK_PRIOR},  {L"pagedown", VK_NEXT}, {L"home", VK_HOME},      {L"end", VK_END},
                 {L"escape", VK_ESCAPE}, {L"enter", VK_RETURN},  {L"tab", VK_TAB},        {L"a", 'A'},
-                {L"f", 'F'},            {L"g", 'G'}};
+                {L"f", 'F'},            {L"g", 'G'},            {L"f6", VK_F6}};
     for (auto& e : keys)
       if (k == e.name) return KeyDown(e.vk, mods) ? L"ok" : L"ok (not handled)";
     return L"error: unknown key";
@@ -1573,5 +1905,66 @@ wstring CsvView::Remote(const wstring& op, const wstring& arg) {
     return L"ok";
   }
   if (op == L"refresh") return t_->Refresh(true), L"ok";
+  // ---- JSONL
+  if (op == L"columns") {  // name = path [user] per column
+    wstring s = Format(L"jsonl=%d cols=%u", (int)t_->Jsonl(), t_->Cols());
+    for (size_t i = 0; i < t_->Columns().size(); i++) {
+      auto& c = t_->Columns()[i];
+      s += Format(L"\n%zu: %s = %s%s", i, c.name.c_str(), jsonl::PathText(c.path, true).c_str(), c.user ? L" [user]" : L"");
+    }
+    return s;
+  }
+  if (op == L"addcol") {
+    wstring err;
+    return AddPathColumn(arg, &err) ? Format(L"ok col=%u", t_->caretCol) : L"error: " + err;
+  }
+  if (op == L"delcol") return t_->RemoveColumn((uint32_t)_wtoi(arg.c_str())) ? (Changed(), L"ok") : L"error: not a user column";
+  if (op == L"rowerror") {  // rowerror <view row>: why the record is not JSON, and where
+    int64_t r = _wtoi64(arg.c_str());
+    if (r < 0 || (uint64_t)r >= t_->ViewRows()) return L"error: no such row";
+    wstring why;
+    int64_t l = 0, c = 0;
+    if (!t_->RecordError(t_->RecordOf(t_->RowAt((uint64_t)r)), why, &l, &c)) return L"valid";
+    return Format(L"line=%lld col=%lld ", l, c) + why;
+  }
+  if (op == L"kinds") {  // kinds <view row>: what each cell holds (0 missing 1 string 2 number 3 true 4 false 5 null 6 object 7 array 8 bad)
+    int64_t r = _wtoi64(arg.c_str());
+    if (r < 0 || (uint64_t)r >= t_->ViewRows()) return L"error: no such row";
+    uint64_t rec = t_->RecordOf(t_->RowAt((uint64_t)r));
+    t_->Cells(rec);
+    auto* k = t_->Kinds(rec);
+    wstring s;
+    if (k)
+      for (uint8_t v : *k) s += (wchar_t)(L'0' + v);
+    return s;
+  }
+  if (op == L"detailpane") {
+    if (arg == L"on") SetDetail(1);
+    else if (arg == L"off") SetDetail(0);
+    else if (arg == L"toggle") SetDetail(-1);
+    else if (arg == L"right") SetDetailRight(true);
+    else if (arg == L"bottom") SetDetailRight(false);
+    else if (arg.rfind(L"size ", 0) == 0) {
+      float v = (float)_wtof(arg.c_str() + 5);
+      (g_det.right ? g_det.w : g_det.h) = v;
+      g_det.Save();
+      LayoutAllDetails();
+    } else if (!arg.empty()) return L"error: detailpane on|off|toggle|right|bottom|size <dips>";
+    return Format(L"shown=%d right=%d size=%.0f visible=%d tw=%.0f th=%.0f", (int)g_det.shown, (int)g_det.right, DetailSize(),
+                  (int)(detail_ && detail_->Visible()), TW(), TH());
+  }
+  if (op == L"splitdrag") {  // splitdrag <delta dips>: drags the splitter (right: to the left; bottom: up)
+    float d = (float)_wtof(arg.c_str());
+    float x = g_det.right ? TW() + SplitW() / 2 : W() / 2, y = g_det.right ? (BarH() + H()) / 2 : TH() + SplitW() / 2;
+    if (!SplitterAt(x, y)) return L"error: no splitter";
+    MouseDown(x, y, 0, 0, false);
+    MouseMove(g_det.right ? x - d : x, g_det.right ? y : y - d, 0);
+    MouseUp(x, y, 0, 0);
+    return Format(L"ok size=%.0f", DetailSize());
+  }
+  if (op.size() > 1 && op[0] == L'd' && detail_ && op != L"drag" && op != L"dblclick") {
+    if (!DetailOn()) return L"error: no record detail shown";
+    return detail_->Remote(op, arg);
+  }
   return L"error: unknown csv op " + op;
 }

@@ -67,6 +67,16 @@ struct Doc {
   bool diffGit = false;       // a side comes from git: reloaded when the repository state changes
   // Re-reads both sides when a source changes; false keeps the current texts.
   std::function<bool(string& left, string& right)> diffReload;
+  // A side on a network path (the share may be slow): reloaded on a worker (Workbench::ReloadCompare). Called on the
+  // UI thread instead of diffReload, it returns the reading to run on a worker (file and git I/O only, no UI state),
+  // or null when there is nothing to read from disk (diffReload then runs right here: the side is an open buffer).
+  std::function<std::function<bool(string& left, string& right)>()> diffReloadOff;
+  bool diffLoading = false;    // the first reading is in flight: no texts yet (the view says 正在读取…)
+  int diffReads = 0;           // readings in flight (on workers)
+  bool diffReadAgain = false;  // asked for once more while one was in flight: started when it ends
+  // each reading is numbered when it starts; only one newer than what the texts came from replaces them (a
+  // replacement right here — opening the comparison again, a reload of a local side — counts as the newest)
+  uint64_t diffReadSeq = 0, diffShownSeq = 0;
   // a side is another document's unsaved buffer: reloaded shortly after that document changes
   std::weak_ptr<Doc> diffSource;
   uint64_t diffSourceStamp = 0;

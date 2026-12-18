@@ -1866,7 +1866,7 @@ class FilterBar : public Pane {
     btns_.push_back({B_CLOSE, bx + 72, 9, 22, 22, ic::Close, L"关闭 (Esc)"});
     inX_ = 30;
     inW_ = std::max(60.f, bx - 6 - inX_);
-    input->Move(Px(inX_ + 4), Px(11), Px(inW_ - 8), Px(18));
+    input->Move(Px(inX_ + 4), Px(8), Px(inW_ - 8), Px(24));  // (the box inside its frame: the line is centred in it)
   }
   int Hit(float x, float y) const {
     for (auto& b : btns_)

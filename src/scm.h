@@ -398,6 +398,10 @@ class ScmView : public Pane {
   void EnsureRowVisible(int row);
   bool OnSash(float y) const;
   bool busy_ = false;
+  uint64_t discardGen_ = 0;  // Discard's files looked at on a worker (a network path): a newer discard drops the older
+  struct DiscardLook;
+  void DiscardAsk(wstring q, const DiscardLook& look, std::vector<wstring> files, std::vector<wstring> untracked,
+                  std::vector<wstring> tracked, const wstring& top, std::vector<git::Change> subs);
   int hoverHeader_ = -1;
   float inputH_ = 60;
 

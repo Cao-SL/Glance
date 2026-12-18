@@ -34,6 +34,7 @@ class HugeView : public Pane {
   bool AtEnd() const;
   void ShowEnd();
   void SetView(uint64_t top, uint64_t line, uint32_t col);  // as SaveView gave it (clamped)
+  void Type(const wstring& s) { InsertText(s); }  // (the remote "type" test hook: as typed at the caret)
 
  protected:
   void Paint(Canvas& c) override;

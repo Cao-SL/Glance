@@ -10,13 +10,23 @@
 // or one. Double click / Enter jumps to the cell's text in the editor; Ctrl+G goes to a row. Rows with another
 // field count than the first are tinted, with a tooltip. The table follows the document: edits and reloads from
 // disk read it again, keeping the scroll position, the sort and the filter. Read-only.
+//
+// JSON Lines documents (.jsonl / .ndjson / .jsonlines, or 按 JSONL 查看) show the same grid with a record per line:
+// the columns are the top-level keys of the first records (and paths added by hand: 添加列), lines that are not JSON
+// are tinted. The record under the caret is shown as a tree beside or below the grid (JsonDetail: 详情, F6 moves the
+// focus there): nested values expand, strings wrap with their real line breaks; its menu copies a value or its path
+// and adds a path as a column.
 #pragma once
+#include <unordered_map>
+
 #include "doc.h"
+#include "jsonl.h"
 #include "pane.h"
 
 struct StatusItem;
 class EditorGroup;
 class CsvView;
+class JsonDetail;
 
 namespace csvview {
 void RegisterCommands();
@@ -44,6 +54,12 @@ CsvView* Create(EditorGroup* g);  // the group's table view
 //   dblclick <x> <y> | hover <x> <y> | tip | delim auto|comma|tab|semicolon|pipe|<c> | header 0|1 | widths |
 //   fit <col> | resize <col> <dips> | jump (Enter) | goto <row> | open [side] (the active CSV document as a table) |
 //   editor (the editor's caret column)
+//   JSONL: viewjsonl (按 JSONL 查看) | statusbar | clickrecord | columns | addcol <path> | delcol <col> |
+//   rowerror <row> | kinds <row> | splitdrag <dips> |
+//   detailpane on|off|toggle|right|bottom|size <dips> | detail (the record tree, a row per line) | dsel <i> |
+//   dtoggle <i> | dcopy <i> value|path (the text, not put on the clipboard) | dcol <i> (添加为列) | dkey <key> |
+//   dclick <x> <y> | ddbl <x> <y> | dhover <x> <y> | dscroll <n> | dexpand <i> | dcollapse <i> (all below) |
+//   djump <i> | dfocus
 wstring Remote(const wstring& op, const wstring& arg);
 }  // namespace csvview
 
@@ -67,6 +83,17 @@ class CsvView : public Pane {
   void TableChanged();  // the model has new rows / order / progress
   std::function<void()> onState;
   std::function<void()> onFocus;
+  // JSONL
+  bool DetailOn() const;        // the record detail is shown
+  void SetDetail(int on);       // 1 show, 0 hide, -1 toggle (all tables: a setting)
+  void SetDetailRight(bool right);
+  bool DetailRight() const;     // beside the grid (else below)
+  void FocusDetail();
+  void PromptAddColumn();       // 添加列（路径）...
+  bool AddPathColumn(const wstring& path, wstring* err);
+  void JumpToSource(int64_t line, int64_t col, int64_t len);  // (1-based line / column in the source)
+  csv::Table* Model() const { return t_; }
+  void ApplyDetailLayout();     // the setting changed: lay out again
 
  protected:
   void Paint(Canvas& c) override;
@@ -82,9 +109,13 @@ class CsvView : public Pane {
   void Timer(UINT_PTR id) override;
 
  private:
+  friend class JsonDetail;
   DocPtr doc_;
   csv::Table* t_ = nullptr;
   std::unique_ptr<TextInput> filter_;
+  std::unique_ptr<JsonDetail> detail_;
+  bool splitDrag_ = false;
+  float splitPos0_ = 0, splitSize0_ = 0;
   ScrollBar vbar_;
   float scale_ = 1, fontSize_ = 13, rowH_ = 22, charW_ = 7;
   ComPtr<IDWriteTextFormat> cell_, head_, num_;
@@ -99,15 +130,21 @@ class CsvView : public Pane {
   wstring tip_;  // the tooltip shown (test hook)
   uint64_t paintGen_ = UINT64_MAX;
 
-  // geometry (DIPs)
+  // geometry (DIPs); the grid takes TW() x TH() (the record detail, when shown, the rest)
   float BarH() const { return 36; }
   float HeadH() const { return std::round(rowH_ + 4); }
   float GridY() const { return BarH() + HeadH(); }
   float GutterW() const;
   float HBarH() const { return 10; }
   bool HBarShown() const;
-  float GridH() const { return std::max(0.f, H() - GridY() - (HBarShown() ? HBarH() : 0)); }
-  float ViewW() const { return std::max(0.f, W() - GutterW() - 14); }
+  float TW() const;
+  float TH() const;
+  float SplitW() const { return 5; }
+  float DetailSize() const;  // its width (right) / height (bottom), clamped to the view
+  bool SplitterAt(float x, float y) const;
+  void LayoutDetail();
+  float GridH() const { return std::max(0.f, TH() - GridY() - (HBarShown() ? HBarH() : 0)); }
+  float ViewW() const { return std::max(0.f, TW() - GutterW() - 14); }
   float ColW(uint32_t c) const;
   float ColX(uint32_t c) const;  // from the start of the first column (before scrolling)
   float TotalW() const;
@@ -137,4 +174,78 @@ class CsvView : public Pane {
   void LayoutFilter();
   void ApplyFilterText();
   wstring InfoText() const;
+};
+
+// The record under a JSONL table's caret as a tree (a child of the CsvView): a row per member / item, containers
+// expand and collapse (what the user opened or closed stays so for the next records, by path), strings wrap.
+class JsonDetail : public Pane {
+ public:
+  explicit JsonDetail(CsvView* owner) : owner_(owner) {}
+  void Reset();                    // another table
+  void Sync();                     // the caret's record: read again when it changed
+  void ApplyZoom(float scale);
+  wstring Remote(const wstring& op, const wstring& arg);
+  wstring SelectedPath() const;    // (the selected row's path, lead dot)
+
+ protected:
+  void Paint(Canvas& c) override;
+  void Resized() override;
+  void MouseMove(float x, float y, unsigned mods) override;
+  void MouseDown(float x, float y, int b, unsigned mods, bool dbl) override;
+  void MouseUp(float x, float y, int b, unsigned mods) override;
+  void MouseLeave() override;
+  void Wheel(float n, bool horizontal, unsigned mods) override;
+  bool KeyDown(UINT vk, unsigned mods) override;
+  void FocusChanged(bool f) override;
+  HCURSOR CursorAt(float x, float y) override;
+
+ private:
+  struct Row {
+    jsonl::Node* n = nullptr;  // null: a note ("还有 N 项")
+    int depth = 0, parent = -1;
+    bool open = false;         // a container shown expanded
+    jsonl::Path path;
+    wstring key, val, preview;  // the label, the value shown, a collapsed container's compact text
+    float y = 0, h = 0, keyW = 0;
+    ComPtr<IDWriteTextLayout> lay;  // a value over several lines
+  };
+  CsvView* owner_;
+  uint64_t rec_ = UINT64_MAX, gen_ = UINT64_MAX;
+  string text_;  // the record (UTF-8)
+  jsonl::Node root_;
+  bool bad_ = false;
+  wstring why_, title_, sub_;
+  int64_t errLine_ = 0, errCol_ = 0;
+  ComPtr<IDWriteTextLayout> badLay_;
+  std::vector<Row> rows_;
+  std::unordered_map<wstring, bool> open_;  // the user's choice, by path
+  int sel_ = -1, hover_ = -1, hoverBtn_ = 0;
+  float scroll_ = 0, contentH_ = 0, measuredW_ = -1;
+  ScrollBar vbar_;
+  float scale_ = 1, fontSize_ = 13, lineH_ = 20;
+  ComPtr<IDWriteTextFormat> mono_, wrap_, head_;
+  wstring tip_;
+
+  float HeadH() const { return std::round(fontSize_ * 2.3f); }
+  float ViewH() const { return std::max(0.f, H() - HeadH()); }
+  float ValueX(const Row& r) const;
+  float TextW() const { return std::max(40.f, W() - 16); }
+  void Load(uint64_t rec);
+  void Build();    // rows_ from the tree and open_
+  void Measure();  // the rows' heights for the width
+  bool DefaultOpen(const jsonl::Node& n, int depth) const;
+  void Toggle(int i, int open = -1);  // -1 toggle
+  void SetAll(int i, bool open);      // the row and everything below (-1: all)
+  void Select(int i, bool reveal = true);
+  void Reveal(int i);
+  int RowAt(float y) const;
+  int ButtonAt(float x, float y) const;  // 1 orientation, 2 close
+  void ClampScroll();
+  string ValueOf(int i) const;          // 复制值
+  wstring PathOf(int i) const;          // 复制路径
+  void CopyValue(int i);
+  void CopyPath(int i);
+  void AddColumn(int i);
+  void Jump(int i);
+  void ShowMenu(int i);
 };

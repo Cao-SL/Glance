@@ -7,6 +7,7 @@
 #include "workbench.h"
 #include "files.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "settings.h"
 #include "worktree.h"
 #include <uxtheme.h>
@@ -3008,6 +3009,29 @@ void ScmView::DoAction(int r, int a) {
   else if (g == ic::Remove) RunGit(L"reset -q --" + paths, L"", nullptr, top);
 }
 
+// What a discard overwrites: the tracked files that are there, how many are larger than local history keeps, how many
+// of the first 200 are binary (any thread)
+struct ScmView::DiscardLook {
+  std::vector<wstring> paths;  // the tracked files (an untracked one goes to the Recycle Bin whole)
+  int histKB = 0, overwritten = 0, big = 0, binary = 0, sniffed = 0;
+  void Run() {
+    for (auto& p : paths) {
+      WIN32_FILE_ATTRIBUTE_DATA fa;
+      if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        continue;  // (a deleted file is only brought back)
+      overwritten++;
+      if (((uint64_t)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) > (uint64_t)histKB * 1024) {
+        big++;
+        continue;
+      }
+      if (sniffed >= 200) continue;
+      sniffed++;
+      string head;
+      if (ReadAll(p, head, 8000) && LooksBinary(head.data(), head.size())) binary++;
+    }
+  }
+};
+
 void ScmView::Discard(const std::vector<const git::Change*>& all) {
   if (all.empty()) return;
   git::StatePtr owner = OwnerOf(all[0]);
@@ -3029,24 +3053,38 @@ void ScmView::Discard(const std::vector<const git::Change*>& all) {
   // what is lost: local history keeps the content of text files up to [history] maxFileKB before they are overwritten
   // (lhist::Keep below; any file, also outside the open folder, but only while a folder is open and history is on)
   // binary: the same test as local history's (the first 8000 bytes), for the first 200 files (not known beyond)
-  int overwritten = 0, big = 0, binary = 0, sniffed = 0;
-  int histKB = std::clamp(settings::GetInt(L"history", L"maxFileKB", 4096), 1, 65536);
-  for (auto* c : items) {
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (c->x == L'?' || !GetFileAttributesExW(c->path.c_str(), GetFileExInfoStandard, &fa) ||
-        (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-      continue;  // (a deleted file is only brought back)
-    overwritten++;
-    if (((uint64_t)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) > (uint64_t)histKB * 1024) {
-      big++;
-      continue;
-    }
-    if (sniffed >= 200) continue;
-    sniffed++;
-    string head;
-    if (ReadAll(c->path, head, 8000) && LooksBinary(head.data(), head.size())) binary++;
+  auto look = std::make_shared<DiscardLook>();
+  look->histKB = std::clamp(settings::GetInt(L"history", L"maxFileKB", 4096), 1, 65536);
+  for (auto* c : items)
+    if (c->x != L'?') look->paths.push_back(c->path);
+  std::vector<wstring> files;  // (the state may be replaced while the question is open: strings from here on)
+  for (auto* c : items) files.push_back(c->path);
+  // a repository on a network path: the files are looked at on a worker (the share may be slow), and the question
+  // comes when that is done (正在检查… meanwhile; a newer discard drops this one)
+  if (IsNetworkPath(top)) {
+    uint64_t gen = ++discardGen_;
+    wstring root = g_wb->root;
+    auto late = std::make_shared<bool>(false);
+    *late = RunSoon([look, top] {
+      netio::TestDelay(top);
+      look->Run();
+    }, [look, gen, root, late, q, files, untracked, tracked, top, subs] {
+      ScmView* v = g_wb ? g_wb->scm : nullptr;
+      if (!v || v->discardGen_ != gen || !IEq(g_wb->root, root)) return;  // (a newer one, or another folder now)
+      v->DiscardAsk(q, *look, files, untracked, tracked, top, subs);
+    }, 150);
+    if (*late) g_wb->Notify(L"正在检查要放弃的文件（网络位置）…");
+    return;
   }
-  bool unsniffed = overwritten - big > sniffed;
+  look->Run();
+  DiscardAsk(q, *look, files, untracked, tracked, top, subs);
+}
+
+// The question (what local history keeps: `look`, what the files were found to be), then the discard itself
+void ScmView::DiscardAsk(wstring q, const DiscardLook& look, std::vector<wstring> files, std::vector<wstring> untracked,
+                         std::vector<wstring> tracked, const wstring& top, std::vector<git::Change> subs) {
+  int histKB = look.histKB, overwritten = look.overwritten, big = look.big, binary = look.binary;
+  bool unsniffed = overwritten - big > look.sniffed;
   if (overwritten) {
     if (lhist::Enabled() && !g_wb->root.empty()) {
       wstring limit = histKB % 1024 == 0 ? Format(L"%d MB", histKB / 1024) : Format(L"%d KB", histKB);
@@ -3068,8 +3106,6 @@ void ScmView::Discard(const std::vector<const git::Change*>& all) {
   }
   if (!untracked.empty()) q += Format(L"\n\n%d 个未跟踪的文件将被移到回收站。", (int)untracked.size());
   if (!subs.empty()) q += Format(L"\n\n另有 %d 个子模块，随后单独确认。", (int)subs.size());
-  std::vector<wstring> files;  // (the state may be replaced while the question is open: strings from here on)
-  for (auto* c : items) files.push_back(c->path);
   if (g_wb->Ask(q, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
   // Off the UI thread (many files, each read whole): local history keeps what is discarded, written to its store before
   // anything is overwritten or removed; untracked files go to the Recycle Bin, and stay where it cannot take them.

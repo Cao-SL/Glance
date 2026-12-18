@@ -54,11 +54,24 @@ class Workbench {
   void NewFile(const string& utf8 = {}, const Lang* lang = nullptr);  // utf8 / lang: piped text (cli.h)
   void OpenDiff(const wstring& path, bool staged);
   void OpenReviewDiff(const wstring& path);  // changes since the review checkpoint
+  void OpenReviewText(const wstring& path, const string& text);  // the same as unified diff text
   // Side-by-side comparison of two texts (UTF-8). `key` identifies the comparison: opening it again updates
   // the existing tab. `path` is the file the right side belongs to ("" when none).
   DocPtr OpenCompare(const wstring& title, const string& left, const string& right, const wstring& leftLabel,
                      const wstring& rightLabel, const wstring& key, const wstring& path = L"", bool focus = true,
                      bool preview = false);
+  // Reads both texts of a comparison (thread-safe when it is run on a worker: file and git I/O only)
+  using DiffRead = std::function<bool(string& left, string& right)>;
+  // OpenCompare for texts that `read` gets on a worker (a side on a network path: the share may be slow). Read within
+  // 150 ms: opened right here, as OpenCompare. Else the tab shows at once (a new one says 正在读取…; one open already
+  // keeps its texts) and is filled when the reading is done. `opened` (UI thread) sets the tab up (its reloads) as
+  // soon as it is there; when the reading fails, a new tab is closed again and `failed` (UI thread) says why — unless
+  // the tab was closed or the comparison opened again meanwhile. Returns the tab (null: failed at once).
+  DocPtr OpenCompareSoon(const wstring& title, const wstring& leftLabel, const wstring& rightLabel, const wstring& key,
+                         const wstring& path, bool focus, bool preview, DiffRead read,
+                         std::function<void(const DocPtr&)> opened, std::function<void()> failed);
+  // Re-reads a comparison's texts: diffReload right here, or diffReloadOff's reading on a worker (applied when done).
+  void ReloadCompare(const DocPtr& d);
   // An empty path is an empty side (git's /dev/null); labels / title "": the defaults. Null when it cannot compare.
   DocPtr CompareFiles(const wstring& leftPath, const wstring& rightPath, const wstring& leftLabel = L"",
                       const wstring& rightLabel = L"", const wstring& title = L"");
@@ -66,6 +79,9 @@ class Workbench {
   void RefreshBufferCompares();  // comparisons against an unsaved buffer follow its edits (timer)
   void WatchBufferCompares();    // starts that timer (a comparison with a diffSource was opened)
   bool GitSides(const wstring& path, bool staged, string& left, string& right);
+  // The same reading, worked out here (the repository's state) and done by the returned function on any thread (a
+  // repository on a network path); null when the change cannot be shown side by side (merge conflict, no repository)
+  DiffRead GitSidesReader(const wstring& path, bool staged);
   void CompareWithClipboard();  // the active file, or its selection, against the clipboard text
   // unsaved changes of the active file (or d) against the file on disk; conflict: asked from a save over a file
   // another program changed (d need not have unsaved changes)
@@ -188,6 +204,7 @@ class Workbench {
   DocPtr BackupUntitled(const wstring& path, const wstring& langId);
   // a file on a network path not open yet: read on a worker, its tab shown at once while that takes long (netio.h)
   Doc* OpenNetFile(const wstring& path, int line, int col, EditorGroup* g, bool focus);
+  void ShowCompareRead(const DocPtr& d, string left, string right, uint64_t seq);  // (OpenCompareSoon, ReloadCompare)
   bool BackupApplyPending();
   void BackupWrite();
   int activeGroup_ = 0;
@@ -200,7 +217,8 @@ class Workbench {
   // ---- paths that are slow to answer (a share that is slow or offline): never waited for on the UI thread
   void OpenFolderNow(const wstring& dir, bool restoreSession);  // (the folder is there)
   // looks for the folder in the background (OpenFolder); after(false): not there, or cancelled (null: says so)
-  void ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool opened)> after);
+  // loud: says what went wrong although `after` is given (a non-null after is otherwise the quiet start-up)
+  void ConnectFolder(const wstring& dir, bool restoreSession, std::function<void(bool opened)> after, bool loud = false);
   std::function<void(bool)> StopConnecting();  // drops the one being looked for; returns what was to follow it
   void OnFsChangedNow(const std::vector<wstring>& paths);
   wstring connecting_;          // the folder OpenFolder is looking for

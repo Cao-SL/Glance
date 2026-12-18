@@ -14,8 +14,16 @@
 // rows drawn (a small cache). Sorting (a column, ascending / descending, stable; numbers when nearly all values
 // are) and the filter (text in any field, or one column; case-insensitive) run on a worker too, in one pass over
 // the records, and replace the shown order when done.
+//
+// JSON Lines (the source in the JSONL language: .jsonl .ndjson .jsonlines, or 按 JSONL 查看): the same model with
+// a record per line (blank lines are no records) and columns that are paths into each record (jsonl.h): the
+// top-level keys of the first 2000 records (first seen first, up to 64; a "值" column for records that are not
+// objects) and paths added by hand (message.role). The scan checks every line is one JSON value (the invalid ones
+// are kept like CSV rows with another field count, the reason found again when asked); a cell is the value found
+// at its path in the record's text (no tree is built), sorting and filtering read the column's values the same way.
 #pragma once
 #include "doc.h"
+#include "jsonl.h"
 
 struct Lang;
 struct Sci;
@@ -33,11 +41,20 @@ struct Opts {
   char styled = 0;  // the delimiter the editor's colours were made with
   uint64_t namesVersion = UINT64_MAX;
   std::vector<wstring> names;  // the first record's fields (status bar)
+  // JSONL
+  std::vector<wstring> jsonCols;  // the columns added by hand (paths), kept for the next table of this document
+  uint64_t blankVer = UINT64_MAX;  // the editor's 记录 N: blank lines before line k * 4096, of this version
+  std::vector<uint32_t> blankCk;
 };
 Opts& OptsOf(Doc* d);
 
 bool IsCsvLang(const Lang* l);
 bool IsCsvDoc(const Doc* d);  // a text or large-file document in the CSV / TSV language
+bool IsJsonlLang(const Lang* l);
+bool IsJsonlDoc(const Doc* d);     // a text or large-file document in the JSONL language
+bool IsTableSource(const Doc* d);  // CSV / TSV or JSONL: can be shown as a table
+// JSONL: the record (0-based) a line of a text document holds, -1 for a blank line (blank lines are no records)
+int64_t JsonlRecordAt(const Sci& sci, Doc* d, int64_t line);
 // the delimiter the first records agree on (`ext`: the file's extension, the tie-breaker); ',' when none fits
 char DetectDelimiter(std::string_view utf8, const wstring& ext);
 wstring DelimName(char c);   // 逗号 (,) …
@@ -55,6 +72,13 @@ bool ParseNumber(std::string_view s, double& v);
 // ---------------------------------------------------------------- table model
 struct Data;
 struct Job;
+
+// a JSONL table's column
+struct Column {
+  wstring name;
+  jsonl::Path path;   // empty: the whole value (shown for the records that are not objects)
+  bool user = false;  // added by hand (can be removed)
+};
 
 class Table {
  public:
@@ -83,7 +107,21 @@ class Table {
   int64_t ViewOf(uint64_t row) const;   // where a data row is shown, -1 filtered out
   uint64_t RecordOf(uint64_t row) const { return row + (Header() ? 1 : 0); }
   const std::vector<wstring>& Cells(uint64_t record);  // display text of a record's fields (cached)
-  string RawField(uint64_t record, uint32_t col);       // a field's text (UTF-8, as is)
+  // JSONL: what each cell of a record is (jsonl::Kind; after Cells), null for CSV or a record not decoded
+  const std::vector<uint8_t>* Kinds(uint64_t record) const;
+  // a field's text (UTF-8, as is; JSONL: a string's content, other values as compact JSON)
+  string RawField(uint64_t record, uint32_t col, size_t cap = SIZE_MAX);  // (JSONL: at most cap bytes)
+  // the fields' texts of a record (as RawField: what copying copies); file: as with ReadRecord
+  void FieldTexts(uint64_t record, std::vector<string>& out, HANDLE* file = nullptr);
+  bool Jsonl() const;  // the records are JSON Lines
+  bool Named() const { return Header() || Jsonl(); }  // the columns have names
+  const std::vector<Column>& Columns() const { return cols_; }
+  // JSONL: adds a column for a path (message.role); index: the new column (or the one that is that path already)
+  bool AddColumn(const wstring& path, wstring* err, uint32_t* index);
+  bool RemoveColumn(uint32_t col);  // a column added by hand
+  // JSONL: why a record is not valid JSON (the line it is on, 1-based, and the column of the error, 1-based)
+  bool RecordError(uint64_t record, wstring& why, int64_t* line = nullptr, int64_t* col = nullptr);
+  uint64_t gotoRecord = UINT64_MAX;  // (the view) once the rows are read: put the caret on this record
   // a record's text (UTF-8, the line break included); file: an open handle to reuse (a large file's; closed by the caller)
   bool ReadRecord(uint64_t record, string& utf8, HANDLE* file = nullptr);
   wstring ColumnName(uint32_t col);  // the header's field, or "列 n"
@@ -94,6 +132,8 @@ class Table {
   wstring EncodingName() const;
   // where a field starts in the source: line (1-based), column (UTF-16 units, 1-based) and length; false: unknown
   bool SourcePos(uint64_t record, uint32_t col, int64_t& line, int64_t& colUnits, int64_t& len);
+  // the same for n bytes at off in the record's text (UTF-8, as ReadRecord reads it)
+  bool SourceAt(uint64_t record, size_t off, size_t n, int64_t& line, int64_t& colUnits, int64_t& len);
   void Prefetch(uint64_t firstView, uint64_t lastView);  // decodes the rows about to be drawn (one file open)
 
   // sorting / filtering (in the background for large tables); dir 0 none, 1 ascending, -1 descending
@@ -143,12 +183,22 @@ class Table {
   // cells
   struct Row {
     std::vector<wstring> cells;
+    std::vector<uint8_t> kinds;  // (JSONL)
     uint64_t tick = 0;
   };
   std::unordered_map<uint64_t, Row> cache_;
   uint64_t tick_ = 0;
   std::vector<int8_t> numeric_;  // per column: -1 unknown, 0 text, 1 numbers
   std::vector<wstring> empty_;
+  // JSONL columns: found in the records (with the data) and added by hand (extra_, also kept in the source's Opts)
+  std::vector<Column> cols_;
+  std::vector<const jsonl::Path*> colPaths_;
+  std::vector<wstring> extra_;
+  bool fmtJsonl_ = false;  // the format asked for (before its records are read)
+  void SetColumns();  // cols_ from the data and extra_
+  void ColumnsChanged();
+  void MakeRow(const string& utf8, uint64_t record, Row& r);
+  bool SourceIn(uint64_t record, const string& utf8, size_t fs, size_t fe, int64_t& line, int64_t& colUnits, int64_t& len);
   void Start(bool reparse);  // a worker: parse (reparse) and / or sort and filter
   void Publish(const std::shared_ptr<Job>& j);
 };
