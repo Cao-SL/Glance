@@ -3878,7 +3878,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"help.about", L"关于 Glance", L"", [this] {
     PROCESS_MEMORY_COUNTERS_EX pm{sizeof pm};
     GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
-    Ask(L"Glance 0.3.0\n轻量级原生代码阅读器/编辑器\n\nWin32 + Direct2D + Scintilla/Lexilla + md4c + libvterm\n\n"
+    Ask(L"Glance 0.4.0\n轻量级原生代码阅读器/编辑器\n\nWin32 + Direct2D + Scintilla/Lexilla + md4c + libvterm\n\n"
         L"当前内存 (私有): " + FormatSize(pm.PrivateUsage) + L"\n设置文件: " + settings::Path(),
         MB_OK | MB_ICONINFORMATION);
   });
