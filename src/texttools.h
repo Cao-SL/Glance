@@ -11,6 +11,10 @@
 //    percent-encoding (UTF-8), JSON string escapes (\n \" \uXXXX with surrogate pairs), HTML entities. Decoded line
 //    ends become the document's; decoding to something that is not UTF-8 text is refused.
 //  - insert at every caret: a UUID v4 (BCryptGenRandom), the local date and time (also ISO 8601 with offset).
+//  - columns: 插入序号 (a number or letters at every caret / rectangle row, or at the start of every selected line;
+//    asks "起始 [步长] [位数] [x|X|d]": start, step, zero padding, decimal / hex; "A" or "aa" counts in letters),
+//    按字符对齐 (pads the selected lines so the first occurrence of a separator such as = : // lines up; CJK and
+//    emoji count two columns, tabs to the next tab stop; lines without it are left alone).
 // Every change is one undo step; read-only and huge (HugeDoc) documents are refused with a message.
 #pragma once
 #include "base.h"
@@ -51,6 +55,6 @@ bool Process(std::string_view text, const Options& o, Result& r);
 }  // namespace json
 
 // test hook: state | cancel | items | menu | select <a> <b> | addsel <a> <b> | rect <anchor> <caret> | sels | view |
-// dump <file> | undo | redo | <name>: runs the command text.<name>
+// dump <file> | undo | redo | seq <spec> | align <separator> | <name>: runs the command text.<name>
 wstring Remote(const wstring& arg);
 }  // namespace texttools

@@ -36,6 +36,8 @@ bool Waiting();  // inside WaitSaves (closing): a save that ends there asks no q
 // ---- renames in flight (the file tree on a network path: moved on a worker, the documents follow once it is done).
 // A save of a file under one waits for it and is then written under the name the file has by then (written at once,
 // it would bring the old name back). Meanwhile it counts as a write in flight: Saving, SaveAgain, WaitSaves.
+// The file tree's copy / move / delete (local or not, run by the shell on a worker) registers the same way what it
+// moves away, deletes or may write over, from its start until the documents have followed it.
 void RenameBegin(const wstring& from);
 // The rename ended (moved or not), after the documents followed it: the saves that waited are started now.
 void RenameEnd(const wstring& from);

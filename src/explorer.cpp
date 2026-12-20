@@ -231,27 +231,6 @@ void RetargetDocs(const wstring& from, const wstring& to) {
     g_wb->ReloadIfChanged(d.get());  // clears a "deleted" mark the file watcher may have set meanwhile
   }
 }
-
-// A folder move that partly failed (a file in use): the documents whose file did move follow it, the rest stay.
-void RetargetMovedDocs(const wstring& from, const wstring& to) {
-  std::vector<std::pair<wstring, wstring>> moved;
-  for (auto& d : g_wb->Docs()) {
-    if (d->path.empty() || IEq(d->path, from) || !PathUnder(d->path, from)) continue;
-    wstring dst = to + d->path.substr(from.size());
-    if (!Exists(d->path) && Exists(dst)) moved.push_back({d->path, dst});
-  }
-  for (auto& [a, b] : moved) RetargetDocs(a, b);
-}
-
-// Closes unmodified documents of files under `path` that are gone (after a delete; whatever survived stays open).
-void CloseDocsUnder(const wstring& path) {
-  std::vector<DocPtr> victims;
-  for (auto& d : g_wb->Docs())
-    if (!d->path.empty() && !d->dirty && PathUnder(d->path, path) && !Exists(d->path)) victims.push_back(d);
-  for (auto& d : victims)
-    for (int g = g_wb->GroupCount() - 1; g >= 0; g--)
-      if (auto* grp = g_wb->Group(g)) grp->CloseDoc(d.get(), false);
-}
 }  // namespace
 
 // ---------------------------------------------------------------- background shell operations
@@ -259,11 +238,21 @@ struct ExplorerView::FileOp {
   enum Kind { Copy, Move, Delete } kind = Copy;
   struct Item {
     wstring src, dstDir, newName;  // newName "" = keep the name
+    bool copyName = false;         // a copy into its own folder: newName is a free "copy" name (PrepareOp)
   };
   std::vector<Item> items;
   bool recycle = true;  // Delete
   DWORD clipSeq = 0;    // paste of a cut: clipboard to empty afterwards
   int focusRow = -1;    // Delete: row to focus afterwards
+  // what it may move, delete or write over (netio::RenameBegin): a save of an open file there waits until the
+  // documents have followed it (StartOp .. OpDone), and is then written where the file is by then
+  std::vector<wstring> holds;
+  bool net = false;  // a path of it is on a network share: what is on disk afterwards is looked at on a worker
+  // the checks before it (PrepareOp): on the worker first (prepare), what they found
+  bool prepare = false;
+  wstring checkDir;  // Copy / Move: the target folder, to be there
+  bool noDir = false;
+  std::vector<wstring> missing;  // items not there (left out)
   // results (written by the worker thread, read on the UI thread after it finished)
   std::mutex mu;
   std::unordered_map<wstring, wstring> created;  // lower-case top-level source -> resulting path
@@ -336,7 +325,48 @@ class OpSink : public IFileOperationProgressSink {
   }
 };
 
+// The operation is over and the documents followed it: the saves that waited for it are started now.
+void ReleaseHolds(ExplorerView::FileOp& op) {
+  for (auto& h : std::exchange(op.holds, {})) netio::RenameEnd(h);
+}
+
+bool OnNet(const ExplorerView::FileOp& op) {
+  for (auto& it : op.items)
+    if (IsNetworkPath(it.src) || (!it.dstDir.empty() && IsNetworkPath(it.dstDir))) return true;
+  return false;
+}
+
+// The checks of a copy or move that look at the disk: the target folder is there (else nothing is done), items that
+// are not there are left out, copies into their own folder get a free name.
+void PrepareOp(ExplorerView::FileOp& op) {
+  if (op.kind == ExplorerView::FileOp::Delete) return;
+  if (!op.checkDir.empty() && !IsDir(op.checkDir)) {
+    op.noDir = true;
+    op.items.clear();
+    return;
+  }
+  std::erase_if(op.items, [&](const ExplorerView::FileOp::Item& it) {
+    if (Exists(it.src)) return false;
+    op.missing.push_back(it.src);
+    return true;
+  });
+  std::unordered_set<wstring> reserved;
+  for (auto& it : op.items)
+    if (it.copyName) it.newName = CopyName(it.dstDir, PathName(it.src), IsDir(it.src), reserved);
+}
+
 void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
+  if (op->prepare) {
+    netio::TestDelay(op->items.empty() ? L"" : op->items[0].src);  // (test hook: a slow share)
+    PrepareOp(*op);
+    if (op->items.empty()) {  // (said in OpDone)
+      RunOnUI([op] {
+        if (g_wb && g_wb->explorer) g_wb->explorer->OpDone(op);
+        else ReleaseHolds(*op);
+      });
+      return;
+    }
+  }
   HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   bool coInit = SUCCEEDED(hr);
   {
@@ -356,6 +386,12 @@ void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
       DWORD cookie = 0;
       bool advised = SUCCEEDED(fo->Advise(sink, &cookie));
       int queued = 0;
+      if (op->net)  // (test hook: a share that is slow but works)
+        for (auto& it : op->items)
+          if (IsNetworkPath(it.src) || IsNetworkPath(it.dstDir)) {
+            netio::TestDelay(IsNetworkPath(it.src) ? it.src : it.dstDir);
+            break;
+          }
       for (auto& it : op->items) {
         ComPtr<IShellItem> src, dst;
         if (FAILED(SHCreateItemFromParsingName(it.src.c_str(), nullptr, IID_PPV_ARGS(&src)))) continue;
@@ -379,7 +415,57 @@ void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
   if (coInit) CoUninitialize();
   RunOnUI([op] {
     if (g_wb && g_wb->explorer) g_wb->explorer->OpDone(op);
+    else ReleaseHolds(*op);
   });
+}
+}  // namespace
+
+// What is on disk after a file operation, for the documents to follow it. Looked at on a worker when the operation
+// involves a network path (a share may take long to answer), right away otherwise (OpDone).
+struct ExplorerView::OpCheck {
+  struct Item {
+    wstring to;         // where it went (Copy / Move)
+    bool use = false;   // it is there: selected afterwards (and, a Move, followed by its documents)
+    bool left = false;  // Move: it is still where it was too (skipped or failed, maybe partly)
+  };
+  std::vector<Item> items;  // (one per op->items)
+  std::vector<std::pair<wstring, wstring>> moved;  // folders moved partly: the documents whose file did move
+  wstring active;                                  // ... and the active file, if it did
+  std::unordered_set<wstring> gone;                // Delete: (lower-case) document paths no longer on disk
+  std::vector<wstring> stay;                       // Delete: items still there
+};
+
+namespace {
+// docs / active: the open documents' paths (under the items) and the tree's active file when the operation ended
+ExplorerView::OpCheck CheckOp(const ExplorerView::FileOp& op, const std::vector<wstring>& docs, const wstring& active) {
+  using K = ExplorerView::FileOp;
+  ExplorerView::OpCheck c;
+  for (auto& it : op.items) {
+    ExplorerView::OpCheck::Item r;
+    if (op.kind == K::Delete) {
+      for (auto& p : docs)
+        if (PathUnder(p, it.src) && !Exists(p)) c.gone.insert(Lower(p));
+      if (op.unrecyclable && Exists(it.src)) c.stay.push_back(it.src);
+      c.items.push_back(std::move(r));
+      continue;
+    }
+    // where the shell reported the item went; without a report (cancelled, skipped) only a completed move counts
+    auto f = op.created.find(Lower(it.src));
+    bool reported = f != op.created.end();
+    r.to = reported ? f->second : PathJoin(it.dstDir, it.newName.empty() ? PathName(it.src) : it.newName);
+    r.use = (reported || op.kind != K::Copy) && Exists(r.to);
+    if (r.use && op.kind == K::Move && (r.left = Exists(it.src)) && IsDir(it.src) && IsDir(r.to)) {
+      for (auto& p : docs) {
+        if (IEq(p, it.src) || !PathUnder(p, it.src)) continue;
+        wstring dst = r.to + p.substr(it.src.size());
+        if (!Exists(p) && Exists(dst)) c.moved.push_back({p, dst});
+      }
+      wstring m = PathUnder(active, it.src) ? r.to + active.substr(it.src.size()) : L"";
+      if (!m.empty() && !Exists(active) && Exists(m)) c.active = m;
+    }
+    c.items.push_back(std::move(r));
+  }
+  return c;
 }
 }  // namespace
 
@@ -1493,13 +1579,13 @@ void ExplorerView::DuplicateSelection() {
   }
   auto op = std::make_shared<FileOp>();
   op->kind = FileOp::Copy;
-  std::unordered_set<wstring> reserved;
   for (auto& p : TopLevel(SelectedPaths())) {
-    if (IEq(p, root_->path) || !Exists(p)) continue;
-    wstring dir = PathParent(p);
-    op->items.push_back({p, dir, CopyName(dir, PathName(p), IsDir(p), reserved)});
+    if (IEq(p, root_->path)) continue;
+    FileOp::Item it{p, PathParent(p), L""};
+    it.copyName = true;  // (PrepareOp)
+    op->items.push_back(std::move(it));
   }
-  if (!op->items.empty()) StartOp(op);
+  if (!op->items.empty()) Prepare(op);
 }
 
 void ExplorerView::DeleteSelection(bool permanent) {
@@ -1513,7 +1599,11 @@ void ExplorerView::DeleteSelection(bool permanent) {
     if (!IEq(p, root_->path)) paths.push_back(p);
   if (paths.empty()) return;
   wstring q;
-  if (paths.size() == 1) q = (IsDir(paths[0]) ? L"确定要删除文件夹 \"" : L"确定要删除 \"") + PathName(paths[0]) + L"\" 吗？";
+  if (paths.size() == 1) {
+    Node* n = Find(paths[0], false);  // (the tree knows; a share is not asked on this thread)
+    bool dir = n ? n->dir : !net_ && IsDir(paths[0]);
+    q = (dir ? L"确定要删除文件夹 \"" : L"确定要删除 \"") + PathName(paths[0]) + L"\" 吗？";
+  }
   else {
     q = L"确定要删除以下 " + std::to_wstring(paths.size()) + L" 项吗？\n";
     for (size_t i = 0; i < paths.size() && i < 10; i++) q += L"\n" + PathName(paths[i]);
@@ -1542,29 +1632,21 @@ void ExplorerView::Transfer(std::vector<wstring> items, const wstring& dstDir, b
     g_wb->Notify(L"另一个文件操作正在进行中。", 1);
     return;
   }
-  if (!IsDir(dstDir)) {
-    g_wb->Notify(L"目标文件夹不存在: " + dstDir, 2);
-    return;
-  }
   auto op = std::make_shared<FileOp>();
   op->kind = copy ? FileOp::Copy : FileOp::Move;
   op->clipSeq = clipSeq;
-  std::unordered_set<wstring> reserved;
+  op->checkDir = dstDir;
   for (auto& src : TopLevel(items)) {
-    if (!Exists(src)) {
-      g_wb->Notify(L"找不到: " + src, 1);
-      continue;
-    }
     if (PathUnder(dstDir, src)) {
       g_wb->Notify(L"无法将 \"" + PathName(src) + L"\" " + (copy ? L"复制" : L"移动") + L"到它自己的子文件夹中。", 1);
       return;
     }
+    FileOp::Item it{src, dstDir, L""};
     if (IEq(PathParent(src), dstDir)) {
       if (!copy) continue;  // already there
-      op->items.push_back({src, dstDir, CopyName(dstDir, PathName(src), IsDir(src), reserved)});
-    } else {
-      op->items.push_back({src, dstDir, L""});
+      it.copyName = true;
     }
+    op->items.push_back(std::move(it));
   }
   if (op->items.empty()) {
     if (clipSeq) {  // a cut pasted into its own folder: nothing to do, the cut is over
@@ -1574,39 +1656,108 @@ void ExplorerView::Transfer(std::vector<wstring> items, const wstring& dstDir, b
     }
     return;
   }
-  StartOp(op);
+  Prepare(op);
+}
+
+// The checks of a copy or move that look at the disk (PrepareOp: the target folder is there, the items are, the names
+// of copies): right here for local paths; for a network path on the worker that then runs the operation (OpDone).
+void ExplorerView::Prepare(std::shared_ptr<FileOp> op) {
+  if (OnNet(*op)) {
+    op->prepare = true;
+    return StartOp(op);
+  }
+  PrepareOp(*op);
+  if (Prepared(*op)) StartOp(op);
+}
+
+// Says what PrepareOp found missing. False: nothing is left to do.
+bool ExplorerView::Prepared(FileOp& op) {
+  if (op.noDir) {
+    g_wb->Notify(L"目标文件夹不存在: " + op.checkDir, 2);
+    return false;
+  }
+  for (auto& m : op.missing) g_wb->Notify(L"找不到: " + m, 1);
+  if (!op.items.empty()) return true;
+  if (op.clipSeq) {  // (a cut of what is not there any more: over)
+    ClearClipboardIf(hwnd, op.clipSeq);
+    cutSet_.clear();
+    Invalidate();
+  }
+  return false;
 }
 
 void ExplorerView::StartOp(std::shared_ptr<FileOp> op) {
+  // what it may move away, delete or write over: a save of an open file there waits for it (netio::HoldSave) and is
+  // written where the file is by then (written meanwhile, it would land at the old place or under the shell's copy).
+  // A write already in flight there refuses it, like a rename.
+  op->holds.clear();
+  op->net = OnNet(*op);
+  for (auto& it : op->items) {
+    if (op->kind != FileOp::Copy) op->holds.push_back(it.src);
+    if (op->kind != FileOp::Delete && !it.copyName)  // (a copy under a new name writes over nothing)
+      op->holds.push_back(PathJoin(it.dstDir, it.newName.empty() ? PathName(it.src) : it.newName));
+  }
+  for (auto& d : g_wb->Docs()) {
+    if (d->path.empty() || !netio::Saving(d.get())) continue;
+    for (auto& h : op->holds)
+      if (PathUnder(d->path, h)) {
+        g_wb->Notify(L"“" + d->title + L"” 正在保存，请保存完成后再" +
+                         (op->kind == FileOp::Delete ? L"删除。" : op->kind == FileOp::Move ? L"移动。" : L"粘贴。"),
+                     1);
+        op->holds.clear();
+        return;
+      }
+  }
+  for (auto& h : op->holds) netio::RenameBegin(h);
   busy_ = true;
   // the shell works on its own thread: large trees show its progress dialog while the editor stays responsive
   std::thread(RunFileOp, op).detach();
 }
 
 void ExplorerView::OpDone(std::shared_ptr<FileOp> op) {
+  if (op->prepare && !Prepared(*op)) {  // (its checks on the worker found nothing to do)
+    busy_ = false;
+    ReleaseHolds(*op);
+    return;
+  }
+  // what is on disk now decides what the documents do: looked at on a worker for a network path (busy_ until then)
+  std::vector<wstring> docs;
+  for (auto& d : g_wb->Docs())
+    if (!d->path.empty())
+      for (auto& it : op->items)
+        if (PathUnder(d->path, it.src)) {
+          docs.push_back(d->path);
+          break;
+        }
+  auto c = std::make_shared<OpCheck>();
+  auto work = [op, c, docs, active = active_] {
+    if (op->net && !op->items.empty()) netio::TestDelay(op->items[0].src);  // (test hook: a slow share)
+    *c = CheckOp(*op, docs, active);
+  };
+  auto done = [this, op, c] { OpApply(op, *c); };
+  if (!op->net) return work(), done();
+  RunSoon(work, done, 0);  // (not waited for at all: the shell took its time already, and the saves that waited
+                           // for the move add their own wait once it is applied)
+}
+
+void ExplorerView::OpApply(std::shared_ptr<FileOp> op, const OpCheck& c) {
   busy_ = false;
+  ScopeExit saves([&] { ReleaseHolds(*op); });  // (also when it returns early)
   std::vector<wstring> created;
   if (op->kind != FileOp::Delete) {
-    for (auto& it : op->items) {
-      // where the shell reported the item went; without a report (cancelled, skipped) only a completed move counts
-      auto f = op->created.find(Lower(it.src));
-      bool reported = f != op->created.end();
-      wstring to = reported ? f->second : PathJoin(it.dstDir, it.newName.empty() ? PathName(it.src) : it.newName);
-      if (!Exists(to) || (!reported && op->kind == FileOp::Copy)) continue;
+    for (size_t i = 0; i < op->items.size() && i < c.items.size(); i++) {
+      auto& it = op->items[i];
+      auto& r = c.items[i];
+      if (!r.use) continue;
       if (op->kind == FileOp::Move) {
-        if (Exists(it.src)) {  // skipped or failed, maybe partly: documents of the files that did move follow them
-          if (IsDir(it.src) && IsDir(to)) {
-            RetargetMovedDocs(it.src, to);
-            wstring moved = PathUnder(active_, it.src) ? to + active_.substr(it.src.size()) : L"";
-            if (!moved.empty() && !Exists(active_) && Exists(moved)) active_ = moved;
-          }
-          continue;
-        }
-        RetargetDocs(it.src, to);
-        if (PathUnder(active_, it.src)) active_ = to + active_.substr(it.src.size());
+        if (r.left) continue;  // skipped or failed, maybe partly: documents of the files that did move follow them
+        RetargetDocs(it.src, r.to);
+        if (PathUnder(active_, it.src)) active_ = r.to + active_.substr(it.src.size());
       }
-      created.push_back(to);
+      created.push_back(r.to);
     }
+    for (auto& [a, b] : c.moved) RetargetDocs(a, b);
+    if (!c.active.empty()) active_ = c.active;
     if (op->clipSeq) {  // a cut was pasted: it is used up (Windows Explorer empties the clipboard too)
       ClearClipboardIf(hwnd, op->clipSeq);
       cutSet_.clear();
@@ -1614,8 +1765,14 @@ void ExplorerView::OpDone(std::shared_ptr<FileOp> op) {
   } else {
     // unmodified editors of deleted files go away with them; modified ones stay (marked deleted). Items the shell did
     // not delete (permanent delete declined, file in use) keep their editors.
-    for (auto& it : op->items) CloseDocsUnder(it.src);
+    std::vector<DocPtr> victims;
+    for (auto& d : g_wb->Docs())
+      if (!d->path.empty() && !d->dirty && !netio::Saving(d.get()) && c.gone.count(Lower(d->path))) victims.push_back(d);
+    for (auto& d : victims)
+      for (int g = g_wb->GroupCount() - 1; g >= 0; g--)
+        if (auto* grp = g_wb->Group(g)) grp->CloseDoc(d.get(), false);
   }
+  ReleaseHolds(*op);  // (the documents are where their files are now: the saves that waited go there)
   Refresh();
   if (!created.empty()) SelectPaths(created);
   else if (op->kind == FileOp::Delete && !rows_.empty() && op->focusRow >= 0) {
@@ -1627,12 +1784,9 @@ void ExplorerView::OpDone(std::shared_ptr<FileOp> op) {
                    hr == (HRESULT)0x80270000L;  // COPYENGINE_E_USER_CANCELLED
   if (FAILED(hr) && !cancelled) g_wb->Notify(L"文件操作失败: " + Trim(LastErrorText((DWORD)hr)), 2);
   Invalidate();
-  if (op->kind == FileOp::Delete && op->unrecyclable) {
+  if (op->kind == FileOp::Delete && !c.stay.empty()) {
     // nothing was deleted for good behind the user's back: what is left is offered for a permanent delete
-    std::vector<wstring> left;
-    for (auto& it : op->items)
-      if (Exists(it.src)) left.push_back(it.src);
-    if (left.empty()) return;
+    const auto& left = c.stay;
     wstring q = (left.size() == 1 ? L"\"" + PathName(left[0]) + L"\" 无法移到回收站"
                                   : L"有 " + std::to_wstring(left.size()) + L" 项无法移到回收站") +
                 L" (该位置不支持回收站，或文件太大)，未删除。\n\n要永久删除吗？此操作无法撤消！";

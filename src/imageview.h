@@ -6,9 +6,16 @@
 
 bool IsImagePath(const wstring& path);
 bool IsSvgDoc(const Doc* d);  // a text document with an .svg extension
-// The natural size of an SVG document (CSS px), from the root element's width / height / viewBox; false when the
-// text has no <svg element.
-bool SvgNaturalSize(const string& text, float& w, float& h);
+// The natural size of an SVG document (CSS px), from the root element's width / height / viewBox, as a browser sizes it
+// as an image: a length missing (or a percentage) follows from the other and the viewBox's aspect ratio, without a
+// viewBox it is 300 x 150. ratioOnly: neither length is given, only a viewBox: w x h is that viewBox, and a browser
+// would fill the width it has with that aspect ratio. False when the text has no <svg element.
+bool SvgNaturalSize(const string& text, float& w, float& h, bool* ratioOnly = nullptr);
+struct ID2D1SvgDocument;
+// After CreateSvgDocument: the root <svg> fills the viewport the document is given (its own width / height are in the
+// natural size already, and Direct2D may not know their units), and one without a viewBox gets one of its natural
+// size, so that it scales with the size it is drawn at, as an image in a browser does.
+void SvgFitRoot(ID2D1SvgDocument* doc, float natW, float natH);
 
 class ImageView : public Pane {
  public:

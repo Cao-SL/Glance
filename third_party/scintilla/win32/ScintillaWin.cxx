@@ -2537,7 +2537,14 @@ bool ScintillaWin::FineTickerRunning(TickReason reason) {
 	return timers[static_cast<size_t>(reason)] != 0;
 }
 
+// Glance: while a keyboard macro plays, caret moves skip the system caret, the accessibility event and the restart
+// of the blink timer, and the scroll bars are not repainted at once (each costs a system call that can take a
+// millisecond).
+extern "C" { int ScintillaQuietCaret = 0; }
+
 void ScintillaWin::FineTickerStart(TickReason reason, int millis, int tolerance) {
+	if (ScintillaQuietCaret && reason == TickReason::caret && timers[static_cast<size_t>(reason)])
+		return;
 	FineTickerCancel(reason);
 	const UINT_PTR reasonIndex = static_cast<UINT_PTR>(reason);
 	const UINT_PTR eventID = static_cast<UINT_PTR>(fineTimerStart) + reasonIndex;
@@ -2549,6 +2556,8 @@ void ScintillaWin::FineTickerStart(TickReason reason, int millis, int tolerance)
 }
 
 void ScintillaWin::FineTickerCancel(TickReason reason) {
+	if (ScintillaQuietCaret && reason == TickReason::caret && hasFocus)
+		return;
 	const UINT_PTR reasonIndex = static_cast<UINT_PTR>(reason);
 	if (timers[reasonIndex]) {
 		::KillTimer(MainHWND(), timers[reasonIndex]);
@@ -2659,11 +2668,12 @@ void ScintillaWin::ScrollText(Sci::Line /* linesToMove */) {
 }
 
 void ScintillaWin::NotifyCaretMove() {
-	NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, MainHWND(), OBJID_CARET, CHILDID_SELF);
+	if (!ScintillaQuietCaret)
+		NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, MainHWND(), OBJID_CARET, CHILDID_SELF);
 }
 
 void ScintillaWin::UpdateSystemCaret() {
-	if (hasFocus) {
+	if (hasFocus && !ScintillaQuietCaret) {
 		if (pdoc->TentativeActive()) {
 			// ongoing inline mode IME composition, don't inform IME of system caret position.
 			// fix candidate window for Google Japanese IME moved on typing on Win7.
@@ -2704,7 +2714,7 @@ void ScintillaWin::ChangeScrollPos(int barType, Sci::Position pos) {
 	if (sci.nPos != pos) {
 		DwellEnd(true);
 		sci.nPos = static_cast<int>(pos);
-		SetScrollInfo(barType, &sci, TRUE);
+		SetScrollInfo(barType, &sci, !ScintillaQuietCaret);  // (Glance: a playing macro repaints the bar itself)
 	}
 }
 
@@ -2724,7 +2734,7 @@ bool ScintillaWin::ChangeScrollRange(int nBar, int nMin, int nMax, UINT nPage) n
 		sci.nMin = nMin;
 		sci.nMax = nMax;
 		sci.nPage = nPage;
-		SetScrollInfo(nBar, &sci, TRUE);
+		SetScrollInfo(nBar, &sci, !ScintillaQuietCaret);
 		return true;
 	}
 	return false;

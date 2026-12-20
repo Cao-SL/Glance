@@ -422,7 +422,7 @@ static std::vector<wstring> DefaultShells() {
   std::vector<wstring> v;
   wstring s = settings::Get(L"terminal", L"shell");
   if (!s.empty()) v.push_back(s);
-  wchar_t pf[MAX_PATH] = L"C:\Program Files";
+  wchar_t pf[MAX_PATH] = L"C:\\Program Files";
   GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
   wstring real = wstring(pf) + L"\\PowerShell\\7\\pwsh.exe";
   if (IsFile(real)) v.push_back(QuoteArg(real) + L" -NoLogo");

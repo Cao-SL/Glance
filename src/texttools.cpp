@@ -9,6 +9,9 @@
 #include "editor.h"
 #include "format.h"
 #include "gfx.h"
+#include "macro.h"
+#include "mdedit.h"
+#include "quickpick.h"
 #include "textio.h"
 #include "workbench.h"
 
@@ -1283,6 +1286,233 @@ void RunInsert(const std::function<string()>& gen, const wchar_t* what) {
   ReplaceRanges(s, rs, texts, false);
   Say(Format(L"inserted carets=%zu", rs.size()), rs.size() > 1 ? Format(L"已在 %zu 处插入", rs.size()) + what + L"。" : L"");
 }
+
+// ================================================================ column tools
+// The lines of the selections (a selection ending at the start of a line leaves that line out), in order.
+std::vector<sptr_t> SelectedLines(const Sci& s) {
+  std::vector<sptr_t> r;
+  for (auto& x : Selections(s, false)) {
+    sptr_t la = s(SCI_LINEFROMPOSITION, x.a), lb = s(SCI_LINEFROMPOSITION, x.b);
+    if (lb > la && s(SCI_POSITIONFROMLINE, lb) == x.b) lb--;
+    for (sptr_t l = la; l <= lb; l++) r.push_back(l);
+  }
+  std::sort(r.begin(), r.end());
+  r.erase(std::unique(r.begin(), r.end()), r.end());
+  return r;
+}
+
+// 插入序号: "起始 [步长] [位数] [x|X]" (spaces or commas). The start sets the kind: a decimal number (leading zeros
+// set the width: 001), a hexadecimal one written 0x1F (the 0x is kept, its digits' case too), or letters (a, A,
+// aa: a..z, aa, ab, ...).
+struct SeqSpec {
+  long long start = 1, step = 1;
+  int width = 0, base = 10;  // base 26: letters
+  bool upper = false, prefix = false;
+};
+bool ParseSeq(const wstring& arg, SeqSpec& sp, wstring& why) {
+  wstring t = arg;
+  for (auto& c : t)
+    if (c == L',' || c == L'，' || c == L'\t') c = L' ';
+  std::vector<wstring> p;
+  for (auto& w : Split(Trim(t), L' '))
+    if (!w.empty()) p.push_back(w);
+  why = L"格式: 起始 [步长] [位数] [x]，例如「1」「0 10」「001」「1 1 3」「0x0A」「a」。";
+  if (p.empty() || p.size() > 4) return false;
+  auto num = [](const wstring& w, int base, long long& v) {
+    if (w.empty() || w.size() > 18) return false;
+    wchar_t* end = nullptr;
+    v = wcstoll(w.c_str(), &end, base);
+    return end && !*end;
+  };
+  wstring a = p[0];
+  bool minus = a[0] == L'-';
+  wstring body = minus ? a.substr(1) : a;
+  if (body.size() > 2 && body[0] == L'0' && (body[1] == L'x' || body[1] == L'X')) {
+    if (!num(body.substr(2), 16, sp.start)) return false;
+    sp.base = 16;
+    sp.prefix = true;
+    sp.upper = std::any_of(body.begin() + 2, body.end(), [](wchar_t c) { return c >= L'A' && c <= L'F'; });
+    sp.width = (int)body.size() - 2;
+  } else if (!body.empty() && std::all_of(body.begin(), body.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+    if (!num(body, 10, sp.start)) return false;
+    if (body.size() > 1 && body[0] == L'0') sp.width = (int)body.size();
+  } else if (!minus && body.size() <= 4 &&
+             (std::all_of(body.begin(), body.end(), [](wchar_t c) { return c >= L'a' && c <= L'z'; }) ||
+              std::all_of(body.begin(), body.end(), [](wchar_t c) { return c >= L'A' && c <= L'Z'; }))) {
+    sp.base = 26;
+    sp.upper = body[0] <= L'Z';
+    sp.start = 0;
+    for (wchar_t c : body) sp.start = sp.start * 26 + (towlower(c) - L'a' + 1);
+  } else {
+    return false;
+  }
+  if (minus) sp.start = -sp.start;
+  if (p.size() > 1 && !num(p[1], 10, sp.step)) return false;
+  if (p.size() > 2) {
+    long long w = 0;
+    if (!num(p[2], 10, w) || w < 0 || w > 32) return why = L"位数应为 0 到 32。", false;
+    sp.width = (int)w;
+  }
+  if (p.size() > 3) {
+    if (p[3] != L"x" && p[3] != L"X" && p[3] != L"d") return false;
+    if (sp.base == 26) return why = L"字母序列不能用 x。", false;
+    sp.base = p[3] == L"d" ? 10 : 16;
+    sp.upper = p[3] == L"X";
+  }
+  if (sp.step == 0) return why = L"步长不能为 0。", false;
+  return true;
+}
+// the n-th value (false: below a / outside the range)
+bool SeqText(const SeqSpec& sp, long long i, string& out) {
+  out.clear();
+  unsigned long long as = sp.start < 0 ? 0ull - (unsigned long long)sp.start : (unsigned long long)sp.start;
+  unsigned long long st = sp.step < 0 ? 0ull - (unsigned long long)sp.step : (unsigned long long)sp.step;
+  if (i > 0 && st > ((unsigned long long)LLONG_MAX - as) / (unsigned long long)i) return false;  // (would overflow)
+  long long v = sp.start + sp.step * i;
+  if (sp.base == 26) {
+    if (v < 1) return false;
+    for (; v > 0; v = (v - 1) / 26) out.insert(out.begin(), (char)((sp.upper ? 'A' : 'a') + (v - 1) % 26));
+    return true;
+  }
+  bool neg = v < 0;
+  unsigned long long u = neg ? 0ull - (unsigned long long)v : (unsigned long long)v;
+  char buf[32];
+  snprintf(buf, sizeof buf, sp.base == 16 ? (sp.upper ? "%llX" : "%llx") : "%llu", u);
+  string digits = buf;
+  if ((int)digits.size() < sp.width) digits.insert(0, (size_t)sp.width - digits.size(), '0');
+  out = string(neg ? "-" : "") + (sp.prefix && sp.base == 16 ? "0x" : "") + digits;
+  return true;
+}
+
+bool InsertSequence(const wstring& arg) {
+  SeqSpec sp;
+  wstring why;
+  if (!ParseSeq(arg, sp, why)) return Say(L"refused", why, 1), false;
+  Target t;
+  if (!GetTarget(t, true)) return false;
+  Sci& s = t.g->sci;
+  std::vector<Range> rs;
+  std::vector<sptr_t> pad;  // spaces before the number: a caret in virtual space (rectangular selections)
+  int n = (int)s(SCI_GETSELECTIONS);
+  sptr_t la = s(SCI_LINEFROMPOSITION, s(SCI_GETSELECTIONSTART)), lb = s(SCI_LINEFROMPOSITION, s(SCI_GETSELECTIONEND));
+  if (n == 1 && lb > la) {  // one selection over several lines: at the start of each of them
+    for (sptr_t l : SelectedLines(s)) {
+      sptr_t p = s(SCI_POSITIONFROMLINE, l);
+      rs.push_back({p, p, 0});
+      pad.push_back(0);
+    }
+  } else {
+    rs = Selections(s, false);
+    for (auto& r : rs)
+      pad.push_back(std::min(s(SCI_GETSELECTIONNANCHORVIRTUALSPACE, r.idx), s(SCI_GETSELECTIONNCARETVIRTUALSPACE, r.idx)));
+  }
+  std::vector<string> texts;
+  for (size_t i = 0; i < rs.size(); i++) {
+    string v;
+    if (!SeqText(sp, (long long)i, v))
+      return Say(L"refused", Format(L"序列在第 %zu 项超出范围", i + 1) + (sp.base == 26 ? L" (字母序列从 a 开始)。" : L"。"), 1), false;
+    texts.push_back(string((size_t)std::max<sptr_t>(0, pad[i]), ' ') + v);
+  }
+  ReplaceRanges(s, rs, texts, false);
+  string first, last;
+  SeqText(sp, 0, first);
+  SeqText(sp, (long long)rs.size() - 1, last);
+  Say(Format(L"sequence n=%zu", rs.size()),
+      rs.size() > 1 ? Format(L"已插入 %zu 个序号 (", rs.size()) + Widen(first) + L" … " + Widen(last) + L")。"
+                    : L"已插入序号 " + Widen(first) + L"。提示: 先用多个光标、矩形选择 (Alt+拖动) 或选择多行。");
+  return true;
+}
+
+// 按字符对齐: the first occurrence of `sep` in each selected line is moved to the same column (spaces before it;
+// tabs and East Asian wide characters counted as they are shown). Lines without it are left alone.
+bool AlignBy(const wstring& arg) {
+  wstring sepW = Trim(arg);
+  if (sepW.empty()) return Say(L"refused", L"请输入要对齐的字符，例如 = 或 : 或 //。", 1), false;
+  Target t;
+  if (!GetTarget(t, true)) return false;
+  Sci& s = t.g->sci;
+  std::vector<sptr_t> lines = SelectedLines(s);
+  if (lines.size() < 2) return Say(L"refused", L"请先选择要对齐的多行 (或在多行放置光标)。", 1), false;
+  string sep = Narrow(sepW);
+  int tab = std::max(1, (int)s(SCI_GETTABWIDTH));
+  struct Row {
+    sptr_t line, from, to;  // bytes in the line: the white space before the separator [from, to)
+    size_t width;           // columns before it, that white space left out
+    size_t col;             // the separator's column now
+  };
+  std::vector<Row> ls;
+  size_t target = 0, missing = 0;
+  bool spaced = false;
+  for (sptr_t l : lines) {
+    string text = s.LineText(l);
+    size_t p = text.find(sep);
+    if (p == string::npos) {
+      missing++;
+      continue;
+    }
+    size_t indent = 0;
+    while (indent < p && (text[indent] == ' ' || text[indent] == '\t')) indent++;
+    size_t e = p;
+    while (e > indent && (text[e - 1] == ' ' || text[e - 1] == '\t')) e--;
+    if (e < p) spaced = true;
+    size_t w = 0;
+    for (size_t i = 0; i < e;) {
+      if (text[i] == '\t') {
+        w = (w / tab + 1) * tab;
+        i++;
+        continue;
+      }
+      unsigned char c = (unsigned char)text[i];
+      int len = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+      uint32_t cp = c < 0x80 ? c : c >= 0xF0 ? c & 7 : c >= 0xE0 ? c & 15 : c & 31;
+      for (int k = 1; k < len; k++) cp = i + k < e ? (cp << 6) | ((unsigned char)text[i + k] & 0x3F) : 0xFFFD;
+      w += c < 0x80 ? 1 : (size_t)mdedit::CharCols(cp);
+      i += len;
+    }
+    size_t col = w;
+    for (size_t i = e; i < p; i++) col = text[i] == '\t' ? (col / tab + 1) * tab : col + 1;
+    ls.push_back({l, (sptr_t)e, (sptr_t)p, w, col});
+    target = std::max(target, w);
+  }
+  wstring shown = L"「" + sepW + L"」";
+  if (ls.size() < 2)
+    return Say(L"refused", ls.empty() ? L"选定的行中没有" + shown + L"。" : L"选定的行中只有一行含有" + shown + L"，无需对齐。", 1), false;
+  // One space more when a line had white space before its separator, unless they all line up right after the
+  // longest text already (aligning again then changes nothing: padding given to lines that had none, or to lines
+  // with only indentation before the separator, would otherwise count as such white space the next time).
+  bool atLongest = std::all_of(ls.begin(), ls.end(), [&](const Row& x) { return x.col == target; });
+  if (spaced && !atLongest) target++;
+  // the white space before each separator becomes the padding (bottom up: positions above stay valid)
+  size_t changed = 0;
+  s(SCI_BEGINUNDOACTION);
+  for (size_t i = ls.size(); i-- > 0;) {
+    const Row& x = ls[i];
+    if (x.col == target) continue;  // (in its column already, with spaces or a tab)
+    string padding(target - x.width, ' ');
+    sptr_t ls0 = s(SCI_POSITIONFROMLINE, x.line);
+    s(SCI_SETTARGETRANGE, ls0 + x.from, ls0 + x.to);
+    s(SCI_REPLACETARGET, padding.size(), (sptr_t)padding.data());
+    changed++;
+  }
+  s(SCI_ENDUNDOACTION);
+  if (changed) s(SCI_SETSEL, s(SCI_POSITIONFROMLINE, lines.front()), s(SCI_GETLINEENDPOSITION, lines.back()));
+  wstring skipped = missing ? Format(L"；%zu 行不含", missing) + shown + L"，未改动" : L"";
+  if (!changed) return Say(L"nochange", L"已经按" + shown + L"对齐" + skipped + L"。"), true;
+  Say(Format(L"aligned=%zu missing=%zu", changed, missing), L"已按" + shown + Format(L"对齐 %zu 行", changed) + skipped + L"。");
+  return true;
+}
+
+wstring s_seqArg = L"1", s_alignArg = L"=";
+// asked in the quick input; the value given is recorded in a keyboard macro
+void AskThen(const wchar_t* id, const wstring& prompt, wstring& last, bool (*run)(const wstring&)) {
+  Target t;
+  if (!GetTarget(t, true)) return;
+  wstring cmd = id;
+  g_wb->quick->OpenInput(prompt, last, [cmd, &last, run](const wstring& v) {
+    last = v;
+    if (run(v)) macro::RecordCmd(cmd, v);
+  });
+}
 }  // namespace
 
 // ================================================================ public
@@ -1317,6 +1547,14 @@ void RegisterCommands() {
     string now = NowText(true);
     RunInsert([&] { return now; }, L"日期时间");
   }, textLike);
+  cmds::Add(L"text.insertSequence", L"文本: 插入序号 (每个光标 / 每个选定行)...", L"", [] {
+    AskThen(L"text.insertSequence", L"插入序号: 起始 [步长] [位数] [x]  (如 1、0 10、001、1 1 3、0x0A、a)", s_seqArg, InsertSequence);
+  }, textLike);
+  cmds::Add(L"text.alignBy", L"文本: 按字符对齐选定行 (如 = : , //)...", L"", [] {
+    AskThen(L"text.alignBy", L"按字符对齐: 每行第一次出现的这个字符或字符串对齐到同一列", s_alignArg, AlignBy);
+  }, textLike);
+  macro::RegisterArgCommand(L"text.insertSequence", InsertSequence);
+  macro::RegisterArgCommand(L"text.alignBy", AlignBy);
 }
 
 HMENU BuildMenu(int first, bool readOnly, bool hasSel, std::vector<wstring>& ids) {
@@ -1344,6 +1582,9 @@ HMENU BuildMenu(int first, bool readOnly, bool hasSel, std::vector<wstring>& ids
       {nullptr, nullptr, false, false},
       {L"text.insertUuid", L"插入 UUID", false, true},
       {L"text.insertDateTime", L"插入当前日期时间", false, true},
+      {nullptr, nullptr, false, false},
+      {L"text.insertSequence", L"插入序号...", false, true},
+      {L"text.alignBy", L"按字符对齐...", false, true},
   };
   HMENU m = CreatePopupMenu();
   for (auto& it : items) {
@@ -1453,7 +1694,14 @@ wstring Remote(const wstring& arg) {
     if (op == L"undo") return s(SCI_UNDO), L"ok";
     if (op == L"redo") return s(SCI_REDO), L"ok";
   }
-  if (op.empty()) return L"error: text <name> | state | cancel | items | menu | select | addsel | rect | sels | view | dump | undo | redo | readonly 0|1";
+  if (op == L"seq" || op == L"align") {  // seq <arg> / align <arg>: 插入序号 / 按字符对齐 as accepted in the prompt
+    g_last = L"(none)";
+    g_msg.clear();
+    bool ok = op == L"seq" ? InsertSequence(rest) : AlignBy(rest);
+    if (ok) macro::RecordCmd(op == L"seq" ? L"text.insertSequence" : L"text.alignBy", rest);
+    return (ok ? L"ok " : L"error: ") + g_last + L" | " + g_msg;
+  }
+  if (op.empty()) return L"error: text <name> | state | cancel | items | menu | select | addsel | rect | sels | view | dump | undo | redo | readonly 0|1 | seq <arg> | align <arg>";
   if (!cmds::Find(L"text." + op)) return L"error: unknown command text." + op;
   g_last = L"(none)";
   g_msg.clear();

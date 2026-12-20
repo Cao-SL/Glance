@@ -37,6 +37,7 @@ class ExplorerView : public Pane {
   wstring Remote(const wstring& op, const wstring& arg);
 
   struct FileOp;
+  struct OpCheck;
   void OpDone(std::shared_ptr<FileOp> op);  // UI thread, when a background operation has finished
 
  protected:
@@ -139,7 +140,10 @@ class ExplorerView : public Pane {
 
   // operations
   void Transfer(std::vector<wstring> items, const wstring& dstDir, bool copy, DWORD clipSeq = 0);
+  void Prepare(std::shared_ptr<FileOp> op);  // Copy / Move: its checks on the disk, then StartOp
+  bool Prepared(FileOp& op);
   void StartOp(std::shared_ptr<FileOp> op);
+  void OpApply(std::shared_ptr<FileOp> op, const OpCheck& c);  // OpDone, once what is on disk was looked at
   bool CanDrop(const std::vector<wstring>& items, const wstring& dir, bool copy) const;
   void DropFiles(std::vector<wstring> files, float x, float y);  // dropped from outside (Windows Explorer)
   wstring FolderAt(float x, float y) const;                     // drop target under a point ("" = none)

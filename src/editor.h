@@ -84,6 +84,9 @@ class EditorGroup : public Pane {
   void ShowDoc(const DocPtr& d, bool focus, bool preview = false);
   // Test hook (remote command "view editor <op> [arg]"): returns "ok", a result, or "error: ...".
   wstring Remote(const wstring& op, const wstring& arg);
+  // 粘贴为 Markdown (htmlmd.h): the clipboard's HTML as Markdown at the caret, one undo step (plain paste without
+  // HTML). Returns "ok …" / "plain" / "error: …".
+  wstring PasteMarkdown();
   // side-by-side diff documents (DiffView)
   bool DiffActive() const;     // the current tab is a side-by-side diff shown in the DiffView
   void DiffNav(int dir);       // next (+1) / previous (-1) change
@@ -111,6 +114,7 @@ class EditorGroup : public Pane {
   int LineCount() const;
   void Find(bool replace);
   void FindNext(int dir);
+  bool MdActive() const;  // the current document is shown in the Markdown preview (find acts on it)
   // autoSave (autosave.h): 0 by hand, 1 after a delay (the text is written as it is: no save-time fixes), 2 on a
   // focus / window change or a close (fixes apply). An auto-save never asks: a problem is reported once.
   bool Save(Doc* d, bool saveAs, int autoSave = 0);

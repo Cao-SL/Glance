@@ -32,6 +32,11 @@ class Pane {
   bool hot_ = false;  // mouse inside
 
   virtual void Paint(Canvas& c) {}
+  // A render target this pane drew with is let go (device lost, DPI change, the offscreen one of WM_PRINTCLIENT):
+  // what is kept for it elsewhere (brushes, bitmaps) should be let go too. (Not called when the pane is destroyed:
+  // a derived pane does that itself, with Target().)
+  virtual void TargetGone(ID2D1RenderTarget* rt) {}
+  ID2D1RenderTarget* Target() const { return rt_.Get(); }
   virtual void Resized() {}
   virtual void MouseMove(float x, float y, unsigned mods) {}
   virtual void MouseDown(float x, float y, int button, unsigned mods, bool dbl) {}  // button: 0 L, 1 R, 2 M

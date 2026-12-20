@@ -87,10 +87,17 @@ Command* Find(const wstring& id) {
   return nullptr;
 }
 
+static void Invoke(Command& c) {
+  if (!onRun) return c.run();
+  onRun(c, true);
+  ScopeExit done{[&] { onRun(c, false); }};
+  c.run();
+}
+
 bool Run(const wstring& id) {
   Command* c = Find(id);
   if (!c || !c->run || (c->when && !c->when())) return false;
-  c->run();
+  Invoke(*c);
   return true;
 }
 
@@ -114,7 +121,7 @@ bool HandleKey(UINT vk, unsigned mods, bool terminalFocus) {
     if (c->strokes.size() == seq.size()) {
       if (c->when && !c->when()) continue;
       s_pending.clear();
-      c->run();
+      Invoke(*c);
       return true;
     }
     prefix = true;

@@ -7,6 +7,7 @@
 
 struct Doc;
 struct Lang;
+class MarkdownView;
 struct OutlineTree;  // the symbol tree of a text (outline.cpp)
 namespace sym {
 struct DocSymbols;
@@ -49,6 +50,10 @@ class OutlineView : public Pane {
   // The active editor, its text, language or caret may have changed. Called very often (every caret move): it only
   // schedules the work, and does nothing while the view is hidden.
   void EditorChanged();
+  // A Markdown preview scrolled (its paint): when it is the active group's view, the outline highlights the heading at
+  // its top. (With a Markdown preview active, the outline shows the previewed document's headings, follows the preview
+  // instead of the caret and scrolls the preview on a click.)
+  void PreviewScrolled(MarkdownView* v);
   void FocusTree();
   void CollapseAll();
   void SetSort(int mode);  // 0 by position, 1 by name, 2 by kind (remembered)
@@ -79,6 +84,7 @@ class OutlineView : public Pane {
   wstring status_;                     // empty-state message when the tree has no rows to show
   // what tree_ was computed from
   std::weak_ptr<Doc> doc_;
+  bool preview_ = false;  // doc_ is shown by the active group's Markdown preview (it follows that, not the caret)
   uint64_t version_ = 0;
   const void* lang_ = nullptr;
   uint64_t gen_ = 0;      // newest computation (results of older ones are dropped)

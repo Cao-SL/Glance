@@ -7,87 +7,12 @@
 #include <set>
 #include <unordered_map>
 
+#include "mermaid_impl.h"
 #include "textio.h"
 
 namespace mermaid {
 
-// ================================================================ the laid-out diagram
-namespace {
-constexpr int kMaxNodes = 2000, kMaxEdges = 5000, kMaxDummies = 60000, kMaxClusters = 500, kMaxDepth = 48;
-constexpr int kMaxActors = 300, kMaxEvents = 6000;
-constexpr float kMaxW = 60000, kMaxH = 250000;  // DIPs
-constexpr size_t kMaxText = 512 * 1024, kMaxLabel = 2000;
-
-enum Shape : uint8_t {
-  S_Rect, S_Round, S_Stadium, S_Sub, S_Cyl, S_Circle, S_DCircle, S_Diamond, S_Hex, S_LeanR, S_LeanL, S_Trap,
-  S_TrapAlt, S_Flag, S_Tab, S_Ellipse
-};
-
-struct Label {
-  ComPtr<IDWriteTextLayout> lay;
-  float w = 0, h = 0;  // the text's size
-  float lw = 0;        // the layout's width (the text is centred in it)
-};
-
-// One thing to draw. Colours: a palette role, or a custom 0xAARRGGBB (alpha != 0).
-struct Item {
-  enum Kind : uint8_t { Shape, Line, Polygon, Text } kind = Shape;
-  uint8_t shape = S_Rect;
-  uint8_t dash = 0;  // 0 solid, 1 dashed, 2 dotted
-  uint8_t fillRole = NodeFill, strokeRole = NodeStroke;
-  bool noFill = false, noStroke = false;
-  uint32_t fill = 0, stroke = 0;
-  float sw = 1;      // stroke width
-  float radius = 0;  // S_Round
-  D2D1_RECT_F r{};
-  std::vector<D2D1_POINT_2F> pts;  // Line: a polyline; Polygon: filled with the stroke colour
-  int label = -1;                  // Text: index into Diagram::labels, centred in r (left-aligned when leftAlign)
-  bool leftAlign = false;
-  D2D1_RECT_F bb{};  // bounds (set when the diagram is complete: Draw skips what is out of view)
-};
-
-struct GNode {
-  wstring id;
-  D2D1_RECT_F r{};
-  int layer = -1, order = -1;
-  uint8_t shape = S_Rect;
-};
-struct GEdge {
-  wstring from, to;
-  std::vector<D2D1_POINT_2F> pts;
-  D2D1_RECT_F label{};
-  bool hasLabel = false, reversed = false;
-  int a = -1, b = -1;  // GNode indices (-1: a subgraph / none)
-};
-struct GCluster {
-  wstring id;
-  D2D1_RECT_F r{};
-  std::vector<int> members;  // GNode indices, nested ones included
-};
-}  // namespace
-
-struct Diagram {
-  int type = 0;  // 0 flowchart, 1 sequence
-  wstring dir;
-  float w = 0, h = 0;
-  std::vector<Label> labels;
-  std::vector<Item> items;
-  std::vector<GNode> nodes;     // flowchart nodes; sequence: participants (top row) and notes
-  std::vector<GEdge> edges;     // flowchart edges; sequence: messages
-  std::vector<GCluster> clusters;  // flowchart subgraphs; sequence: frames
-  std::vector<D2D1_RECT_F> texts;  // every text's box (layout checks)
-  int layers = 0;
-  float k = 1;  // font size / 14: the drawing's unit
-  wstring stats;
-  mutable std::vector<ComPtr<ID2D1Geometry>> geo;  // per item, made on first Draw
-  mutable ID2D1Factory* geoFactory = nullptr;
-};
-
-namespace {
 // ================================================================ text helpers
-struct Fail {
-  wstring msg;
-};
 [[noreturn]] void Throw(int line, const wstring& m) {
   throw Fail{line > 0 ? Format(L"Mermaid 语法错误: 行 %d: ", line) + m : m};
 }
@@ -106,7 +31,7 @@ wstring LowerW(wstring s) {
 }
 bool AsciiAlnum(wchar_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 // s starts with keyword w, then the end or a space (or one of the extra characters)
-bool Kw(std::wstring_view s, std::wstring_view w, const wchar_t* also = L"") {
+bool Kw(std::wstring_view s, std::wstring_view w, const wchar_t* also) {
   if (s.size() < w.size() || s.substr(0, w.size()) != w) return false;
   return s.size() == w.size() || Sp(s[w.size()]) || wcschr(also, s[w.size()]) && s[w.size()];
 }
@@ -279,18 +204,6 @@ bool ParseColor(wstring v, uint32_t& argb) {
   return false;
 }
 
-struct StyleSpec {
-  uint32_t fill = 0, stroke = 0, color = 0;
-  float strokeW = -1;
-  int dash = -1;
-  void Merge(const StyleSpec& o) {
-    if (o.fill) fill = o.fill;
-    if (o.stroke) stroke = o.stroke;
-    if (o.color) color = o.color;
-    if (o.strokeW >= 0) strokeW = o.strokeW;
-    if (o.dash >= 0) dash = o.dash;
-  }
-};
 
 // "fill:#f9f,stroke:#333,stroke-width:4px,color:#fff,stroke-dasharray: 5 5" (unknown keys ignored)
 StyleSpec ParseStyle(const wstring& s) {
@@ -335,55 +248,6 @@ float Luma(uint32_t argb) {
 }
 
 // ================================================================ text measuring
-struct Measurer {
-  IDWriteFactory* dw = nullptr;
-  float fs = 14;
-  wstring family;
-  std::map<std::pair<int, int>, ComPtr<IDWriteTextFormat>> fmts;  // (size * 100, weight)
-  Diagram* d = nullptr;
-  IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT wgt) {
-    auto key = std::make_pair((int)std::lround(size * 100), (int)wgt);
-    auto it = fmts.find(key);
-    if (it != fmts.end()) return it->second.Get();
-    ComPtr<IDWriteTextFormat> f;
-    if (FAILED(dw->CreateTextFormat(family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                    size, L"", &f)))
-      throw Fail{L"Mermaid: 无法创建字体"};
-    f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    fmts[key] = f;
-    return f.Get();
-  }
-  // a label (wrapped at maxW DIPs); returns its index in the diagram, -1 for an empty text
-  int Make(const wstring& text, float maxW, float scale = 1, bool bold = false, Label* out = nullptr) {
-    Label l;
-    if (!text.empty()) {
-      IDWriteTextFormat* f = Fmt(fs * scale, bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
-      if (FAILED(dw->CreateTextLayout(text.c_str(), (UINT32)text.size(), f, std::max(10.f, maxW), 100000.f, &l.lay)) || !l.lay)
-        throw Fail{L"Mermaid: 无法排版文字"};
-      DWRITE_TEXT_METRICS m{};
-      l.lay->GetMetrics(&m);
-      l.w = std::ceil(m.width);
-      l.h = std::ceil(m.height);
-      l.lw = l.w + 2;
-      l.lay->SetMaxWidth(l.lw);
-      if (l.lw < m.layoutWidth) {  // (re-measure: the narrower box must not wrap differently)
-        DWRITE_TEXT_METRICS m2{};
-        l.lay->GetMetrics(&m2);
-        l.h = std::ceil(m2.height);
-      }
-    }
-    if (out) *out = l;
-    if (text.empty()) return -1;
-    d->labels.push_back(std::move(l));
-    return (int)d->labels.size() - 1;
-  }
-  const Label& Get(int i) const {
-    static Label none;
-    return i >= 0 ? d->labels[i] : none;
-  }
-};
 
 // Items
 void AddText(Diagram& d, int label, float cx, float cy) {
@@ -420,7 +284,7 @@ Item& AddShape(Diagram& d, uint8_t shape, D2D1_RECT_F r, uint8_t fillRole, uint8
   d.items.push_back(std::move(it));
   return d.items.back();
 }
-Item& AddLine(Diagram& d, std::vector<D2D1_POINT_2F> pts, uint8_t role, float sw, uint8_t dash = 0) {
+Item& AddLine(Diagram& d, std::vector<D2D1_POINT_2F> pts, uint8_t role, float sw, uint8_t dash) {
   Item it;
   it.kind = Item::Line;
   it.pts = std::move(pts);
@@ -432,7 +296,6 @@ Item& AddLine(Diagram& d, std::vector<D2D1_POINT_2F> pts, uint8_t role, float sw
 }
 
 // Arrow heads at the end of a polyline (which is shortened so its stroke stays behind the head).
-enum Head : uint8_t { H_None, H_Arrow, H_Cross, H_Circle, H_Open };
 float Dist(D2D1_POINT_2F a, D2D1_POINT_2F b) { return std::hypot(b.x - a.x, b.y - a.y); }
 void Shorten(std::vector<D2D1_POINT_2F>& p, float len, bool atStart) {
   if (p.size() < 2 || len <= 0) return;
@@ -484,10 +347,66 @@ void AddHead(Diagram& d, uint8_t head, D2D1_POINT_2F tip, D2D1_POINT_2F dir, flo
     Item& it = AddShape(d, S_Ellipse, {c.x - r, c.y - r, c.x + r, c.y + r}, EdgeLine, EdgeLine, sw);
     it.fill = custom;
     it.stroke = custom;
+  } else if (head >= H_Triangle) {
+    // UML and crow's foot ends; P(a, b): a back along the line, b across it
+    auto P = [&](float a, float b) { return D2D1_POINT_2F{tip.x - dir.x * a + n.x * b, tip.y - dir.y * a + n.y * b}; };
+    auto line = [&](std::vector<D2D1_POINT_2F> pts) { AddLine(d, std::move(pts), role, sw).stroke = custom; };
+    auto ring = [&](float at, float r) {
+      D2D1_POINT_2F c = P(at, 0);
+      Item& it = AddShape(d, S_Ellipse, {c.x - r, c.y - r, c.x + r, c.y + r}, role, role, sw);
+      it.noFill = true;
+      it.stroke = custom;
+    };
+    const float W = 7 * k;
+    switch (head) {
+      case H_Triangle: line({tip, P(13 * k, W), P(13 * k, -W), tip}); break;
+      case H_Diamond: {
+        Item it;
+        it.kind = Item::Polygon;
+        it.strokeRole = role;
+        it.stroke = custom;
+        it.pts = {tip, P(8 * k, 5.5f * k), P(16 * k, 0), P(8 * k, -5.5f * k)};
+        d.items.push_back(std::move(it));
+        break;
+      }
+      case H_DiamondO: line({tip, P(8 * k, 5.5f * k), P(16 * k, 0), P(8 * k, -5.5f * k), tip}); break;
+      case H_Lollipop: ring(5 * k, 5 * k); break;
+      case H_One:
+        line({P(7 * k, -W), P(7 * k, W)});
+        line({P(12 * k, -W), P(12 * k, W)});
+        break;
+      case H_ZeroOne:
+        line({P(7 * k, -W), P(7 * k, W)});
+        line({tip, P(12.5f * k, 0)});
+        ring(17 * k, 4.5f * k);
+        break;
+      case H_OneMany:
+        line({P(0, -W), P(12 * k, 0), P(0, W)});
+        line({P(16 * k, -W), P(16 * k, W)});
+        break;
+      case H_ZeroMany:
+        line({P(0, -W), P(12 * k, 0), P(0, W)});
+        line({tip, P(15.5f * k, 0)});
+        ring(20 * k, 4.5f * k);
+        break;
+      default: break;
+    }
   }
 }
 float HeadLen(uint8_t head, float k) {
-  return head == H_Arrow ? 8 * k : head == H_Circle ? 7.5f * k : head == H_Cross ? 4 * k : head == H_Open ? 0.5f * k : 0;
+  switch (head) {
+    case H_Arrow: return 8 * k;
+    case H_Circle: return 7.5f * k;
+    case H_Cross: return 4 * k;
+    case H_Open: return 0.5f * k;
+    case H_Triangle: return 13 * k;
+    case H_Diamond:
+    case H_DiamondO: return 16 * k;
+    case H_Lollipop: return 10 * k;
+    case H_ZeroOne: return 21.5f * k;
+    case H_ZeroMany: return 24.5f * k;
+    default: return 0;
+  }
 }
 D2D1_POINT_2F Dir(D2D1_POINT_2F a, D2D1_POINT_2F b) {
   float L = Dist(a, b);
@@ -741,48 +660,9 @@ bool NetworkSimplex(int n, std::vector<NsEdge> in, std::vector<int>& rank, int m
   for (int v = 0; v < n; v++) rank[v] -= mn[comp[v]];
   return true;
 }
-}  // namespace
 
 // ================================================================ flowchart: parsing
 namespace {
-struct FNode {
-  wstring id, text;
-  bool labeled = false;
-  uint8_t shape = S_Rect;
-  int cluster = -1;
-  std::vector<wstring> classes;
-  StyleSpec style;
-  bool viaCluster = false;  // only referenced as an edge end: may name a subgraph
-};
-struct FEdge {
-  int a = -1, b = -1;
-  int ca = -1, cb = -1;  // ends that are subgraphs
-  wstring text;
-  uint8_t line = 0;  // 0 solid, 1 dotted, 2 thick, 3 invisible
-  uint8_t head = H_Arrow, tail = H_None;
-  int len = 1;
-  StyleSpec style;
-};
-struct FCluster {
-  wstring id, title;
-  int parent = -1;
-  int depth = 0;
-  bool dead = false;
-  std::vector<wstring> classes;
-  StyleSpec style;
-};
-struct Flow {
-  int dir = 0;  // 0 TB, 1 BT, 2 LR, 3 RL
-  wstring title;
-  std::vector<FNode> nodes;
-  std::unordered_map<wstring, int> byId;
-  std::vector<FEdge> edges;
-  std::vector<FCluster> clusters;
-  std::map<wstring, StyleSpec> classDefs;
-  std::map<wstring, StyleSpec> styles;                  // style <id> ...
-  std::map<wstring, std::vector<wstring>> classAssign;  // class <ids> <name>
-  std::vector<std::pair<std::vector<int>, StyleSpec>> linkStyles;  // (indices; empty = default)
-};
 
 int ParseDir(const wstring& d) {
   wstring u = d;
@@ -1228,10 +1108,6 @@ std::vector<wstring> SplitStatements(const wstring& l) {
   return out;
 }
 
-struct SrcLine {
-  wstring text;
-  int no;
-};
 
 void ParseFlow(Flow& f, const std::vector<SrcLine>& lines, const wstring& header, int headerLine) {
   FlowParser P(f);
@@ -1304,13 +1180,13 @@ void ParseFlow(Flow& f, const std::vector<SrcLine>& lines, const wstring& header
 }  // namespace
 
 // ================================================================ flowchart: layout
-namespace {
 struct LNode {
   int real = -1;  // FNode index; -1: a dummy (a long edge passes this layer)
   int edge = -1;  // dummies: the edge
   bool label = false;
   int layer = 0, cluster = -1;
   float hl = 0, hr = 0, ht = 0, hb = 0;  // half extents (TB space): cross axis left / right, rank axis top / bottom
+  float rk = 0;  // > 0: the half room it needs along the rank axis when more than ht / hb (a state with notes beside it)
   float x = 0, y = 0;
   std::vector<int> up, down;
 };
@@ -1376,6 +1252,28 @@ D2D1_POINT_2F CrossRect(const D2D1_RECT_F& r, D2D1_POINT_2F a, D2D1_POINT_2F b) 
 
 uint32_t TextOn(uint32_t fill) { return Luma(fill) > 0.55f ? 0xFF1F2328 : 0xFFF2F2F2; }
 
+// a polyline passes through r (Liang-Barsky per segment)
+static bool SegmentsHit(const std::vector<D2D1_POINT_2F>& P, const D2D1_RECT_F& r) {
+  for (size_t i = 1; i < P.size(); i++) {
+    float x0 = P[i - 1].x, y0 = P[i - 1].y, dx = P[i].x - x0, dy = P[i].y - y0;
+    float t0 = 0, t1 = 1;
+    bool hit = true;
+    const float p[4] = {-dx, dx, -dy, dy}, q[4] = {x0 - r.left, r.right - x0, y0 - r.top, r.bottom - y0};
+    for (int j = 0; j < 4 && hit; j++) {
+      if (p[j] == 0) {
+        if (q[j] < 0) hit = false;
+      } else {
+        float t = q[j] / p[j];
+        if (p[j] < 0) t0 = std::max(t0, t);
+        else t1 = std::min(t1, t);
+        if (t0 > t1) hit = false;
+      }
+    }
+    if (hit) return true;
+  }
+  return false;
+}
+
 void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
   uint64_t t0 = NowMs();
   const float k = M.fs / 14.f;
@@ -1394,11 +1292,13 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
       if (!alive[c]) {
         FCluster& cl = f.clusters[c];
         cl.dead = true;
+        if (cl.dropEmpty) continue;
         if ((int)f.nodes.size() >= kMaxNodes) throw Fail{Format(L"图太大: 节点超过 %d 个", kMaxNodes)};
         FNode n;
         n.id = cl.id;
         n.text = cl.title;
         n.labeled = true;
+        n.shape = cl.emptyShape;
         n.cluster = cl.parent;
         n.style = cl.style;
         f.nodes.push_back(n);
@@ -1432,6 +1332,11 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     FNode& fn = f.nodes[n];
     NodeGeom& g = geom[n];
     g.shape = fn.shape;
+    if (fn.fw > 0 && fn.fh > 0) {  // drawn by f.drawNode
+      g.w = fn.fw;
+      g.h = fn.fh;
+      continue;
+    }
     Label l;
     g.label = M.Make(fn.labeled ? CleanLabel(fn.text) : fn.id, 200 * k, 1, false, &l);
     float tw = l.w, th = std::max(l.h, M.fs * 1.2f);
@@ -1512,7 +1417,28 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
       int u = rev[i] ? e.b : e.a, v = rev[i] ? e.a : e.b;
       ne.push_back({u, v, 2 * e.len, 1});
     }
-    if (!NetworkSimplex(NN, ne, rank, 3000, NowMs() + 300, &nsIter)) throw Fail{L"Mermaid: 布局失败（分层）"};
+    // state diagrams: a transition into a composite state ranks its source above all the state's members (and one
+    // out of it, its target below them), so it meets the box from outside; dropped if that makes a cycle
+    std::vector<NsEdge> extra;
+    if (f.type == 3)
+      for (size_t i = 0; i < f.edges.size() && extra.size() < 20000; i++) {
+        FEdge& e = f.edges[i];
+        if (skip[i] || e.a == e.b) continue;
+        int u = rev[i] ? e.b : e.a, v = rev[i] ? e.a : e.b;
+        int cu = rev[i] ? e.cb : e.ca, cv = rev[i] ? e.ca : e.cb;
+        auto in = [&](int c, int n) { return std::find(members[c].begin(), members[c].end(), n) != members[c].end(); };
+        if (cv >= 0 && !in(cv, u))
+          for (int m : members[cv]) extra.push_back({u, m, 2 * e.len, 0});
+        if (cu >= 0 && !in(cu, v))
+          for (int m : members[cu]) extra.push_back({m, v, 2 * e.len, 0});
+      }
+    bool ranked = false;
+    if (!extra.empty()) {
+      std::vector<NsEdge> all = ne;
+      all.insert(all.end(), extra.begin(), extra.end());
+      ranked = NetworkSimplex(NN, all, rank, 3000, NowMs() + 300, &nsIter);
+    }
+    if (!ranked && !NetworkSimplex(NN, ne, rank, 3000, NowMs() + 300, &nsIter)) throw Fail{L"Mermaid: 布局失败（分层）"};
   }
 
   // ---- layout nodes: real ones, then a dummy per layer an edge passes (the label's one in the middle)
@@ -1608,6 +1534,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
   const int N = (int)L.size();
   // self loops widen their node on the right (TB space)
   std::vector<float> loopBase(NN, 0);
+  f.loopExt.assign(NN, 0);
   for (int n = 0; n < NN; n++) {
     loopBase[n] = L[n].hr;
     if (selfLoops[n].empty()) continue;
@@ -1619,6 +1546,14 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
       ext = std::max(ext, x);
     }
     L[n].hr += ext;
+    f.loopExt[n] = ext;
+  }
+  // room for notes beside a node (after the self loops: they go beyond them)
+  for (int n = 0; n < NN; n++) {
+    const FNode& fn = f.nodes[n];
+    L[n].hl += fn.crossBefore;
+    L[n].hr += fn.crossAfter;
+    L[n].rk = fn.rankHalf;
   }
 
   // ---- compress empty layers
@@ -1789,7 +1724,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
   auto titleCross = [&](int c) { return lr && ctitleIdx[c] >= 0 ? ctitle[c].h + 6 * k : 0.f; };
   auto gap = [&](int a, int b) {
     bool ra = L[a].real >= 0 || L[a].label, rb = L[b].real >= 0 || L[b].label;
-    if (L[a].real >= 0 && L[b].real >= 0) return (lr ? 28 : 36) * k;
+    if (L[a].real >= 0 && L[b].real >= 0) return (f.nodeSep > 0 ? f.nodeSep : lr ? 28 : 36) * k;
     if (ra && rb) return 18 * k;
     if (ra || rb) return 14 * k;
     return 9 * k;
@@ -1929,7 +1864,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
 
   // ---- rank-axis coordinates (room for subgraph paddings and titles between layers)
   std::vector<float> T(nLayers, 0), cy(nLayers, 0);
-  for (auto& ln : L) T[ln.layer] = std::max(T[ln.layer], ln.ht + ln.hb);
+  for (auto& ln : L) T[ln.layer] = std::max({T[ln.layer], ln.ht + ln.hb, 2 * ln.rk});
   std::vector<float> tH(NC, 0);
   for (int c = 0; c < NC; c++) tH[c] = ctitleIdx[c] >= 0 ? ctitle[c].h + 6 * k : 0;
   std::vector<float> topPad(NC, 0), botPad(NC, 0);
@@ -1944,7 +1879,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
   }
   std::vector<float> exTop(nLayers, 0), exBot(nLayers, 0);
   for (int c : csDeep) exTop[minL[c]] = std::max(exTop[minL[c]], topPad[c]), exBot[maxL[c]] = std::max(exBot[maxL[c]], botPad[c]);
-  const float halfGap = 22 * k;
+  const float halfGap = (f.halfGap > 0 ? f.halfGap : 22) * k;
   {
     // edges that move far across between two layers get more room there (gentler curves)
     std::vector<float> maxDx(nLayers, 0);
@@ -1966,7 +1901,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     std::vector<float> top(NC, 1e9f), bot(NC, -1e9f);
     for (int n = 0; n < NN; n++)
       if (int c = f.nodes[n].cluster; c >= 0)
-        top[c] = std::min(top[c], L[n].y - L[n].ht), bot[c] = std::max(bot[c], L[n].y + L[n].hb);
+        top[c] = std::min(top[c], L[n].y - std::max(L[n].ht, L[n].rk)), bot[c] = std::max(bot[c], L[n].y + std::max(L[n].hb, L[n].rk));
     for (int c : csDeep) {
       float t = top[c] - pad - (f.dir == 0 ? tH[c] : 0), b = bot[c] + pad + (f.dir == 1 ? tH[c] : 0);
       if (lr && b - t < ctitle[c].w + 2 * pad) {
@@ -2007,6 +1942,8 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     std::vector<D2D1_POINT_2F> pts;
     D2D1_POINT_2F labelC{};
     bool hasLabel = false;
+    bool labelMoved = false;  // its label's own layer was inside a subgraph it leaves or enters (see below)
+    D2D1_POINT_2F labelLayer{};  // (then: where the layout put it)
   };
   std::vector<EdgeOut> eout(f.edges.size());
   std::vector<float> outPort(chains.size(), 0), inPort(chains.size(), 0);
@@ -2056,6 +1993,8 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     std::vector<D2D1_POINT_2F> P;
     float ou = outPort[ci], iv = inPort[ci];
     P.push_back({L[u].x + ou, L[u].y + Reach(geom[u], lr, ou)});
+    // (a node with notes beside it: straight out of the room they take along the rank axis, then curve)
+    if (L[u].rk > P.back().y - L[u].y + 1) P.push_back({L[u].x + ou, L[u].y + L[u].rk});
     for (size_t j = 1; j + 1 < ch.nodes.size(); j++) {
       LNode& dn = L[ch.nodes[j]];
       float t = T[dn.layer] / 2;
@@ -2064,6 +2003,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
         P.push_back({dn.x, dn.y + t});
       } else P.push_back({dn.x, dn.y});
     }
+    if (float rv = Reach(geom[v], lr, iv); L[v].rk > rv + 1) P.push_back({L[v].x + iv, L[v].y - L[v].rk});
     P.push_back({L[v].x + iv, L[v].y - Reach(geom[v], lr, iv)});
     std::vector<D2D1_POINT_2F> out;
     for (size_t j = 0; j + 1 < P.size(); j++) {
@@ -2079,12 +2019,14 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     for (auto& p : out) p = tf(p);
     if (rev[ch.edge]) std::reverse(out.begin(), out.end());
     // a subgraph end: stop at its box
+    std::vector<D2D1_RECT_F> cut;  // (the boxes it was cut at)
     if (e.cb >= 0 && live(e.cb)) {
       const D2D1_RECT_F& r = crect[e.cb];
       for (size_t j = 1; j < out.size(); j++)
         if (Inside(r, out[j]) && !Inside(r, out[j - 1])) {
           out[j] = CrossRect(r, out[j - 1], out[j]);
           out.resize(j + 1);
+          cut.push_back(r);
           break;
         }
     }
@@ -2094,14 +2036,37 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
         if (Inside(r, out[j - 1]) && !Inside(r, out[j])) {
           out[j - 1] = CrossRect(r, out[j], out[j - 1]);
           out.erase(out.begin(), out.begin() + (j - 1));
+          cut.push_back(r);
           break;
         }
     }
-    eout[ch.edge].pts = std::move(out);
     if (ch.label >= 0) {
       eout[ch.edge].hasLabel = true;
-      eout[ch.edge].labelC = tf({L[ch.label].x, L[ch.label].y});
+      D2D1_POINT_2F c = tf({L[ch.label].x, L[ch.label].y});
+      // its layer was inside the subgraph, on the part cut away (a line leaving a composite state back up to the
+      // state above it): the label goes on the middle of the line that is drawn instead of floating in the box
+      bool lost = false;
+      for (auto& r : cut) lost = lost || Inside(r, c);
+      if (lost && out.size() >= 2) {
+        eout[ch.edge].labelMoved = true;
+        eout[ch.edge].labelLayer = c;
+        float len = 0;
+        for (size_t j = 1; j < out.size(); j++) len += std::hypot(out[j].x - out[j - 1].x, out[j].y - out[j - 1].y);
+        float at = len / 2;
+        c = out.front();
+        for (size_t j = 1; j < out.size(); j++) {
+          float sl = std::hypot(out[j].x - out[j - 1].x, out[j].y - out[j - 1].y);
+          if (sl >= at && sl > 0) {
+            c = {out[j - 1].x + (out[j].x - out[j - 1].x) * at / sl, out[j - 1].y + (out[j].y - out[j - 1].y) * at / sl};
+            break;
+          }
+          at -= sl;
+          c = out[j];
+        }
+      }
+      eout[ch.edge].labelC = c;
     }
+    eout[ch.edge].pts = std::move(out);
   }
   for (int n = 0; n < NN; n++) {
     for (size_t j = 0; j < selfLoops[n].size(); j++) {
@@ -2121,12 +2086,106 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     }
   }
 
+  // ---- labels moved onto the short line between a subgraph and a node (above): another label there (the line the
+  // other way, mostly) or a node is not covered; beside the line then, on the side that is free
+  for (size_t i = 0; i < eout.size(); i++) {
+    if (!eout[i].labelMoved || edgeLabelIdx[i] < 0 || eout[i].pts.size() < 2) continue;
+    const Label& lb = edgeLabels[i];
+    D2D1_POINT_2F c0 = eout[i].labelC, a = eout[i].pts.front(), b = eout[i].pts.back();
+    bool vert = std::abs(b.y - a.y) >= std::abs(b.x - a.x);
+    auto rectAt = [&](D2D1_POINT_2F c) {
+      return D2D1_RECT_F{c.x - lb.w / 2 - 3 * k, c.y - lb.h / 2 - 1 * k, c.x + lb.w / 2 + 3 * k, c.y + lb.h / 2 + 1 * k};
+    };
+    auto isFree = [&](D2D1_POINT_2F c) {
+      D2D1_RECT_F r = rectAt(c);
+      auto ov = [&](const D2D1_RECT_F& q) { return r.left < q.right && q.left < r.right && r.top < q.bottom && q.top < r.bottom; };
+      for (size_t j = 0; j < eout.size(); j++) {
+        if (j == i || !eout[j].hasLabel || edgeLabelIdx[j] < 0) continue;
+        const Label& o = edgeLabels[j];
+        D2D1_POINT_2F p = eout[j].labelC;
+        if (ov({p.x - o.w / 2 - 3 * k, p.y - o.h / 2 - 1 * k, p.x + o.w / 2 + 3 * k, p.y + o.h / 2 + 1 * k})) return false;
+      }
+      for (int n = 0; n < NN; n++)
+        if (ov(nrect[n])) return false;
+      return true;
+    };
+    if (isFree(c0)) continue;
+    float sx = vert ? lb.w / 2 + 6 * k : 0, sy = vert ? 0 : lb.h / 2 + 6 * k;
+    bool done = false;
+    for (float side : {1.f, -1.f})
+      if (D2D1_POINT_2F c{c0.x + side * sx, c0.y + side * sy}; !done && isFree(c)) {
+        eout[i].labelC = c;
+        done = true;
+      }
+    if (!done) eout[i].labelC = eout[i].labelLayer;  // (no room by the line: where the layout made room for it)
+  }
+
+  // ---- end labels (class diagram multiplicities): beside the line near each end, on the side with fewer overlaps
+  struct EndLabel {
+    int label;
+    D2D1_POINT_2F c;
+    float w, h;
+  };
+  std::vector<EndLabel> endLabels;
+  {
+    auto ov = [](const D2D1_RECT_F& a, const D2D1_RECT_F& b) {
+      return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    };
+    std::vector<D2D1_RECT_F> placed;
+    for (size_t i = 0; i < eout.size(); i++)
+      if (eout[i].hasLabel) {
+        const Label& lb = edgeLabels[i];
+        D2D1_POINT_2F c = eout[i].labelC;
+        placed.push_back({c.x - lb.w / 2, c.y - lb.h / 2, c.x + lb.w / 2, c.y + lb.h / 2});
+      }
+    for (size_t i = 0; i < f.edges.size(); i++) {
+      FEdge& e = f.edges[i];
+      auto& P = eout[i].pts;
+      if (skip[i] || P.size() < 2 || (e.startText.empty() && e.endText.empty())) continue;
+      for (int end = 0; end < 2; end++) {
+        wstring t = CleanLabel(end ? e.endText : e.startText);
+        if (t.empty()) continue;
+        Label lb;
+        int li = M.Make(t, 120 * k, 0.86f, false, &lb);
+        D2D1_POINT_2F tip = end ? P.back() : P.front(), q = tip;
+        for (size_t j = 1; j < P.size(); j++) {  // the line's direction a little way in
+          q = end ? P[P.size() - 1 - j] : P[j];
+          if (Dist(q, tip) >= 14 * k) break;
+        }
+        D2D1_POINT_2F u = Dir(tip, q), nn{-u.y, u.x};
+        float along = std::abs(u.x) * lb.w / 2 + std::abs(u.y) * lb.h / 2;
+        float across = std::abs(nn.x) * lb.w / 2 + std::abs(nn.y) * lb.h / 2;
+        D2D1_POINT_2F best{};
+        int bestScore = INT_MAX;
+        for (float s : {1.f, -1.f}) {
+          D2D1_POINT_2F c{tip.x + u.x * (5 * k + along) + nn.x * s * (8 * k + across),
+                          tip.y + u.y * (5 * k + along) + nn.y * s * (8 * k + across)};
+          D2D1_RECT_F r{c.x - lb.w / 2, c.y - lb.h / 2, c.x + lb.w / 2, c.y + lb.h / 2};
+          int score = 0;
+          for (auto& nr : nrect) score += ov(nr, r) ? 4 : 0;
+          for (auto& pr : placed) score += ov(pr, r) ? 3 : 0;
+          D2D1_RECT_F rr{r.left - 3 * k, r.top - 3 * k, r.right + 3 * k, r.bottom + 3 * k};
+          for (size_t j = 0; j < eout.size(); j++)  // other lines through it (or close by)
+            if (j != i && !skip[j] && SegmentsHit(eout[j].pts, rr)) score += 2;
+          if (score < bestScore) bestScore = score, best = c;
+        }
+        placed.push_back({best.x - lb.w / 2, best.y - lb.h / 2, best.x + lb.w / 2, best.y + lb.h / 2});
+        endLabels.push_back({li, best, lb.w, lb.h});
+      }
+    }
+  }
+
   // ---- bounds, title, offset
   float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
   auto grow = [&](D2D1_RECT_F r) {
     bx0 = std::min(bx0, r.left), by0 = std::min(by0, r.top), bx1 = std::max(bx1, r.right), by1 = std::max(by1, r.bottom);
   };
   for (auto& r : nrect) grow(r);
+  for (int n = 0; n < NN; n++)  // (notes beside a node)
+    if (f.nodes[n].crossBefore > 0 || f.nodes[n].crossAfter > 0) {
+      float rk = std::max({L[n].ht, L[n].hb, L[n].rk});
+      grow(tfRect({L[n].x - L[n].hl, L[n].y - rk, L[n].x + L[n].hr, L[n].y + rk}));
+    }
   for (int c : csDeep) grow(crect[c]);
   for (size_t i = 0; i < eout.size(); i++) {
     for (auto& p : eout[i].pts) grow({p.x, p.y, p.x, p.y});
@@ -2136,6 +2195,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
       grow({c.x - lb.w / 2 - 3 * k, c.y - lb.h / 2 - 2 * k, c.x + lb.w / 2 + 3 * k, c.y + lb.h / 2 + 2 * k});
     }
   }
+  for (auto& el : endLabels) grow({el.c.x - el.w / 2, el.c.y - el.h / 2, el.c.x + el.w / 2, el.c.y + el.h / 2});
   if (bx0 > bx1) bx0 = by0 = bx1 = by1 = 0;
   Label tl;
   wstring title = CleanLabel(f.title);
@@ -2160,7 +2220,7 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     itm.radius = 5 * k;
     itm.fill = cl.style.fill;
     itm.stroke = cl.style.stroke;
-    itm.dash = cl.style.dash > 0 ? 1 : 0;
+    itm.dash = cl.style.dash > 0 || cl.dashed ? 1 : 0;
     GCluster gc;
     gc.id = cl.id;
     gc.r = r;
@@ -2180,7 +2240,8 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     ge.pts = pts;
     ge.reversed = rev[i];
     if (e.line != 3) {
-      float sw = e.style.strokeW >= 0 ? std::max(0.5f, e.style.strokeW * 0.75f) : (e.line == 2 ? 2.8f : 1.3f) * k;
+      float sw = e.style.strokeW >= 0 ? std::max(0.5f, e.style.strokeW * 0.75f)
+                                      : (e.line == 2 ? 2.8f : f.edgeWidth > 0 ? f.edgeWidth : 1.3f) * k;
       uint8_t dash = e.line == 1 || e.style.dash > 0 ? 1 : 0;
       AddEdgeLine(d, pts, e.head, e.tail, k * (e.line == 2 ? 1.15f : 1.f), sw, dash, EdgeLine, e.style.stroke);
     }
@@ -2212,11 +2273,14 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
   for (int n = 0; n < NN; n++) {
     FNode& fn = f.nodes[n];
     D2D1_RECT_F r = mv(nrect[n]);
-    Item& itm = AddShape(d, geom[n].shape, r, NodeFill, NodeStroke, fn.style.strokeW >= 0 ? std::max(0.5f, fn.style.strokeW * 0.75f) : 1.2f * k);
-    itm.radius = 5 * k;
-    itm.fill = fn.style.fill;
-    itm.stroke = fn.style.stroke;
-    itm.dash = fn.style.dash > 0 ? 1 : 0;
+    if (fn.fw > 0 && fn.fh > 0 && f.drawNode) f.drawNode(n, r);
+    else {
+      Item& itm = AddShape(d, geom[n].shape, r, NodeFill, NodeStroke, fn.style.strokeW >= 0 ? std::max(0.5f, fn.style.strokeW * 0.75f) : 1.2f * k);
+      itm.radius = 5 * k;
+      itm.fill = fn.style.fill;
+      itm.stroke = fn.style.stroke;
+      itm.dash = fn.style.dash > 0 ? 1 : 0;
+    }
     if (geom[n].label >= 0) {
       float cxn = (r.left + r.right) / 2, cyn = (r.top + r.bottom) / 2;
       if (geom[n].shape == S_Cyl) cyn += std::clamp(geom[n].w / 2 * 0.15f, 3.f, 10.f) / 2;
@@ -2244,10 +2308,15 @@ void LayoutFlow(Flow& f, Measurer& M, Diagram& d) {
     AddText(d, edgeLabelIdx[i], c.x, c.y);
     d.items.back().fillRole = EdgeText;
   }
+  for (auto& el : endLabels) {
+    D2D1_POINT_2F c = mvp(el.c);
+    AddText(d, el.label, c.x, c.y);
+    d.items.back().fillRole = EdgeText;
+  }
+  d.type = f.type;
   d.stats = Format(L"layers %d, crossings %lld, sweeps %d, rank iters %d, x iters %d%s, %llu ms", nLayers, best, it,
                    nsIter, xIter, solved ? L"" : L" (packed)", NowMs() - t0);
 }
-}  // namespace
 
 // ================================================================ sequence diagrams
 namespace {
@@ -3028,6 +3097,28 @@ std::shared_ptr<Diagram> Build(const std::string& utf8, float fontSize, IDWriteF
       ParseSeq(q, rest);
       if (q.title.empty()) q.title = fmTitle;
       LayoutSeq(q, M, *d);
+    } else if (lt == L"classdiagram" || lt == L"classdiagram-v2" || lt == L"statediagram" || lt == L"statediagram-v2" ||
+               lt == L"erdiagram" || lt == L"pie" || lt == L"gantt") {
+      Source src;
+      src.header = header;
+      src.headerLine = body[0].no;
+      src.lines = StripAcc(rest);
+      src.title = fmTitle;
+      if (lt[0] == 'c') BuildClass(src, M, *d);
+      else if (lt[0] == 's') BuildState(src, M, *d);
+      else if (lt[0] == 'e') BuildEr(src, M, *d);
+      else if (lt[0] == 'p') BuildPie(src, M, *d);
+      else BuildGantt(src, M, *d);
+    } else if (lt == L"mindmap" || lt == L"timeline" || lt == L"journey" || lt == L"gitgraph" || lt == L"gitgraph:") {
+      Source src;
+      src.header = header;
+      src.headerLine = body[0].no;
+      src.lines = StripAcc(rest);
+      src.title = fmTitle;
+      if (lt[0] == 'm') BuildMindmap(src, M, *d);
+      else if (lt[0] == 't') BuildTimeline(src, M, *d);
+      else if (lt[0] == 'j') BuildJourney(src, M, *d);
+      else BuildGit(src, M, *d);
     } else {
       wstring shown = type.size() > 40 ? type.substr(0, 40) + L"…" : type;
       return setErr(L"不支持的 Mermaid 图类型: " + shown), nullptr;
@@ -3091,6 +3182,28 @@ Palette ThemePalette(const Theme& t) {
   c[ActStroke] = Mix(bg, fg, 0.5f);
   c[NumFill] = Hex(dk ? 0x5E86CC : 0x4A6FB5);
   c[NumText] = Hex(0xFFFFFF);
+  c[Bg] = Hex(bg);
+  c[Grid] = Mix(bg, fg, dk ? 0.16f : 0.13f);
+  // categorical slots (validated order for adjacent pairs; the dark steps are the same hues for a dark surface)
+  static const uint32_t seriesL[12] = {0x257DE0, 0xF47230, 0x00B894, 0xF2A600, 0xEE7FAC, 0x008A17,
+                                       0x6A4CE2, 0xEC4647, 0xA0662C, 0x5FB0E8, 0x8A8A8A, 0x9A9A1E};
+  static const uint32_t seriesD[12] = {0x338CED, 0xE76624, 0x00A888, 0xD28E05, 0xE24D8B, 0x0AAC23,
+                                       0x9887EF, 0xEB6263, 0xC0844A, 0x4AA3DF, 0x9A9A9A, 0xB5B52A};
+  for (int i = 0; i < 12; i++) c[Series0 + i] = Hex(dk ? seriesD[i] : seriesL[i]);
+  for (int i = 0; i < 12; i++) c[Tint0 + i] = Mix(bg, dk ? seriesD[i] : seriesL[i], dk ? 0.36f : 0.2f);
+  c[SeriesText] = Hex(fg);
+  c[TaskFill] = Hex(dk ? 0x1F5FB0 : 0x9DC8F7);
+  c[TaskStroke] = Hex(dk ? 0x519CED : 0x2370CD);
+  c[TaskText] = Hex(dk ? 0xF2F2F2 : 0x10253F);
+  c[DoneFill] = Hex(dk ? 0x464B52 : 0xDADDE1);
+  c[DoneStroke] = Hex(dk ? 0x7D848C : 0x9AA1A9);
+  c[ActiveFill] = Hex(dk ? 0x193A63 : 0xDCEBFD);
+  c[ActiveStroke] = Hex(dk ? 0x519CED : 0x2370CD);
+  c[CritFill] = Hex(dk ? 0x7A2A2D : 0xF8B4B4);
+  c[CritStroke] = Hex(dk ? 0xEB6263 : 0xD33A3A);
+  c[SectionFill0] = Mix(bg, fg, dk ? 0.05f : 0.035f);
+  c[SectionFill1] = Hex(bg);
+  c[Today] = Hex(dk ? 0xF06A6A : 0xE5484D);
   return p;
 }
 
@@ -3131,25 +3244,58 @@ ComPtr<ID2D1Geometry> PathOf(ID2D1Factory* f, const std::vector<D2D1_POINT_2F>& 
   return g;
 }
 
-ComPtr<ID2D1Geometry> ShapeGeometry(ID2D1Factory* f, const Item& it, float k) {
+}  // namespace
+
+std::vector<D2D1_POINT_2F> ShapeOutline(const Item& it, float k) {
   const D2D1_RECT_F& r = it.r;
   float l = r.left, t = r.top, rr = r.right, b = r.bottom, w = rr - l, h = b - t, cx = (l + rr) / 2, cy = (t + b) / 2;
   float sk = std::min(h * 0.3f, w * 0.25f);
   switch (it.shape) {
-    case S_Diamond: return PathOf(f, {{cx, t}, {rr, cy}, {cx, b}, {l, cy}}, true);
+    case S_Diamond: return {{cx, t}, {rr, cy}, {cx, b}, {l, cy}};
     case S_Hex: {
       float ind = std::min(h / 4, w / 4);
-      return PathOf(f, {{l + ind, t}, {rr - ind, t}, {rr, cy}, {rr - ind, b}, {l + ind, b}, {l, cy}}, true);
+      return {{l + ind, t}, {rr - ind, t}, {rr, cy}, {rr - ind, b}, {l + ind, b}, {l, cy}};
     }
-    case S_LeanR: return PathOf(f, {{l + sk, t}, {rr, t}, {rr - sk, b}, {l, b}}, true);
-    case S_LeanL: return PathOf(f, {{l, t}, {rr - sk, t}, {rr, b}, {l + sk, b}}, true);
-    case S_Trap: return PathOf(f, {{l + sk, t}, {rr - sk, t}, {rr, b}, {l, b}}, true);
-    case S_TrapAlt: return PathOf(f, {{l, t}, {rr, t}, {rr - sk, b}, {l + sk, b}}, true);
-    case S_Flag: return PathOf(f, {{l, t}, {rr, t}, {rr, b}, {l, b}, {l + std::min(h * 0.3f, w * 0.2f), cy}}, true);
+    case S_LeanR: return {{l + sk, t}, {rr, t}, {rr - sk, b}, {l, b}};
+    case S_LeanL: return {{l, t}, {rr - sk, t}, {rr, b}, {l + sk, b}};
+    case S_Trap: return {{l + sk, t}, {rr - sk, t}, {rr, b}, {l, b}};
+    case S_TrapAlt: return {{l, t}, {rr, t}, {rr - sk, b}, {l + sk, b}};
+    case S_Flag: return {{l, t}, {rr, t}, {rr, b}, {l, b}, {l + std::min(h * 0.3f, w * 0.2f), cy}};
     case S_Tab: {
       float c = std::min(h * 0.35f, 7 * k);
-      return PathOf(f, {{l, t}, {rr, t}, {rr, b - c}, {rr - c, b}, {l, b}}, true);
+      return {{l, t}, {rr, t}, {rr, b - c}, {rr - c, b}, {l, b}};
     }
+    case S_Bang:    // an explosion: spikes around an ellipse
+    case S_Cloud: {  // round bumps around an ellipse
+      std::vector<D2D1_POINT_2F> p;
+      float rx = w / 2, ry = h / 2;
+      if (it.shape == S_Bang) {
+        int n = std::clamp((int)std::lround((w + h) / (16 * k)), 10, 28);
+        for (int i = 0; i < 2 * n; i++) {
+          double a = 3.14159265358979 * i / n;
+          float m = i % 2 ? 0.78f : 1.f;
+          p.push_back({cx + rx * m * (float)std::cos(a), cy + ry * m * (float)std::sin(a)});
+        }
+      } else {
+        int n = std::clamp((int)std::lround((w + h) / (22 * k)), 7, 24), steps = 10;
+        for (int i = 0; i < n; i++)
+          for (int s = 0; s < steps; s++) {
+            double u = (double)s / steps, a = 2 * 3.14159265358979 * (i + u) / n;
+            float m = 0.86f + 0.14f * (float)std::sin(3.14159265358979 * u);
+            p.push_back({cx + rx * m * (float)std::cos(a), cy + ry * m * (float)std::sin(a)});
+          }
+      }
+      return p;
+    }
+    default: return {};
+  }
+}
+
+namespace {
+ComPtr<ID2D1Geometry> ShapeGeometry(ID2D1Factory* f, const Item& it, float k) {
+  const D2D1_RECT_F& r = it.r;
+  float l = r.left, t = r.top, rr = r.right, b = r.bottom, w = rr - l, h = b - t;
+  switch (it.shape) {
     case S_Cyl: {
       float ry = std::clamp(w / 2 * 0.15f, 3.f, 10.f), rx = w / 2;
       ComPtr<ID2D1PathGeometry> g;
@@ -3169,7 +3315,10 @@ ComPtr<ID2D1Geometry> ShapeGeometry(ID2D1Factory* f, const Item& it, float k) {
       s->Close();
       return g;
     }
-    default: return nullptr;
+    default: {
+      std::vector<D2D1_POINT_2F> p = ShapeOutline(it, k);
+      return p.size() >= 3 ? PathOf(f, p, true) : nullptr;
+    }
   }
 }
 }  // namespace
@@ -3302,11 +3451,15 @@ bool Overlap(const D2D1_RECT_F& a, const D2D1_RECT_F& b, float tol) {
   return a.left + tol < b.right && b.left + tol < a.right && a.top + tol < b.bottom && b.top + tol < a.bottom;
 }
 D2D1_RECT_F Shrink(D2D1_RECT_F r, float m) { return {r.left + m, r.top + m, r.right - m, r.bottom - m}; }
+const wchar_t* TypeName(int t) {
+  static const wchar_t* names[] = {L"flowchart", L"sequence", L"class", L"state", L"er", L"pie", L"gantt", L"mindmap", L"timeline", L"journey", L"gitgraph"};
+  return t >= 0 && t < 11 ? names[t] : L"?";
+}
 }  // namespace
 
 std::wstring Dump(const Diagram& d) {
   wstring o = Format(L"%s %s size %.1f %.1f layers %d nodes %d edges %d clusters %d\nstats %s\n",
-                     d.type == 0 ? L"flowchart" : L"sequence", d.dir.empty() ? L"-" : d.dir.c_str(), d.w, d.h, d.layers,
+                     TypeName(d.type), d.dir.empty() ? L"-" : d.dir.c_str(), d.w, d.h, d.layers,
                      (int)d.nodes.size(), (int)d.edges.size(), (int)d.clusters.size(), d.stats.c_str());
   for (auto& n : d.nodes) o += Format(L"node %s %s layer %d order %d\n", n.id.c_str(), RectStr(n.r).c_str(), n.layer, n.order);
   for (auto& c : d.clusters) o += Format(L"cluster %s %s members %d\n", c.id.c_str(), RectStr(c.r).c_str(), (int)c.members.size());
@@ -3333,7 +3486,7 @@ std::wstring Check(const Diagram& d) {
   for (size_t a = 0; a < d.texts.size(); a++)
     for (size_t b = a + 1; b < d.texts.size(); b++)
       if (Overlap(d.texts[a], d.texts[b], 1.f)) add(Format(L"texts overlap: #%d / #%d at %s", (int)a, (int)b, RectStr(d.texts[a]).c_str()));
-  if (d.type == 0) {
+  if (d.type == 0 || d.type == 2 || d.type == 3 || d.type == 4) {  // (the layered layout)
     for (auto& e : d.edges) {
       for (size_t n = 0; n < N; n++) {
         if ((int)n == e.a || (int)n == e.b) continue;
@@ -3554,6 +3707,10 @@ void Block::Paint(Canvas& c, float x, float y, float w) const {
 }
 
 bool Block::Stale() const { return e_ && e_->done && pendingAtLayout_; }
+bool Block::Drawn() const { return e_ && e_->done && e_->d && !pendingAtLayout_; }
+bool Block::Pending() const { return e_ && (!e_->done || pendingAtLayout_); }
+std::shared_ptr<Diagram> Block::Shown() const { return Drawn() ? e_->d : nullptr; }
+std::wstring Block::Error() const { return e_ && e_->done && !pendingAtLayout_ && !e_->d ? e_->err : L""; }
 
 std::wstring Block::Describe() const {
   if (!e_) return L"none";
@@ -3564,9 +3721,7 @@ std::wstring Block::Describe() const {
 }
 
 // ================================================================ remote op (tests)
-namespace {
-// The text of a file: a Markdown file's first mermaid fence, or the whole file.
-bool SourceOf(const wstring& path, std::string& out, wstring& err) {
+bool SourceText(const wstring& path, std::string& out, wstring& err) {
   std::string all;
   if (!ReadAll(path, all, 8 * 1024 * 1024)) return err = L"error: cannot read " + path, false;
   wstring ext = PathExt(path);
@@ -3605,6 +3760,8 @@ bool SourceOf(const wstring& path, std::string& out, wstring& err) {
   return err = L"error: no mermaid fence in " + path, false;
 }
 
+namespace {
+
 std::string Mutate(const std::string& s0, std::mt19937& rng) {
   static const char* pieces[] = {"-->", "---", "-.->", "==>", "--", "|", "[", "]", "(", ")", "{", "}", "((", "))", "[[",
                                  "]]", "[(", ")]", ">", "<", "\"", "'", ";", ":", "&", "\n", " ", "\n  ", "subgraph ",
@@ -3612,7 +3769,20 @@ std::string Mutate(const std::string& s0, std::mt19937& rng) {
                                  "-->>", "-x", "-)", "+", "-", "Note over ", "loop ", "alt ", "else ", "opt ", "par ",
                                  "and ", "activate ", "deactivate ", "participant ", "actor ", " as ", "autonumber",
                                  "<br>", "#quot;", "&amp;", "&#", "\xE4\xB8\xAD\xE6\x96\x87", "\t", "@{", "}", "~~~",
-                                 "\xF0\x9F\x98\x80", "rect rgb(1,2,3)", "box ", "direction LR", "graph BT\n", "\r"};
+                                 "\xF0\x9F\x98\x80", "rect rgb(1,2,3)", "box ", "direction LR", "graph BT\n", "\r",
+                                 // class / state / ER / pie / gantt
+                                 "<|--", "*--", "o--", "..>", "..|>", "--()", "<<interface>>", "~T~", "\"1\"",
+                                 "\"0..*\"", "$", "()", "namespace ", "note for ", "[*]", "state ", "<<choice>>",
+                                 "<<fork>>", "\nend note\n", "note right of ", "||--o{", "}|..|{", "|o--o|", " PK",
+                                 " FK", "showData", "title ", ": 42", ": 1e300", ": -5", "dateFormat YYYY-MM-DD\n",
+                                 "section ", "after ", "crit, ", "done, ", "milestone, ", "2024-01-01", "3d", "100000d",
+                                 "excludes weekends\n", "until ", "axisFormat %H:%M\n",
+                                 // mindmap / timeline / journey / gitGraph
+                                 "\n    ", "\n        ", "))", "((", "{{", "}}", ")(", "::icon(fa fa-x)", ":::urgent", "\n: ",
+                                 " : ", "section ", "title ", ": 5: ", ": 0", ": 9", ": Me, You", "commit", "commit id: \"a\"",
+                                 " tag: \"v1\"", " type: HIGHLIGHT", " type: REVERSE", "branch ", "checkout ", "switch ",
+                                 "merge ", "cherry-pick id: \"a\"", " order: 3", "gitGraph TB:\n", "gitGraph BT:\n",
+                                 "main", "develop", "timeline\n", "journey\n", "mindmap\n"};
   std::string s = s0;
   int ops = 1 + (int)(rng() % 6);
   for (int o = 0; o < ops; o++) {
@@ -3681,7 +3851,7 @@ std::wstring Remote(const std::wstring& arg) {
     }
     std::string src;
     wstring err;
-    if (!SourceOf(rest, src, err)) return err;
+    if (!SourceText(rest, src, err)) return err;
     const float fs = 14.5f;
     if (cmd == L"dump" || cmd == L"check" || cmd == L"time") {
       uint64_t t0 = NowMs();
@@ -3736,6 +3906,7 @@ std::wstring Remote(const std::wstring& arg) {
     if (!checkSample.empty()) o += L"; first: " + checkSample;
     return o;
   }
-  return L"error: mermaid dump|check|time <file> | fuzz <file> [iterations] [seed] | blocks";
+  if (cmd == L"export" || cmd == L"copyimage" || cmd == L"testclip" || cmd == L"clip") return ExportRemote(cmd, rest);
+  return L"error: mermaid dump|check|time <file> | fuzz <file> [iterations] [seed] | blocks | export <file> <out.png|.svg> [scale] [dark] | copyimage <file> [scale] [dark] | testclip 1|0 | clip";
 }
 }  // namespace mermaid

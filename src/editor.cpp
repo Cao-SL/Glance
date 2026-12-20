@@ -8,8 +8,10 @@
 #include "stickyscroll.h"
 #include "droptarget.h"
 #include "hexview.h"
+#include "htmlmd.h"
 #include "localhistory.h"
 #include "logview.h"
+#include "macro.h"
 #include "netio.h"
 
 #include <ILoader.h>
@@ -29,6 +31,7 @@
 #include "languages.h"
 #include "linediff.h"
 #include "markdown.h"
+#include "mdedit.h"
 #include "mermaid.h"
 #include "proc.h"
 #include "quickpick.h"
@@ -251,6 +254,7 @@ bool EditorGroup::CreateGroup(HWND parent) {
   huge->onFocus = [this] { g_wb->SetActiveGroup(this); };
   md = std::make_unique<MarkdownView>();
   md->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  md->onFocus = [this] { g_wb->SetActiveGroup(this); };  // (a side preview: the outline follows it)
   img = std::make_unique<ImageView>();
   img->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   img->onState = [this] {
@@ -281,6 +285,7 @@ bool EditorGroup::CreateGroup(HWND parent) {
     sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
     huge->SetHighlight({});
     diff->FindClose();
+    md->FindClose();
     FocusEditor();
   };
   find->onLayout = [this] { LayoutContent(); };
@@ -288,7 +293,19 @@ bool EditorGroup::CreateGroup(HWND parent) {
   diff->onFindCount = [this](int cur, int total, bool capped) {
     if (find->IsOpen()) find->SetCount(cur, total, capped);
   };
-  wrap_ = settings::GetBool(L"editor", L"wordWrap", false);
+  // find in the Markdown preview (find only)
+  md->findBar = find.get();
+  md->onFindCount = [this](int cur, int total, bool capped) {
+    if (find->IsOpen()) find->SetCount(cur, total, capped);
+  };
+  md->onOpenFind = [this](const wstring& seed) {
+    if (!MdActive()) return;
+    g_wb->SetActiveGroup(this);
+    find->SetCanReplace(false);
+    find->Open(false, seed);
+    LayoutContent();
+  };
+  wrap_ =settings::GetBool(L"editor", L"wordWrap", false);
   SetWrap(wrap_);
   return true;
 }
@@ -543,6 +560,7 @@ void EditorGroup::Attach(Doc* d) {
     RestoreState(d);
   }
   bool sameDiff = showDiff && diff->Current() == d && diff->Visible();  // still shown: the find bar stays open
+  bool sameMd = showMd && md->FindActive() && md->Current() == d && md->Visible();
   if (showDiff) diff->SetDoc(g_wb->Share(d));  // also re-diffs a doc whose texts changed (diffVersion)
   ShowWindow(sci.hwnd, showSci ? SW_SHOWNA : SW_HIDE);
   huge->Show(showHuge);
@@ -552,8 +570,8 @@ void EditorGroup::Attach(Doc* d) {
   diff->Show(showDiff);
   table->Show(showCsv);
   if (!showCsv) table->SetDoc(nullptr);
-  if (find->IsOpen() && !(showSci || showHuge || sameDiff)) find->Close();
-  if (!showDiff) find->SetCanReplace(true);
+  if (find->IsOpen() && ((md->FindActive() && !sameMd) || !(showSci || showHuge || sameDiff || sameMd))) find->Close();
+  if (!showDiff && !sameMd) find->SetCanReplace(true);
   LayoutContent();
   if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
@@ -568,7 +586,138 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   if (op.rfind(L"crumb", 0) == 0) return crumbs->Remote(op, arg);
   if (op.rfind(L"sticky", 0) == 0) return sticky->Remote(op, arg);
   if (op.rfind(L"hex.", 0) == 0) return hex->Visible() ? hex->Remote(op.substr(4), arg) : L"error: no hex view shown";
-  return L"error: unknown editor op " + op;
+  if (op == L"testhtml") {  // testhtml <file>|off: a CF_HTML (or plain HTML) file as the clipboard's HTML for pastemd
+    if (Trim(arg).empty() || Trim(arg) == L"off") return htmlmd::SetTestHtml(false), L"ok off";
+    string payload;
+    if (!ReadAll(Trim(arg), payload)) return L"error: cannot read " + Trim(arg);
+    htmlmd::SetTestHtml(true, payload);
+    return Format(L"ok %u bytes", (unsigned)payload.size());
+  }
+  if (op == L"pastemd") return htmlmd::TestMode() ? PasteMarkdown() : L"error: testhtml first (the real clipboard is not read)";
+  if (op == L"md") return mdedit::Remote(*this, arg);
+  return L"error: unknown editor op " + op + L" (diff.*|conflict.*|blame.*|git.*|diag*|crumb*|sticky*|hex.*|testhtml file|off|pastemd|md <op>)";
+}
+
+wstring EditorGroup::PasteMarkdown() {
+  Doc* d = Current();
+  if (!d || d->kind != DocKind::Text || !IsWindowVisible(sci.hwnd)) return L"error: no text editor";
+  if (sci(SCI_GETREADONLY)) return L"error: read-only";
+  // inside a fenced code block Markdown would end the block early: an ordinary paste there
+  bool inCode = false;
+  {
+    sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETSELECTIONSTART));
+    const char* text = (const char*)sci(SCI_GETCHARACTERPOINTER);
+    sptr_t end = sci(SCI_POSITIONFROMLINE, line);
+    char fc = 0;  // the open fence's character and length
+    size_t flen = 0;
+    for (sptr_t p = 0; text && p < end;) {
+      sptr_t e = p;
+      while (e < end && text[e] != '\n' && text[e] != '\r') e++;
+      sptr_t k = p;
+      while (k < e && (text[k] == ' ' || text[k] == '\t' || text[k] == '>')) k++;  // (in quotes and list items too)
+      if (k < e && (text[k] == '`' || text[k] == '~')) {
+        char ch = text[k];
+        size_t run = 0;
+        while (k + (sptr_t)run < e && text[k + run] == ch) run++;
+        bool restBlank = true;
+        for (sptr_t r = k + run; r < e; r++)
+          if (text[r] != ' ' && text[r] != '\t') restBlank = false;
+        if (run >= 3) {
+          if (!fc) {
+            bool tickInInfo = false;  // ("```js`x" is no fence)
+            for (sptr_t r = k + run; ch == '`' && r < e; r++)
+              if (text[r] == '`') tickInInfo = true;
+            if (!tickInInfo) fc = ch, flen = run;
+          } else if (ch == fc && run >= flen && restBlank)
+            fc = 0;
+        }
+      }
+      p = e;
+      while (p < end && (text[p] == '\n' || text[p] == '\r')) p++;
+    }
+    inCode = fc != 0;
+  }
+  string payload;
+  if (inCode || !htmlmd::ClipboardHtml(hwnd, payload)) {
+    if (htmlmd::TestMode()) return inCode ? L"plain (code block)" : L"error: no HTML";
+    sci(SCI_PASTE);  // (no HTML on the clipboard: an ordinary paste)
+    return L"plain";
+  }
+  HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+  htmlmd::Result r = htmlmd::Convert(payload);
+  SetCursor(old);
+  if (r.markdown.empty()) {
+    if (htmlmd::TestMode()) return L"error: empty";
+    sci(SCI_PASTE);
+    return L"plain";
+  }
+  // several selections or a rectangle: the main one only (replacing from the first to the last would take the text
+  // between them too)
+  if (sci(SCI_GETSELECTIONS) > 1 || sci(SCI_SELECTIONISRECTANGLE)) {
+    int m = (int)sci(SCI_GETMAINSELECTION);
+    sptr_t an = sci(SCI_GETSELECTIONNANCHOR, m), ca = sci(SCI_GETSELECTIONNCARET, m);
+    sci(SCI_SETSELECTION, ca, an);
+  }
+  // a single paragraph goes in as it is; blocks get blank lines around them, as Markdown needs
+  const string& md = r.markdown;
+  size_t digits = md.find_first_not_of("0123456789");  // ("1. " starts a list; "3.5 billion" is text)
+  bool blocks = md.find("\n\n") != string::npos || md.rfind("#", 0) == 0 || md.rfind("```", 0) == 0 || md.rfind("~~~", 0) == 0 ||
+                md.rfind("- ", 0) == 0 || md.rfind("-\n", 0) == 0 || md == "-" || md.rfind("> ", 0) == 0 ||
+                (md.rfind("|", 0) == 0 && md.find('\n') != string::npos) || md.rfind("$$", 0) == 0 || md == "---" ||
+                (digits > 0 && digits <= 9 && digits < md.size() && md[digits] == '.' &&
+                 (digits + 1 == md.size() || md[digits + 1] == ' ' || md[digits + 1] == '\n'));
+  const char* eol = sci(SCI_GETEOLMODE) == SC_EOL_CRLF ? "\r\n" : sci(SCI_GETEOLMODE) == SC_EOL_CR ? "\r" : "\n";
+  string body;
+  body.reserve(md.size() + md.size() / 16);
+  for (char c : md) c == '\n' ? body += eol : body += c;
+  if (blocks) {
+    sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
+    // blank (white space only) between from and to; longer than 4096 characters: taken as not blank (it may have text
+    // further on, which would then be replaced)
+    auto blank = [&](sptr_t from, sptr_t to) {
+      if (to - from > 4096) return false;
+      for (sptr_t p = from; p < to; p++) {
+        char c = (char)sci(SCI_GETCHARAT, p);
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+      }
+      return true;
+    };
+    auto lineBlank = [&](sptr_t line) {
+      return line < 0 || line >= sci(SCI_GETLINECOUNT) || blank(sci(SCI_POSITIONFROMLINE, line), sci(SCI_GETLINEENDPOSITION, line));
+    };
+    sptr_t la = sci(SCI_LINEFROMPOSITION, a), lb = sci(SCI_LINEFROMPOSITION, b);
+    sptr_t lineA = sci(SCI_POSITIONFROMLINE, la), endB = sci(SCI_GETLINEENDPOSITION, lb);
+    string pre, post;
+    auto spaceAt = [&](sptr_t p) { char c = (char)sci(SCI_GETCHARAT, p); return c == ' ' || c == '\t'; };
+    if (!blank(lineA, a)) {  // text before it on its line: split there (the spaces at the split go)
+      pre = string(eol) + eol;
+      while (a > lineA && spaceAt(a - 1)) a--;
+    } else {
+      a = lineA;  // (white space before it: dropped, four spaces would make the first block code)
+      if (la > 0 && !lineBlank(la - 1)) pre = eol;
+    }
+    if (!blank(b, endB)) {  // text after it on its line
+      post = string(eol) + eol;
+      while (b < endB && spaceAt(b)) b++;
+    } else {
+      b = std::max(a, endB);
+      if (lb + 1 < sci(SCI_GETLINECOUNT) && !lineBlank(lb + 1)) post = eol;
+      else if (b == sci(SCI_GETLENGTH)) post = eol;  // (the document ends with a line break)
+    }
+    body = pre + body + post;
+    sci(SCI_SETSELECTION, b, a);
+  }
+  sci(SCI_BEGINUNDOACTION);
+  sci(SCI_REPLACESEL, 0, (sptr_t)body.c_str());
+  sci(SCI_ENDUNDOACTION);
+  sci(SCI_SCROLLCARET);
+  if (r.omittedImages) g_wb->Notify(Format(L"已粘贴为 Markdown；%d 张内嵌图片过大，已省略（保留了图片说明）", r.omittedImages), 1);
+  return Format(L"ok %u bytes; omitted images %d", (unsigned)body.size(), r.omittedImages);
+}
+
+bool EditorGroup::MdActive() const {
+  Doc* d = Current();
+  return d && d->kind == DocKind::Preview && !d->csvTable && !d->svgPreview && md->Current() == d && md->Visible();
 }
 
 bool EditorGroup::DiffActive() const {
@@ -1112,6 +1261,9 @@ void EditorGroup::ShowEditorMenu() {
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 1, L"剪切\tCtrl+X");
   AppendMenuW(m, MF_STRING, 2, L"复制\tCtrl+C");
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 3, L"粘贴\tCtrl+V");
+  if (d->kind == DocKind::Text && d->lang && wcscmp(d->lang->id, L"markdown") == 0)  // (htmlmd.h: copied web / Word content)
+    AppendMenuW(m, MF_STRING | (ro || !htmlmd::ClipboardHasHtml() ? MF_GRAYED : 0), 60, L"粘贴为 Markdown\tCtrl+Alt+V");
+  mdedit::AppendMenu(m, *this, 900);  // (Markdown: paste image, tables, emphasis)
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, 4, L"全选\tCtrl+A");
   AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 5, L"切换行注释\tCtrl+/");
@@ -1126,6 +1278,7 @@ void EditorGroup::ShowEditorMenu() {
   AppendMenuW(m, MF_STRING, 17, L"复制为 Markdown 代码块\tCtrl+Alt+M");
   AppendMenuW(m, MF_STRING, 18, L"与剪贴板比较\tCtrl+K C");
   if (!d->path.empty() && d->dirty) AppendMenuW(m, MF_STRING, 19, L"与已保存的内容比较\tCtrl+K D");
+  AppendMenuW(m, MF_STRING, 85, L"打印...");
   if (!d->path.empty()) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 8, L"复制路径");
@@ -1152,23 +1305,32 @@ void EditorGroup::ShowEditorMenu() {
     cmds::Run(textIds[cmd - 100]);
     return;
   }
+  if (cmd > 0 && mdedit::MenuCommand(*this, (UINT)cmd, 900)) return;
+  // an editing item as its command (a keyboard macro being recorded records it), else directly
+  auto run = [this](const wchar_t* id, auto direct) {
+    if (g_wb->ActiveGroup() != this || !cmds::Run(id)) direct();
+  };
   switch (cmd) {
     case 1: sci(SCI_CUTALLOWLINE); break;
     case 10: cmds::Run(L"editor.goToDefinition"); break;
     case 11: cmds::Run(L"editor.findReferences"); break;
     case 12: RenameSymbol(); break;
-    case 13: SelectAllOccurrences(); break;
+    case 13: run(L"editor.selectAllOccurrences", [this] { SelectAllOccurrences(); }); break;
     case 40: cmds::Run(L"editor.formatDocument"); break;
     case 41: cmds::Run(L"editor.formatSelection"); break;
     case 2: sci(SCI_COPYALLOWLINE); break;
-    case 3: sci(SCI_PASTE); break;
+    case 3:
+      if (!mdedit::PasteImageIfAny(*this)) sci(SCI_PASTE);
+      break;
+    case 60: run(L"editor.pasteMarkdown", [this] { PasteMarkdown(); }); break;
     case 4: sci(SCI_SELECTALL); break;
-    case 5: ToggleComment(); break;
-    case 6: SelectAllOccurrences(); break;
+    case 5: run(L"editor.toggleComment", [this] { ToggleComment(); }); break;
+    case 6: run(L"editor.selectAllOccurrences", [this] { SelectAllOccurrences(); }); break;
     case 7: cmds::Run(L"workbench.showCommands"); break;
     case 17: cmds::Run(L"editor.copyAsMarkdown"); break;
     case 18: cmds::Run(L"compare.withClipboard"); break;
     case 19: cmds::Run(L"compare.withSaved"); break;
+    case 85: cmds::Run(L"file.print"); break;
     case 8: SetClipboardText(hwnd, d->path); break;
     case 9: RevealInExplorer(d->path); break;
     case 14: cmds::Run(L"editor.copyReference"); break;
@@ -1222,6 +1384,7 @@ void EditorGroup::OnNotify(void* p) {
   Doc* d = attached_;
   logview::EditorNotify(this, n);  // log colors of the visible lines; a filter view's double click
   csvview::EditorNotify(this, n);  // CSV column colours (SCN_STYLENEEDED)
+  macro::EditorNotify(this, n);    // keyboard macros: what is recorded
   switch (n->nmhdr.code) {
     case SCN_SAVEPOINTLEFT:
     case SCN_SAVEPOINTREACHED:
@@ -1274,9 +1437,9 @@ void EditorGroup::OnNotify(void* p) {
       }
       break;
     case SCN_CHARADDED:
-      OnCharAdded(n->ch);
+      if (macro::Quiet quiet; true) OnCharAdded(n->ch);  // (auto-indent, closing brackets: not recorded)
       if (n->ch < 128 && (isalnum(n->ch) || n->ch == '_' || n->ch == '$') && !sci(SCI_AUTOCACTIVE) &&
-          sci(SCI_GETSELECTIONS) == 1)
+          sci(SCI_GETSELECTIONS) == 1 && !macro::Playing())
         TriggerSuggest(false);
       break;
     case SCN_FOCUSIN: g_wb->SetActiveGroup(this); break;
@@ -1472,7 +1635,11 @@ void EditorGroup::OnCharAdded(int ch) {
     }
     return;
   }
-  if (d->plain || !settings::GetBool(L"editor", L"autoClosingBrackets", true)) return;
+  static uint64_t closingReadAt = 0;  // (a playing macro types fast: glance.ini read at most every 2 s then)
+  static bool closing = true;
+  if (uint64_t now = NowMs(); !macro::Playing() || now - closingReadAt > 2000)
+    closing = settings::GetBool(L"editor", L"autoClosingBrackets", true), closingReadAt = now;
+  if (d->plain || !closing) return;
   auto nextCh = [&]() { return (int)sci(SCI_GETCHARAT, pos); };
   int nc = nextCh();
   bool nextOk = nc == 0 || nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' || nc == ')' || nc == ']' || nc == '}' ||
@@ -1511,6 +1678,7 @@ int EditorGroup::SearchFlags() const {
 wstring EditorGroup::WordOrSelection() const {
   Doc* d = Current();
   if (!d) return {};
+  if (MdActive()) return md->FindSeed();  // (the preview: its selection)
   if (d->kind == DocKind::Huge) return huge->HasSelection() ? huge->SelectedText() : L"";
   if (DiffActive()) {  // the selection, if it is within one line
     wstring s = diff->SelectedText();
@@ -1529,6 +1697,7 @@ wstring EditorGroup::WordOrSelection() const {
 void EditorGroup::Find(bool replace) {
   Doc* d = Current();
   if (csvview::Find(this)) return;  // (a table: its filter box)
+  if (MdActive()) return md->onOpenFind(md->FindSeed());  // (the Markdown preview: find only)
   if (DiffActive()) {  // find only, seeded with the selection
     find->SetCanReplace(false);
     find->Open(false, WordOrSelection());
@@ -1547,7 +1716,7 @@ void EditorGroup::FindNext(int dir) {
   if (!find->IsOpen() || find->Opts().text.empty()) {
     wstring seed = WordOrSelection();
     if (seed.empty()) return Find(false);
-    find->SetCanReplace(!DiffActive());
+    find->SetCanReplace(!DiffActive() && !MdActive());
     find->Open(false, seed);
     LayoutContent();
     FocusEditor();
@@ -1560,6 +1729,7 @@ void EditorGroup::OnFind(int dir) {
   if (!d) return;
   FindOpts o = find->Opts();
   if (DiffActive()) return diff->Find(o, dir);  // (reports its count through diff->onFindCount)
+  if (MdActive()) return md->Find(o, dir);      // (reports its count through md->onFindCount)
   if (d->kind == DocKind::Huge) {
     huge->SetHighlight(o);
     if (o.text.empty()) {
@@ -1576,6 +1746,7 @@ void EditorGroup::OnFind(int dir) {
     find->SetCount(0, 0);
     return;
   }
+  macro::FindScope rec(this, dir);  // (keyboard macros)
   string needle = Narrow(o.text);
   sci(SCI_SETSEARCHFLAGS, SearchFlags());
   sptr_t len = sci(SCI_GETLENGTH);
@@ -1662,6 +1833,7 @@ void EditorGroup::OnReplace(bool all) {
   if (!d || attached_ != d || d->readOnly) return;
   FindOpts o = find->Opts();
   if (o.text.empty()) return;
+  macro::FindScope rec(this, all ? 3 : 2);  // (keyboard macros)
   string needle = Narrow(o.text), repl = Narrow(find->ReplaceText());
   int flags = SearchFlags();
   unsigned replMsg = o.regex ? SCI_REPLACETARGETRE : SCI_REPLACETARGET;
@@ -1974,6 +2146,7 @@ void EditorGroup::ShowDefinitionTip(sptr_t pos) {
 
 LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
   auto* self = (EditorGroup*)ref;
+  macro::InputScope input(msg);  // (keyboard macros: the user's keys and characters)
   auto ctrlOnly = [] { return (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000); };
   auto probe = [self](POINT pt) {
     sptr_t pos = self->sci(SCI_POSITIONFROMPOINTCLOSE, pt.x, pt.y);
@@ -2011,7 +2184,14 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     case WM_MOUSEHWHEEL:
       self->BlameHideTip();  // the lines move under the mouse
       break;
+    case WM_CHAR:
+      if (mdedit::EatChar(wp)) return 0;  // (the character of a key the Markdown helpers handled)
+      break;
     case WM_KEYDOWN:
+      if (macro::KeyScope key((UINT)wp, CurrentMods()); key.Handled(mdedit::KeyDown(*self, (UINT)wp, CurrentMods()))) {  // Markdown: lists on Enter, table cells on Tab, image paste
+        if (self->linkStart_ >= 0) self->SetLink(-1, -1);
+        return 0;
+      }
       if (wp == VK_CONTROL && !(lp & (1 << 30))) {
         POINT pt;
         GetCursorPos(&pt);
@@ -2273,8 +2453,8 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
     netio::SaveAgain(d, autoSave);
     return true;
   }
-  // the file tree is renaming it (or a folder above it) on a network path: written once that is done, under the new
-  // name (written now, it would bring the old name back)
+  // the file tree is renaming it (or a folder above it) on a network path, or moving, deleting or copying over it:
+  // written once that is done, where the file is by then (written now, it would bring the old name back)
   if (!saveAs && netio::HoldSave(g_wb->Share(d), autoSave)) return true;
   NetOverwriteOk ok = std::exchange(g_netOverwriteOk, {});  // (覆盖 answered for this save to a network path)
   bool asked = ok.doc == d;

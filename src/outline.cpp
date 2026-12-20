@@ -3,6 +3,7 @@
 #include "chrome.h"
 #include "editor.h"
 #include "languages.h"
+#include "markdown.h"
 #include "settings.h"
 #include "symbols.h"
 #include "workbench.h"
@@ -18,6 +19,20 @@ const wchar_t* const kTooBig = L"文件太大，无法显示大纲。";
 const wchar_t* const kUnsupported = L"不支持此文件类型的大纲。";
 const wchar_t* const kNotText = L"活动编辑器不是文本文件，没有大纲。";
 const wchar_t* const kLoading = L"正在加载文件...";
+const wchar_t* const kNoSource = L"预览的文档已关闭，没有大纲。";
+constexpr size_t kMarkdownMaxBytes = 32u << 20;  // (headings are cheap to find: large Markdown documents have them too)
+
+// The document whose outline a group shows: its current one; for a Markdown preview, the document it previews (the
+// outline then follows the preview's scrolling and moves the preview). `preview` says which.
+DocPtr OutlineDoc(EditorGroup* g, bool& preview) {
+  preview = false;
+  DocPtr d = g ? g->CurrentPtr() : nullptr;
+  if (d && d->kind == DocKind::Preview && !d->svgPreview && !d->csvTable && g->md) {
+    preview = true;
+    return d->source.lock();
+  }
+  return d;
+}
 
 // What a node is (code symbols map onto the first kinds; the rest are Markdown / JSON / YAML).
 enum class OK : uint8_t {
@@ -878,9 +893,12 @@ LRESULT OutlineView::Message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) {
 void OutlineView::EditorChanged() {
   if (!hwnd || !IsWindowVisible(hwnd)) return;  // computed when shown
   EditorGroup* g = g_wb ? g_wb->ActiveGroup() : nullptr;
-  Doc* d = g ? g->Current() : nullptr;
+  bool preview;
+  DocPtr dp = OutlineDoc(g, preview);
+  Doc* d = dp.get();
   auto cur = doc_.lock();
-  if (d != cur.get() || (d && (const void*)d->lang != lang_) || (!d && (tree_ || status_ != kNoEditor))) {
+  if (d != cur.get() || preview != preview_ || (d && (const void*)d->lang != lang_) ||
+      (!d && (tree_ || status_ != (preview ? kNoSource : kNoEditor)))) {
     SetTimer(hwnd, kTimerSwitch, 10, nullptr);  // another document: soon (coalesces bursts, e.g. session restore)
     return;
   }
@@ -890,6 +908,13 @@ void OutlineView::EditorChanged() {
     return;
   }
   if (follow_) SetTimer(hwnd, kTimerCaret, 150, nullptr);
+}
+
+void OutlineView::PreviewScrolled(MarkdownView* v) {
+  if (!hwnd || !IsWindowVisible(hwnd) || !follow_ || !preview_) return;
+  EditorGroup* g = g_wb ? g_wb->ActiveGroup() : nullptr;
+  if (!g || g->md.get() != v) return;
+  SetTimer(hwnd, kTimerCaret, 60, nullptr);  // (coalesces a smooth scroll's frames)
 }
 
 void OutlineView::Timer(UINT_PTR id) {
@@ -909,14 +934,16 @@ void OutlineView::Refresh(bool sync) {
   KillTimer(hwnd, kTimerText);
   KillTimer(hwnd, kTimerLoad);
   EditorGroup* g = g_wb ? g_wb->ActiveGroup() : nullptr;
-  DocPtr d = g ? g->CurrentPtr() : nullptr;
+  bool preview;
+  DocPtr d = OutlineDoc(g, preview);
+  preview_ = preview;
   auto empty = [&](const wchar_t* msg) {
     gen_++;  // drops a computation still running
     computing_ = false;
     version_ = d ? d->version : 0;
     Install(nullptr, msg, d);
   };
-  if (!d) return empty(kNoEditor);
+  if (!d) return empty(preview ? kNoSource : kNoEditor);
   if (d->kind == DocKind::Huge) return empty(kTooBig);
   if (d->kind != DocKind::Text || d->binary) return empty(kNotText);
   auto mode = ModeFor(d->lang);
@@ -926,16 +953,17 @@ void OutlineView::Refresh(bool sync) {
     SetTimer(hwnd, kTimerLoad, 300, nullptr);
     return;
   }
+  size_t maxBytes = *mode == Mode::Markdown ? kMarkdownMaxBytes : kMaxBytes;
   // the text: straight from the view that shows it, else through the helper view
   string text;
   if (g->Attached() == d.get()) {
     size_t len = (size_t)g->sci(SCI_GETLENGTH);
-    if (len > kMaxBytes) return empty(kTooBig);
+    if (len > maxBytes) return empty(kTooBig);
     const char* p = (const char*)g->sci(SCI_GETCHARACTERPOINTER);
     if (p) text.assign(p, len);
   } else {
     text = DocText(d.get());
-    if (text.size() > kMaxBytes) return empty(kTooBig);
+    if (text.size() > maxBytes) return empty(kTooBig);
   }
   uint64_t version = d->version;
   const Lang* lang = d->lang;
@@ -1096,8 +1124,19 @@ void OutlineView::FollowCaret(bool reveal) {
   if (!follow_ || !tree_) return;
   EditorGroup* g = g_wb ? g_wb->ActiveGroup() : nullptr;
   auto d = doc_.lock();
-  if (!g || !d || g->Current() != d.get() || g->Attached() != d.get() || d->version != version_) return;
-  int line = (int)g->sci(SCI_LINEFROMPOSITION, g->sci(SCI_GETCURRENTPOS));
+  int line;
+  if (preview_) {  // the heading at the top of the preview
+    bool preview;
+    if (!g || !d || OutlineDoc(g, preview) != d || !preview || d->version != version_) return;
+    line = g->md->TopHeadingLine();
+    if (line < 0) {
+      if (prev != -1) Invalidate();
+      return;
+    }
+  } else {
+    if (!g || !d || g->Current() != d.get() || g->Attached() != d.get() || d->version != version_) return;
+    line = (int)g->sci(SCI_LINEFROMPOSITION, g->sci(SCI_GETCURRENTPOS));
+  }
   auto& N = tree_->nodes;
   int best = -1;
   for (int i = 0; i < (int)N.size(); i++) {
@@ -1213,6 +1252,13 @@ void OutlineView::Open(int row, bool focusEditor) {
     if (!found) return;
   }
   sel_ = row < (int)rows_.size() && tree_->nodes[rows_[row]].key == n.key ? row : sel_;
+  if (bool preview; OutlineDoc(g, preview) == d && preview) {  // the preview scrolls to the heading
+    g->md->ScrollToHeadingLine(n.line);
+    if (focusEditor) g->md->Focus();
+    active_ = rows_[sel_ >= 0 ? sel_ : row];
+    Invalidate();
+    return;
+  }
   g_wb->PushNav();
   if (g->Current() != d.get()) g->ShowDoc(d, focusEditor);
   if (n.synthetic) g->GotoLine(n.line + 1, -1, 0, focusEditor);
@@ -1232,7 +1278,8 @@ void OutlineView::Paint(Canvas& c) {
   float nameRight = acts ? W() - 84 : W() - 12;
   c.Text(L"大纲", 20, 0, std::max(0.f, std::min(tw + 4, nameRight - 20)), 35, t.fgMuted, fsmall);
   if (auto d = doc_.lock(); d && nameRight - (20 + tw + 12) > 24)  // the document's name, dimmer
-    c.Text(d->title, 20 + tw + 12, 0, nameRight - (20 + tw + 12), 35, Alpha(t.fgMuted, 0.75f), fsmall);
+    c.Text(preview_ ? d->title + L" (预览)" : d->title, 20 + tw + 12, 0, nameRight - (20 + tw + 12), 35,
+           Alpha(t.fgMuted, 0.75f), fsmall);
   if (acts) {
     const wchar_t icons[3] = {ic::CollapseAll, (wchar_t)0xEBF8 /* target */, ic::Ellipsis};
     for (int i = 0; i < 3; i++) {
@@ -1503,10 +1550,14 @@ void OutlineView::ShowMenu() {
 wstring OutlineView::StateText() {
   auto d = doc_.lock();
   static const wchar_t* sorts[3] = {L"pos", L"name", L"kind"};
-  wstring s = Format(L"doc=%s status=%s rows=%d nodes=%d sort=%s follow=%d filter=%s sel=%d active=%d computing=%d ms=%.2f\n",
+  wstring s = Format(L"doc=%s status=%s rows=%d nodes=%d sort=%s follow=%d filter=%s sel=%d active=%d computing=%d ms=%.2f",
                      d ? d->title.c_str() : L"-", status_.empty() ? L"ok" : status_.c_str(), (int)rows_.size(),
                      tree_ ? (int)tree_->nodes.size() : 0, sorts[sort_], follow_ ? 1 : 0, filterText_.c_str(), sel_,
                      active_ >= 0 ? RowOfNode(active_) : -1, computing_ ? 1 : 0, lastMs_);
+  s += preview_ ? L" source=preview" : L" source=editor";
+  if (EditorGroup* g = preview_ && g_wb ? g_wb->ActiveGroup() : nullptr; g && g->md)  // the heading at the preview's top
+    s += Format(L" top=%d", g->md->TopHeadingLine() + 1);
+  s += L"\n";
   for (int r = 0; r < (int)rows_.size(); r++) {
     const Node& n = tree_->nodes[rows_[r]];
     wchar_t ex = n.kids.empty() ? L'.' : (!filterText_.empty() || Expanded(rows_[r])) ? L'-' : L'+';

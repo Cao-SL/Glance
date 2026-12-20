@@ -33,7 +33,12 @@
 #include "languages.h"
 #include "localhistory.h"
 #include "logview.h"
+#include "macro.h"
 #include "markdown.h"
+#include "mdedit.h"
+#include "mdhtml.h"
+#include "print.h"
+#include "htmlmd.h"
 #include "mermaid.h"
 #include "netio.h"
 #include "proc.h"
@@ -2819,6 +2824,7 @@ void Workbench::UpdateStatus() {
   submodule::AddStatusItems(L);  // a submodule command running (cancellable)
   formatter::AddStatusItems(L);  // a format running, the last one failing
   texttools::AddStatusItems(L);  // a JSON format / minify running on a large text
+  macro::AddStatusItems(L);      // "● 正在录制宏", a long play's progress
   cli::AddStatusItems(L, ActiveDoc());  // a launcher (git, a terminal) waits for this tab to close
   Doc* d = ActiveDoc();
   EditorGroup* g = ActiveGroup();
@@ -2844,6 +2850,7 @@ void Workbench::UpdateStatus() {
       pos.onClick = [] { cmds::Run(L"workbench.gotoLine"); };
       R.push_back(pos);
     }
+    mdedit::AddStatusItems(R, g, d);  // Markdown: word count
     if (g->hex->Visible() && g->hex->Current() == d) g->hex->StatusItems(R);  // offset, selection, byte, size
     if (g->img->Visible() && g->img->Current() == d) {
       auto in = g->img->GetInfo();
@@ -3033,6 +3040,18 @@ void Workbench::SettingsMenu(int selected) {
          });
   toggle(L"本地历史", L"history", L"enabled", true, L"保存或其他程序改动文件时记下各个版本，可比较、还原，或恢复已删除的文件",
          [](bool on) { lhist::SetEnabled(on); });
+  {  // Markdown: where pasted images are saved (mdedit.cpp)
+    wstring f = Trim(settings::Get(L"markdown", L"pasteImageFolder", L"auto"));
+    bool custom = !f.empty() && !IEq(f, L"auto") && !IEq(f, L"docname") && !IEq(f, L"same");
+    wstring shown = custom ? f : IEq(f, L"docname") ? L"<文件名>.assets 文件夹" : IEq(f, L"same") ? L"文档所在文件夹" : L"assets 文件夹";
+    row(L"Markdown: 粘贴图片保存到", shown,
+        L"在 assets / <文件名>.assets / 文档所在文件夹 之间切换",
+        [f, custom] {
+          wstring next = custom || IEq(f, L"same") ? L"auto" : IEq(f, L"docname") ? L"same" : L"docname";
+          settings::Set(L"markdown", L"pasteImageFolder", next);
+        },
+        true);
+  }
   toggle(L"终端: 选中即复制", L"terminal", L"copyOnSelect", false, L"", nullptr, true);
   {
     int size = settings::GetInt(L"terminal", L"fontSize", 13);
@@ -3330,6 +3349,7 @@ void Workbench::ShowMainMenu(int x, int y) {
   add(m, L"file.save");
   add(m, L"file.saveAs");
   add(m, L"file.saveAll");
+  add(m, L"file.print");
   sep(m);
   HMENU view = CreatePopupMenu();
   add(view, L"view.explorer");
@@ -3430,6 +3450,7 @@ void Workbench::RegisterCommands() {
     if (formatter::OnSaveEnabled()) formatter::SaveAll();
     else SaveAll();
   });
+  cmds::Add(L"file.print", L"文件: 打印...", L"", [] { print::PrintActive(); }, [] { return print::CanPrint(); });
   cmds::Add(L"file.revert", L"还原文件", L"", [this, G] {
     if (Doc* d = ActiveDoc()) G()->Reload(d);
   }, editable);
@@ -3589,6 +3610,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.formatSelection", L"格式化选定内容", L"Ctrl+K Ctrl+F", [] { formatter::FormatSelection(); }, editable);
   cmds::Add(L"editor.toggleFormatOnSave", L"切换保存时格式化", L"", [] { formatter::ToggleOnSave(); });
   texttools::RegisterCommands();  // 文本工具: JSON / lines / encode-decode / insert (texttools.h)
+  macro::RegisterCommands();      // 宏: Ctrl+Alt+R record / stop, Ctrl+Alt+P play (macro.h)
   logview::RegisterCommands();    // 日志: 跟随文件末尾 / 筛选行 (logview.h)
   csvview::RegisterCommands();   // CSV: 以表格查看 / 设置分隔符 / 按 CSV 查看 (csvview.h)
   cli::RegisterCommands();        // 设置 Glance 为 Git 的编辑器和比较工具 (cli.h)
@@ -3629,6 +3651,65 @@ void Workbench::RegisterCommands() {
   auto isMd = [this] { return Previewable(ActiveDoc()); };
   cmds::Add(L"markdown.preview", L"Markdown/SVG: 打开预览", L"Ctrl+Shift+V", [this] { OpenPreview(Share(ActiveDoc()), false); }, isMd);
   cmds::Add(L"markdown.previewSide", L"Markdown/SVG: 在侧边打开预览", L"Ctrl+K V", [this] { OpenPreview(Share(ActiveDoc()), true); }, isMd);
+  // find in the preview (Ctrl+F there is editor.find, which acts on the preview shown)
+  auto mdShown = [this] { return ActiveGroup() && ActiveGroup()->MdActive(); };
+  cmds::Add(L"markdown.find", L"Markdown: 在预览中查找", L"", [this, mdShown] {
+    if (mdShown()) ActiveGroup()->Find(false);
+  }, mdShown);
+  // Markdown -> rich text / an HTML page (mdhtml.h), from the preview or the Markdown editor; HTML -> Markdown (htmlmd.h)
+  auto mdPreview = [this]() -> MarkdownView* {
+    EditorGroup* g = ActiveGroup();
+    Doc* d = g ? g->Current() : nullptr;
+    return d && d->kind == DocKind::Preview && g->md->Current() == d ? g->md.get() : nullptr;
+  };
+  auto mdEditor = [this]() -> Doc* {
+    Doc* d = ActiveDoc();
+    return d && d->kind == DocKind::Text && !d->binary && d->lang && wcscmp(d->lang->id, L"markdown") == 0 ? d : nullptr;
+  };
+  auto richOk = [mdPreview, mdEditor] { return mdPreview() || mdEditor(); };
+  cmds::Add(L"markdown.copyRich", L"Markdown: 复制为富文本 (Word、邮件、聊天)", L"", [this, mdPreview, mdEditor] {
+    if (MarkdownView* v = mdPreview()) return void(v->CopyRich());
+    Doc* d = mdEditor();
+    if (!d) return;
+    wstring sel = ActiveGroup()->SelectedText();
+    bool ok = false;
+    wstring msg = mdhtml::CopyRich(sel.empty() ? DocText(d) : Narrow(sel), d->path.empty() ? L"" : PathParent(d->path), hwnd, L"", &ok);
+    if (!msg.empty()) Notify(msg, ok ? 0 : 2);
+  }, richOk);
+  cmds::Add(L"markdown.exportHtml", L"Markdown: 导出为 HTML…", L"", [this, mdPreview, mdEditor] {
+    if (MarkdownView* v = mdPreview()) return void(v->ExportHtml());
+    Doc* d = mdEditor();
+    if (!d) return;
+    bool ok = false;
+    wstring msg = mdhtml::ExportHtml(DocText(d), d->path, hwnd, L"", &ok);
+    if (!msg.empty()) Notify(msg, ok ? 0 : 2);
+  }, richOk);
+  cmds::Add(L"editor.pasteMarkdown", L"粘贴为 Markdown (网页、ChatGPT、Word 内容)", L"Ctrl+Alt+V", [this] {
+    if (EditorGroup* g = ActiveGroup()) g->PasteMarkdown();
+  }, [this, mdEditor] { return mdEditor() && ActiveGroup() && !ActiveGroup()->sci(SCI_GETREADONLY); });
+  mdedit::RegisterCommands();  // bold / italic / … (before view.toggleSidebar: Ctrl+B in a Markdown editor), tables, image paste
+  // a Mermaid file (or its preview) as an image: the clipboard, PNG, SVG; its source
+  auto mmdDoc = [this]() -> DocPtr {
+    Doc* d = ActiveDoc();
+    if (!d) return nullptr;
+    DocPtr s = d->kind == DocKind::Preview ? d->source.lock() : Share(d);
+    return s && s->kind == DocKind::Text && s->sdoc && mermaid::IsMermaidPath(s->path) ? s : nullptr;
+  };
+  auto mmdRun = [this, mmdDoc](int action) {
+    DocPtr s = mmdDoc();
+    if (!s) return;
+    wstring stem = PathName(s->path);
+    if (size_t dot = stem.rfind(L'.'); dot != wstring::npos && dot > 0) stem.resize(dot);
+    bool ok = false;
+    wstring msg = mermaid::Export(action, Widen(DocText(s.get())), stem, PathParent(s->path), g_mainHwnd, L"",
+                                  mermaid::kExportScale, &ok);
+    if (!msg.empty()) Notify(msg, ok ? 0 : 2);
+  };
+  auto isMmd = [mmdDoc] { return mmdDoc() != nullptr; };
+  cmds::Add(L"mermaid.copyImage", L"Mermaid: 复制图片", L"", [mmdRun] { mmdRun(mermaid::ExCopyImage); }, isMmd);
+  cmds::Add(L"mermaid.savePng", L"Mermaid: 另存为 PNG…", L"", [mmdRun] { mmdRun(mermaid::ExSavePng); }, isMmd);
+  cmds::Add(L"mermaid.saveSvg", L"Mermaid: 另存为 SVG…", L"", [mmdRun] { mmdRun(mermaid::ExSaveSvg); }, isMmd);
+  cmds::Add(L"mermaid.copySource", L"Mermaid: 复制 Mermaid 源码", L"", [mmdRun] { mmdRun(mermaid::ExCopySource); }, isMmd);
 
   // image viewer
   auto imgShown = [this] {
@@ -4154,6 +4235,8 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     out = worktree::Remote(arg);
   } else if (cmd == L"format") {  // format <op> [arg]: see formatter::Remote
     out = formatter::Remote(arg);
+  } else if (cmd == L"macro") {  // macro state | start | stop | play ...: see macro::Remote
+    out = macro::Remote(arg);
   } else if (cmd == L"text") {  // text <name> | state | menu | select ...: see texttools::Remote
     out = texttools::Remote(arg);
   } else if (cmd == L"patchconv") {  // patchconv <in> <out>: writes the unified diff a patch text is read as
@@ -4294,6 +4377,9 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
   else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
   else if (cmd == L"mermaid") out = mermaid::Remote(arg);  // mermaid dump|check|time|fuzz <file>, blocks (mermaid.h)
+  else if (cmd == L"mdhtml") out = mdhtml::Remote(arg);  // mdhtml <in.md> | <out.html> [| clip|export] (mdhtml.h)
+  else if (cmd == L"print") out = print::Remote(arg);  // print to <file> [sel] [nolines] … | state | cancel (print.h)
+  else if (cmd == L"htmlmd") out = htmlmd::Remote(arg);  // htmlmd <in.html> | <out.md> [| sourceURL], fuzz [n] [seed] (htmlmd.h)
   else if (cmd == L"quit") PostMessageW(hwnd, WM_CLOSE, 0, 0);
   else out = L"error: unknown remote command " + cmd;
   reply = Narrow(out);
@@ -4413,6 +4499,12 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       SaveSession();
       return TRUE;
     case WM_CLOSE: {
+      // sent while a keyboard macro plays (it lets sent messages through): the play stops first, then this again
+      if (macro::Playing()) {
+        macro::CancelPlay();
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        return 0;
+      }
       if (BackgroundWorkBlocks(L"关闭窗口")) return 0;
       std::vector<Doc*> all;
       for (auto& d : docs_) all.push_back(d.get());

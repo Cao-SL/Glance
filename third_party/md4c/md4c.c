@@ -3296,10 +3296,21 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 if(tmp - off <= 2) {
                     unsigned flags = MD_MARK_POTENTIAL_OPENER | MD_MARK_POTENTIAL_CLOSER;
 
-                    if(off > line->beg  &&  !ISUNICODEWHITESPACEBEFORE(off)  &&  !ISUNICODEPUNCTBEFORE(off))
-                        flags &= ~MD_MARK_POTENTIAL_OPENER;
-                    if(tmp < line->end  &&  !ISUNICODEWHITESPACE(tmp)  &&  !ISUNICODEPUNCT(tmp))
-                        flags &= ~MD_MARK_POTENTIAL_CLOSER;
+                    if(ch == _T('$')  &&  tmp - off == 1) {
+                        /* Glance: GitHub's rules for $math$, so that "设$x$为" (no spaces around CJK) works and
+                         * "$5 and $10" stays text: an opener is not followed by whitespace, a closer is not
+                         * preceded by whitespace nor followed by a digit. */
+                        if(tmp >= line->end  ||  ISUNICODEWHITESPACE(tmp))
+                            flags &= ~MD_MARK_POTENTIAL_OPENER;
+                        if(off <= line->beg  ||  ISUNICODEWHITESPACEBEFORE(off)  ||
+                           (tmp < line->end  &&  CH(tmp) >= _T('0')  &&  CH(tmp) <= _T('9')))
+                            flags &= ~MD_MARK_POTENTIAL_CLOSER;
+                    } else {
+                        if(off > line->beg  &&  !ISUNICODEWHITESPACEBEFORE(off)  &&  !ISUNICODEPUNCTBEFORE(off))
+                            flags &= ~MD_MARK_POTENTIAL_OPENER;
+                        if(tmp < line->end  &&  !ISUNICODEWHITESPACE(tmp)  &&  !ISUNICODEPUNCT(tmp))
+                            flags &= ~MD_MARK_POTENTIAL_CLOSER;
+                    }
                     if(flags != 0)
                         ADD_MARK(ch, off, tmp, flags);
                 }

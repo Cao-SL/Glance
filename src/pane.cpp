@@ -69,7 +69,10 @@ void Pane::Render() {
     Canvas c(rt_.Get());
     Paint(c);
   }
-  if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) rt_.Reset();
+  if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+    TargetGone(rt_.Get());
+    rt_.Reset();
+  }
 }
 
 LRESULT CALLBACK Pane::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -106,6 +109,7 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         Paint(c);
       }
       dc->EndDraw();
+      TargetGone(dc.Get());
       return 0;
     }
     case WM_ERASEBKGND: return 1;
@@ -117,6 +121,7 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_DPICHANGED_AFTERPARENT:
       dpi = WindowDpi(hwnd);
+      if (rt_) TargetGone(rt_.Get());
       rt_.Reset();
       Resized();
       Invalidate();

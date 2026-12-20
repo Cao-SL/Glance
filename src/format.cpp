@@ -8,6 +8,7 @@
 #include "gfx.h"
 #include "languages.h"
 #include "linediff.h"
+#include "mdedit.h"
 #include "netio.h"
 #include "proc.h"
 #include "settings.h"
@@ -1109,6 +1110,7 @@ bool Start(const DocPtr& d, bool selection, bool save) {
   if (!d || d->kind != DocKind::Text || !d->sdoc || d->binary) return say(L"只能格式化文本文件。");
   if (d->loading) return say(L"文件仍在加载。");
   if (d->readOnly) return say(L"文档是只读的。");
+  if (d->path.empty() && !save && !selection && mdedit::FormatTablesInstead(d.get())) return g_last = L"tables", false;
   if (d->path.empty()) return say(L"请先保存文件：格式化工具要根据文件的位置和类型找到项目的配置。");
   if (auto j = JobOf(d.get())) {
     if (save) {
@@ -1120,12 +1122,14 @@ bool Start(const DocPtr& d, bool selection, bool save) {
     return say(L"正在格式化 " + d->title + L"…", 0);
   }
   // what the formatter is (found: the job takes it; else the reason is said, or a save goes on unformatted)
-  auto take = [save, selection](const Spec& sp, const std::function<bool(const wstring&)>& refuse) {
+  auto take = [save, selection, wd = std::weak_ptr<Doc>(d)](const Spec& sp, const std::function<bool(const wstring&)>& refuse) {
     if (!sp.found) {
       if (save) {
         if (sp.configured && g_warnedMissing.insert(sp.name).second) g_wb->Notify(L"保存时没有格式化: " + sp.missing, 1);
         return false;
       }
+      // Markdown with no formatter set up: its tables are aligned (mdedit.h)
+      if (DocPtr md = wd.lock(); md && !selection && mdedit::FormatTablesInstead(md.get())) return g_last = L"tables", false;
       g_last = L"none";
       g_wb->Notify(sp.missing, 1);
       return false;

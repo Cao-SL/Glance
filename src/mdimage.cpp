@@ -18,7 +18,11 @@ struct Entry {
   wstring path;
   St st = St::Loading;
   int w = 0, h = 0;
-  bool svg = false;
+  bool svg = false, ratioOnly = false;
+  // Error: the file was in use (opened by a program that shares it with nobody: being written, mostly), and how
+  // often the same error came again while the file stayed the same; such an error is looked at again (Revalidate)
+  bool inUse = false;
+  int errAgain = 0;
   wstring err;
   uint64_t stamp = 0;  // write time and size of the file the data came from
   std::shared_ptr<ImageView::Pixels> px;
@@ -30,6 +34,7 @@ struct Entry {
   ComPtr<ID2D1RenderTarget> rt;
   ComPtr<ID2D1Bitmap> bmp;
   ComPtr<ID2D1SvgDocument> svgDoc;
+  D2D1_SIZE_F svgViewport{};  // the size it is drawn at (its viewport)
   bool svgFailed = false;
 };
 
@@ -44,7 +49,8 @@ struct Result {
   bool unchanged = false;
   St st = St::Missing;
   int w = 0, h = 0;
-  bool svg = false;
+  bool svg = false, ratioOnly = false;
+  bool inUse = false;  // Error: another program has the file open without sharing it (being written)
   wstring err;
   uint64_t stamp = 0;
   std::shared_ptr<ImageView::Pixels> px;
@@ -59,6 +65,15 @@ std::deque<std::pair<wstring, Job>> g_queue;  // (key, job)
 bool g_running = false;
 
 wstring Key(const wstring& path) { return Lower(path); }
+
+// The file cannot be opened for reading because another program has it open without sharing it (writing it).
+bool InUse(const wstring& path) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+  if (h != INVALID_HANDLE_VALUE) return CloseHandle(h), false;
+  DWORD e = GetLastError();
+  return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION;
+}
 
 Result Process(const wstring& key, const Job& j) {
   Result r;
@@ -83,12 +98,18 @@ Result Process(const wstring& key, const Job& j) {
     if (!ReadAll(j.path, *text, kSvgMaxBytes + 1) || text->size() > kSvgMaxBytes) {
       r.st = St::Error;
       r.err = text->size() > kSvgMaxBytes ? L"SVG 文件过大" : L"无法读取文件";
-    } else if (!SvgNaturalSize(*text, w, h)) {
+      r.inUse = text->size() <= kSvgMaxBytes && InUse(j.path);
+      if (r.inUse) r.err = L"文件正被其他程序使用";
+    } else if (!SvgNaturalSize(*text, w, h, &r.ratioOnly)) {
       r.st = St::Error;
       r.err = L"不是有效的 SVG 文档";
     } else {
       r.st = St::Ready;
       r.svg = true;
+      if (r.ratioOnly) {  // (only the aspect ratio counts: kept precise, a viewBox may be "0 0 1.5 1")
+        float k = 1000 / std::max(w, h);
+        w *= k, h *= k;
+      }
       r.w = std::max(1, (int)std::lround(w)), r.h = std::max(1, (int)std::lround(h));
       r.svgText = text;
     }
@@ -99,6 +120,8 @@ Result Process(const wstring& key, const Job& j) {
   if (!px) {
     r.st = St::Error;
     r.err = err;
+    r.inUse = InUse(j.path);
+    if (r.inUse) r.err = L"文件正被其他程序使用";
     return r;
   }
   r.st = St::Ready;
@@ -182,9 +205,17 @@ void Deliver(Result& r) {
   e.checkedAt = NowMs();
   if (r.unchanged) return;
   if (r.st == St::Missing && e.st == St::Missing) return;
+  if (r.st == St::Error && e.st == St::Error && r.err == e.err && r.stamp == e.stamp) {  // (looked at again: the same)
+    e.inUse = r.inUse;
+    e.errAgain++;
+    return;
+  }
+  e.inUse = r.inUse;
+  e.errAgain = 0;
   e.st = r.st;
   e.w = r.w, e.h = r.h;
   e.svg = r.svg;
+  e.ratioOnly = r.ratioOnly;
   e.err = r.err;
   e.stamp = r.stamp;
   e.px = r.px;
@@ -218,6 +249,7 @@ Info Query(const wstring& path) {
   i.st = e.st;
   i.w = e.w, i.h = e.h;
   i.svg = e.svg;
+  i.ratioOnly = e.ratioOnly;
   i.err = e.err;
   return i;
 }
@@ -229,6 +261,7 @@ bool Peek(const wstring& path, Info& info) {
   info.st = e.st;
   info.w = e.w, info.h = e.h;
   info.svg = e.svg;
+  info.ratioOnly = e.ratioOnly;
   info.err = e.err;
   return true;
 }
@@ -247,19 +280,26 @@ bool Draw(ID2D1RenderTarget* rt, const wstring& path, D2D1_RECT_F dst) {
     ComPtr<ID2D1DeviceContext5> dc5;
     rt->QueryInterface(IID_PPV_ARGS(&dc5));
     if (!dc5 || !e.svgText || e.svgFailed) return false;
+    // drawn at the size of dst as its viewport (not stretched to it): a box of another aspect ratio than the image's
+    // (<img width height>) gets it as a browser draws it, by its preserveAspectRatio (centred, undistorted by default)
+    D2D1_SIZE_F vp = D2D1::SizeF(dst.right - dst.left, dst.bottom - dst.top);
     if (!e.svgDoc) {
       ComPtr<IStream> stream;
       stream.Attach(SHCreateMemStream((const BYTE*)e.svgText->data(), (UINT)e.svgText->size()));
-      if (!stream || FAILED(dc5->CreateSvgDocument(stream.Get(), D2D1::SizeF((float)e.w, (float)e.h), &e.svgDoc))) {
+      if (!stream || FAILED(dc5->CreateSvgDocument(stream.Get(), vp, &e.svgDoc))) {
         e.svgFailed = true;
         return false;
       }
+      SvgFitRoot(e.svgDoc.Get(), (float)e.w, (float)e.h);
+      e.svgViewport = vp;
+    } else if (vp.width != e.svgViewport.width || vp.height != e.svgViewport.height) {
+      e.svgDoc->SetViewportSize(vp);
+      e.svgViewport = vp;
     }
     D2D1_MATRIX_3X2_F old;
     rt->GetTransform(&old);
-    float sx = (dst.right - dst.left) / e.w, sy = (dst.bottom - dst.top) / e.h;
     rt->PushAxisAlignedClip(dst, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(dst.left, dst.top) * old);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(dst.left, dst.top) * old);
     dc5->DrawSvgDocument(e.svgDoc.Get());
     rt->SetTransform(old);
     rt->PopAxisAlignedClip();
@@ -297,8 +337,21 @@ void Revalidate(const std::vector<wstring>& paths) {
     if (it == g_cache.end()) continue;
     Entry& e = it->second;
     if (e.busy || e.checkedAt + 1500 > now) continue;
-    Enqueue(e, false);
+    // an image that could not be read is read again although the file looks the same: one in use (being written)
+    // for as long as it is, another error twice more (written without its time or size changing at the end)
+    Enqueue(e, e.st == St::Error && (e.inUse || e.errAgain < 2));
   }
+}
+
+void ReleaseTarget(ID2D1RenderTarget* rt) {
+  if (!rt) return;
+  for (auto& [k, e] : g_cache)
+    if (e.rt.Get() == rt) {
+      e.rt.Reset();
+      e.bmp.Reset();
+      e.svgDoc.Reset();
+      e.svgFailed = false;
+    }
 }
 
 int Listen(std::function<void(const wstring&)> f) {
@@ -318,8 +371,9 @@ wstring Remote(const wstring& op, const wstring&) {
   wstring s = Format(L"entries=%d bytes=%llu\n", (int)g_cache.size(), (unsigned long long)Bytes());
   for (auto& [k, e] : g_cache) {
     static const wchar_t* names[] = {L"loading", L"ready", L"missing", L"error"};
-    s += Format(L"%s %s %dx%d%s%s%s\n", PathName(e.path).c_str(), names[(int)e.st], e.w, e.h, e.svg ? L" svg" : L"",
-                e.px ? Format(L" px=%dx%d", e.px->w, e.px->h).c_str() : L"", e.busy ? L" busy" : L"");
+    s += Format(L"%s %s %dx%d%s%s%s%s%s\n", PathName(e.path).c_str(), names[(int)e.st], e.w, e.h, e.svg ? L" svg" : L"",
+                e.px ? Format(L" px=%dx%d", e.px->w, e.px->h).c_str() : L"", e.busy ? L" busy" : L"",
+                e.inUse ? L" inuse" : e.errAgain ? Format(L" again=%d", e.errAgain).c_str() : L"", e.rt ? L" rt" : L"");
   }
   return s;
 }

@@ -27,4 +27,7 @@ bool HandleKey(UINT vk, unsigned mods, bool terminalFocus);
 bool ChordPending();
 void Rebind(const wstring& id, const wstring& keys);  // "" removes the binding
 wstring StrokeText(UINT vk, unsigned mods);
+// Observer of every command run through Run / HandleKey (keyboard macros, macro.h): called with begin = true just
+// before the command runs and with false right after it.
+inline std::function<void(const Command&, bool begin)> onRun;
 }  // namespace cmds

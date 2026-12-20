@@ -42,7 +42,8 @@ class HugeDoc : public std::enable_shared_from_this<HugeDoc> {
   bool Undo(uint64_t* caretLine = nullptr);
   bool Redo(uint64_t* caretLine = nullptr);
   bool Dirty() const { return dirty_; }
-  bool Edited() const { return pieces_.size() != 1 || !pieces_[0].orig; }
+  // (nothing can be edited before it is indexed; while it is indexed, again after a save, there are no pieces yet)
+  bool Edited() const { return indexed_ && (pieces_.size() != 1 || !pieces_[0].orig); }
   // Streams to a temp file then replaces the target; re-indexes afterwards. Runs on a worker thread.
   void SaveAsync(const wstring& target, std::function<void(bool ok, wstring err)> done);
   bool Saving() const { return saving_; }

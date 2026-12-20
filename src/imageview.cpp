@@ -192,8 +192,9 @@ static float SvgLength(const string& tag, const char* attr, bool& percent) {
   else if (unit == "mm") f *= 96.f / 25.4f;
   else if (unit == "cm") f *= 96.f / 2.54f;
   else if (unit == "in") f *= 96;
-  else if (unit == "em" || unit == "rem") f *= 16;
-  return f;
+  else if (unit == "em" || unit == "rem") f *= 16;  // (the default font size)
+  else if (unit == "ex") f *= 8;
+  return std::isfinite(f) && f < 1e6f ? f : 0;  // (1e40, inf, nan: no usable length)
 }
 
 void ImageView::LoadSvg() {
@@ -203,8 +204,9 @@ void ImageView::LoadSvg() {
   if (!SvgNaturalSize(svgText_, svgW_, svgH_)) error_ = L"不是有效的 SVG 文档";
 }
 
-bool SvgNaturalSize(const string& text, float& outW, float& outH) {
+bool SvgNaturalSize(const string& text, float& outW, float& outH, bool* ratioOnly) {
   outW = outH = 0;
+  if (ratioOnly) *ratioOnly = false;
   size_t a = text.find("<svg");
   if (a == string::npos) return false;
   size_t b = text.find('>', a);
@@ -220,13 +222,33 @@ bool SvgNaturalSize(const string& text, float& outW, float& outH) {
     string v = tag.substr(vb + 9);
     for (auto& ch : v)
       if (ch == ',') ch = ' ';
-    if (sscanf_s(v.c_str(), "%f %f %f %f", &x0, &y0, &vw, &vh) != 4) vw = vh = 0;
+    if (sscanf_s(v.c_str(), "%f %f %f %f", &x0, &y0, &vw, &vh) != 4 || !std::isfinite(vw) || !std::isfinite(vh) ||
+        vw >= 1e30f || vh >= 1e30f)
+      vw = vh = 0;
   }
-  if (pw || w <= 0) w = vw > 0 && vh > 0 && h > 0 && !ph ? h * vw / vh : vw;
-  if (ph || h <= 0) h = vw > 0 && vh > 0 && w > 0 ? w * vh / vw : vh;
-  if (w <= 0 || h <= 0) w = 300, h = 150;
+  // (a percentage is of the box it is drawn in: as an image, that is no length of its own)
+  bool hasW = w > 0 && !pw, hasH = h > 0 && !ph, ratio = vw > 0 && vh > 0;
+  if (hasW && hasH) {
+  } else if (hasW) h = ratio ? w * vh / vw : 150;
+  else if (hasH) w = ratio ? h * vw / vh : 300;
+  else if (ratio) {
+    w = vw, h = vh;
+    if (ratioOnly) *ratioOnly = true;
+  } else w = 300, h = 150;
   outW = w, outH = h;
   return true;
+}
+
+void SvgFitRoot(ID2D1SvgDocument* doc, float natW, float natH) {
+  ComPtr<ID2D1SvgElement> root;
+  if (!doc || (doc->GetRoot(&root), !root)) return;
+  D2D1_SVG_LENGTH full{100, D2D1_SVG_LENGTH_UNITS_PERCENTAGE};
+  root->SetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &full, sizeof(full));
+  root->SetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &full, sizeof(full));
+  if (!root->IsAttributeSpecified(L"viewBox") && natW > 0 && natH > 0) {
+    D2D1_SVG_VIEWBOX vb{0, 0, natW, natH};
+    root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb, sizeof(vb));
+  }
 }
 
 void ImageView::ResetResources() {
@@ -417,6 +439,7 @@ void ImageView::Paint(Canvas& c) {
       stream.Attach(SHCreateMemStream((const BYTE*)text.data(), (UINT)text.size()));
       ComPtr<ID2D1SvgDocument> sd;
       if (!stream || FAILED(dc5->CreateSvgDocument(stream.Get(), D2D1::SizeF(sw, sh), &sd))) return false;
+      SvgFitRoot(sd.Get(), sw, sh);  // (drawn at sw x sh, scaled uniformly)
       out = sd;
       return true;
     };
