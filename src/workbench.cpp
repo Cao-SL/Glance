@@ -4528,6 +4528,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
       logview::Shutdown();  // (its readers and filters stop and are joined)
       cli::Shutdown();      // (launchers waiting for files of this window are released)
+      print::Shutdown();    // (a print still running is withdrawn, its half-written file deleted)
       watcher_.reset();
       PostQuitMessage(0);
       return 0;

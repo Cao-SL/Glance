@@ -454,10 +454,12 @@ struct TextJob : Job {
   size_t a = 0, b = 0;
   bool rect = false;                   // a rectangular selection (its pieces joined): not coloured
   std::shared_ptr<HugeDoc> huge;       // or a huge file's lines
+  uint64_t hugeLines = 1;              // (its line count when the job started: LineCount reads UI-thread state)
   uint64_t firstNo = 1;                // the number of the first printed line
   Scintilla::ILexer5* lex = nullptr;   // (Run releases it)
   std::shared_ptr<Pal> pal;
   int tabWidth = 4;
+  std::atomic<bool> workerDone{false};  // the worker has returned (a cancelled job: its file deleted)
   ~TextJob() override {
     if (lex) {  // (never run: released through Run with nothing to do)
       std::vector<uint8_t> st;
@@ -523,6 +525,13 @@ void Pieces(const wstring& w, std::vector<std::pair<size_t, size_t>>& out) {
   size_t i = 0, n = w.size();
   do {
     size_t e = std::min(n, i + kPiece);
+    if (e < n) {  // after a space near the end when there is one (a word is not cut by the piece's own wrap)
+      for (size_t k = e; k > i + kPiece / 2 && k > e - 512; k--)
+        if (w[k - 1] == L' ' || w[k - 1] == L'\t') {
+          e = k;
+          break;
+        }
+    }
     if (e < n && e > i + 1 && IS_HIGH_SURROGATE(w[e - 1])) e--;
     out.push_back({i, e});
     i = e;
@@ -550,6 +559,7 @@ class CodeWriter {
   int rows_ = 1;  // per page
   std::vector<uint8_t> styles_;  // of *text (lexed)
   uint64_t lastPost_ = 0;
+  bool changed_ = false;  // a huge file was saved while it was being read
   wstring lastText_;
 
  public:
@@ -579,7 +589,10 @@ class CodeWriter {
       string u8;
       j_.huge->ForEachLine(from.line, [&](uint64_t line, std::string_view bytes) {
         if (j_.cancel) return false;
-        if (bytes.empty() && line > 0 && line + 1 >= j_.huge->LineCount()) return false;  // (no empty last line)
+        // saved meanwhile (the file is replaced and indexed again): the rest would be of another text
+        if (j_.huge->Saving() || !j_.huge->Indexed()) return !(changed_ = true);
+        if (line >= j_.hugeLines) return false;
+        if (bytes.empty() && line > 0 && line + 1 >= j_.hugeLines) return false;  // (no empty last line)
         u8 = ToUtf8(bytes.data(), bytes.size(), j_.huge->fmt);
         return fn(line, 0, u8, nullptr);
       });
@@ -635,8 +648,27 @@ class CodeWriter {
     return true;
   }
 
-  // The rows a piece takes.
-  int Rows(const wchar_t* p, size_t n, bool ascii) {
+  // Bold / italic of the styles st (one per unit) on l from unit `at` on: as drawn (a bold fallback face, e.g. Thai
+  // or Arabic, is wider than the regular one, so the rows are counted with them too).
+  void Faces(IDWriteTextLayout* l, const uint8_t* st, size_t n, UINT32 at = 0) {
+    if (styles_.empty() || !st) return;
+    const Pal& pal = *j_.pal;
+    size_t i = 0;
+    while (i < n) {
+      size_t e = i + 1;
+      while (e < n && st[e] == st[i]) e++;
+      uint8_t s = st[i];
+      if (pal.on[s]) {
+        DWRITE_TEXT_RANGE r{at + (UINT32)i, (UINT32)(e - i)};
+        if (pal.bold[s]) l->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r);
+        if (pal.italic[s]) l->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r);
+      }
+      i = e;
+    }
+  }
+
+  // The rows a piece takes (st: its styles).
+  int Rows(const wchar_t* p, const uint8_t* st, size_t n, bool ascii) {
     if (!n) return 1;
     if (ascii) {
       size_t col = 0, tw = (size_t)std::clamp(j_.tabWidth, 1, 16);
@@ -660,6 +692,7 @@ class CodeWriter {
     }
     ComPtr<IDWriteTextLayout> l;
     if (FAILED(gfx::DW()->CreateTextLayout(p, (UINT32)n, fmt_.Get(), textW_, 1e7f, &l))) return 1;
+    Faces(l.Get(), st, n);
     DWRITE_TEXT_METRICS m{};
     l->GetMetrics(&m);
     return std::max(1, (int)m.lineCount);
@@ -683,7 +716,7 @@ class CodeWriter {
     bodyH_ = bodyBottom - bodyTop_;
     rows_ = std::max(1, (int)std::floor((bodyH_ + 0.01f) / lineH_));
     uint64_t lastNo = j.firstNo;
-    if (j.huge) lastNo = j.firstNo + std::max<uint64_t>(1, j.huge->LineCount()) - 1;
+    if (j.huge) lastNo = j.firstNo + std::max<uint64_t>(1, j.hugeLines) - 1;
     else lastNo = j.firstNo + (uint64_t)std::count(j.text->begin() + j.a, j.text->begin() + j.b, '\n');
     int digits = std::max(3, (int)std::to_string(lastNo).size());
     numW_ = j.o.lineNumbers ? digits * charW_ : 0;
@@ -692,7 +725,7 @@ class CodeWriter {
     // pass 1: where each page starts
     std::vector<PageStart> pages;
     int onPage = rows_;
-    uint64_t total = j.huge ? std::max<uint64_t>(1, j.huge->LineCount()) : std::max<size_t>(1, j.b - j.a);
+    uint64_t total = j.huge ? std::max<uint64_t>(1, j.hugeLines) : std::max<size_t>(1, j.b - j.a);
     double base = styles_.empty() ? 0 : 20, span = 100 - base;
     wstring w;
     std::vector<uint8_t> ws;
@@ -702,7 +735,7 @@ class CodeWriter {
       Decode(u8, st, w, ws, ascii);
       Pieces(w, pcs);
       for (uint32_t k = 0; k < pcs.size(); k++) {
-        int r = Rows(w.data() + pcs[k].first, pcs[k].second - pcs[k].first, ascii), skip = 0;
+        int r = Rows(w.data() + pcs[k].first, ws.data() + pcs[k].first, pcs[k].second - pcs[k].first, ascii), skip = 0;
         while (r > 0) {
           if (onPage >= rows_) {
             pages.push_back({line, off, k, (uint32_t)skip});
@@ -717,6 +750,7 @@ class CodeWriter {
       return true;
     });
     if (j.cancel) return End(0, L"", L"cancelled");
+    if (changed_) return Changed();
     if (pages.empty()) return End(1, L"没有可打印的内容", L"error empty");
     int count = (int)pages.size();
     wstring err;
@@ -742,6 +776,7 @@ class CodeWriter {
         return true;
       });
       if (j.cancel) return Cancelled();
+      if (changed_) return Changed();
       if (FAILED(hr)) return Fail(L"打印失败" + HrText(hr), hr);
     }
     Post(j.t.outFile.empty() ? L"正在发送到打印机…" : L"正在写入文件…", true);
@@ -764,6 +799,11 @@ class CodeWriter {
     if (spool_) spool_->Cancel();
     DropFile();
     End(0, L"", L"cancelled");
+  }
+  void Changed() {
+    if (spool_) spool_->Cancel();
+    DropFile();
+    End(1, L"文件在打印期间被保存，已停止打印，请重新打印", L"error changed");
   }
   void Fail(const wstring& msg, HRESULT hr) {
     if (spool_) spool_->Cancel();
@@ -866,9 +906,12 @@ void StartText(std::shared_ptr<TextJob> j) {
   Running() = j;
   Show(j, L"正在准备打印…");
   std::thread([j] {
-    CodeWriter w(*j);
-    w.keep = j;
-    w.Run();
+    {
+      CodeWriter w(*j);
+      w.keep = j;
+      w.Run();
+    }
+    j->workerDone = true;
   }).detach();
 }
 
@@ -1066,6 +1109,9 @@ Source Active() {
     case DocKind::Huge:
       if (!d->huge) return s.why = L"文档仍在读取", s;
       if (!d->huge->Indexed()) return s.why = L"文件仍在建立索引，请稍后再打印", s;
+      if (d->huge->Saving()) return s.why = L"文件正在保存，请稍后再打印", s;
+      // (a huge file is printed from the file itself: its unsaved edits would be missing)
+      if (d->huge->Edited()) return s.why = L"文件有未保存的修改，请先保存再打印", s;
       s.kind = Source::Huge;
       s.doc = dp;
       return s;
@@ -1117,6 +1163,7 @@ wstring Start(const Source& s, const Target& t, const Opts& o) {
     if (d->kind == DocKind::Diff && !lang) lang = LangById(L"diff");
     if (s.kind == Source::Huge) {
       j->huge = d->huge;
+      j->hugeLines = std::max<uint64_t>(1, d->huge->LineCount());
       j->pal = LightPal(nullptr, true);
     } else {
       auto text = std::make_shared<string>(DocText(d));
@@ -1359,6 +1406,24 @@ std::vector<wstring> Words(const wstring& s) {
 }  // namespace
 
 bool CanPrint() { return Active().kind != Source::None; }
+
+bool Reading(const HugeDoc* h) {
+  auto t = std::dynamic_pointer_cast<TextJob>(Running());
+  return t && h && t->huge.get() == h && !t->workerDone;
+}
+
+// The window is closing: a job still running is withdrawn and its half-written file deleted (the process end would
+// cut it off and leave an empty file). A text job's worker is waited for (it stops at its next line or page).
+void Shutdown() {
+  std::shared_ptr<Job> j = Running();
+  if (!j) return;
+  j->cancel = true;
+  if (auto m = std::dynamic_pointer_cast<MdJob>(j)) {
+    if (!m->inStep) MdEnd(m, 0, L"", L"cancelled", true);
+  } else if (auto t = std::dynamic_pointer_cast<TextJob>(j)) {
+    for (uint64_t end = NowMs() + 3000; !t->workerDone && NowMs() < end;) Sleep(10);
+  }
+}
 
 void PrintActive() {
   static bool asking = false;  // (the dialogs are up: a second request from a message handled under them is dropped)

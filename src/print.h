@@ -14,9 +14,15 @@
 #pragma once
 #include "base.h"
 
+class HugeDoc;
+
 namespace print {
 bool CanPrint();     // the active view can be printed
 void PrintActive();  // file.print: the dialog, then the job in the background
+// A huge file is being read by a print job on a worker: it must not be saved now (the save lets go of the file
+// the worker reads).
+bool Reading(const HugeDoc* h);
+void Shutdown();     // the window closes: a running job is cancelled (its half-written file deleted)
 // Remote op (tests; never a real printer unless printer= names one): print to <out.pdf> [sel] [nolines] [noframe]
 // [pages=a-b] [copies=n] [printer=<name>] — the active view without the dialog to "Microsoft Print to PDF" (the
 // file is written by that printer); print state: "busy <progress>" | "idle <last message>"; print cancel.

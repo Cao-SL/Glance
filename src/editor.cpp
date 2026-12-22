@@ -33,6 +33,7 @@
 #include "markdown.h"
 #include "mdedit.h"
 #include "mermaid.h"
+#include "print.h"
 #include "proc.h"
 #include "quickpick.h"
 #include "scm.h"
@@ -2482,6 +2483,10 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   started = std::chrono::steady_clock::now();  // (the cost of the write, for auto-save: not the time spent in a dialog)
   if (d->kind == DocKind::Huge) {
     if (!d->huge->Edited() && target == d->path) return true;
+    if (print::Reading(d->huge.get())) {  // (the print job reads the file on a worker; a save would replace it under it)
+      if (!autoSave) g_wb->Notify(L"此文件正在打印，打印完成或取消后再保存", 1);
+      return false;
+    }
     g_wb->Notify(L"正在保存 " + PathName(target) + L"...");
     std::weak_ptr<Doc> wd = g_wb->Share(d);
     // registered as a write in flight like a text save to a network path (closing the tab or the window waits for it,
