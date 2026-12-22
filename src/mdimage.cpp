@@ -4,6 +4,8 @@
 #include <shlwapi.h>
 
 #include "imageview.h"
+#include "mdnet.h"
+#include "svgtext.h"
 #include "textio.h"
 
 namespace mdimg {
@@ -13,6 +15,7 @@ constexpr size_t kBudget = 256u << 20;  // decoded pixels kept (bytes)
 constexpr int kMaxDim = 2560;           // decoded bitmaps are scaled down to this on their longer side
 constexpr size_t kMaxEntries = 600;
 constexpr uint64_t kSvgMaxBytes = 8u << 20;
+constexpr int kNetWorkers = 4;          // network images are fetched side by side, apart from the local files
 
 struct Entry {
   wstring path;
@@ -23,6 +26,7 @@ struct Entry {
   // often the same error came again while the file stayed the same; such an error is looked at again (Revalidate)
   bool inUse = false;
   int errAgain = 0;
+  bool retry = false;  // Error of a network image that may load later: asked for again, less and less often
   wstring err;
   uint64_t stamp = 0;  // write time and size of the file the data came from
   std::shared_ptr<ImageView::Pixels> px;
@@ -51,6 +55,7 @@ struct Result {
   int w = 0, h = 0;
   bool svg = false, ratioOnly = false;
   bool inUse = false;  // Error: another program has the file open without sharing it (being written)
+  bool retry = false;  // Error: the network failed
   wstring err;
   uint64_t stamp = 0;
   std::shared_ptr<ImageView::Pixels> px;
@@ -63,6 +68,8 @@ int g_nextListener = 1;
 std::mutex g_mu;
 std::deque<std::pair<wstring, Job>> g_queue;  // (key, job)
 bool g_running = false;
+std::deque<std::pair<wstring, Job>> g_netQueue;  // images fetched first (mdnet.h)
+int g_netRunning = 0;
 
 wstring Key(const wstring& path) { return Lower(path); }
 
@@ -79,6 +86,12 @@ Result Process(const wstring& key, const Job& j) {
   Result r;
   r.key = key;
   r.path = j.path;
+  bool net = mdnet::IsCachePath(j.path);
+  if (net && !(j.known && GetFileAttributesW(j.path.c_str()) != INVALID_FILE_ATTRIBUTES) &&  // (else: only decoded again)
+      !mdnet::Fetch(j.path, r.err, r.retry)) {
+    r.st = St::Error;
+    return r;
+  }
   WIN32_FILE_ATTRIBUTE_DATA fa{};
   if (!GetFileAttributesExW(j.path.c_str(), GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
     r.st = St::Missing;
@@ -92,7 +105,7 @@ Result Process(const wstring& key, const Job& j) {
     r.unchanged = true;
     return r;
   }
-  if (PathExt(j.path) == L"svg") {
+  if (net ? mdnet::LooksLikeSvg(j.path) : PathExt(j.path) == L"svg") {
     auto text = std::make_shared<string>();
     float w = 0, h = 0;
     if (!ReadAll(j.path, *text, kSvgMaxBytes + 1) || text->size() > kSvgMaxBytes) {
@@ -111,6 +124,7 @@ Result Process(const wstring& key, const Job& j) {
         w *= k, h *= k;
       }
       r.w = std::max(1, (int)std::lround(w)), r.h = std::max(1, (int)std::lround(h));
+      *text = SvgPrepare(*text);
       r.svgText = text;
     }
     return r;
@@ -132,6 +146,23 @@ Result Process(const wstring& key, const Job& j) {
 
 void Deliver(Result& r);
 
+void NetWork() {
+  for (;;) {
+    std::pair<wstring, Job> j;
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      if (g_netQueue.empty()) {
+        g_netRunning--;
+        return;
+      }
+      j = std::move(g_netQueue.front());
+      g_netQueue.pop_front();
+    }
+    auto r = std::make_shared<Result>(Process(j.first, j.second));
+    RunOnUI([r] { Deliver(*r); });
+  }
+}
+
 void Work() {
   for (;;) {
     std::pair<wstring, Job> j;
@@ -152,6 +183,14 @@ void Work() {
 void Enqueue(Entry& e, bool decode) {
   e.busy = true;
   std::lock_guard<std::mutex> l(g_mu);
+  if (mdnet::IsCachePath(e.path)) {
+    g_netQueue.push_back({Key(e.path), {e.path, e.stamp, decode}});
+    if (g_netRunning < kNetWorkers) {
+      g_netRunning++;
+      std::thread(NetWork).detach();
+    }
+    return;
+  }
   g_queue.push_back({Key(e.path), {e.path, e.stamp, decode}});
   if (!g_running) {
     g_running = true;
@@ -207,10 +246,12 @@ void Deliver(Result& r) {
   if (r.st == St::Missing && e.st == St::Missing) return;
   if (r.st == St::Error && e.st == St::Error && r.err == e.err && r.stamp == e.stamp) {  // (looked at again: the same)
     e.inUse = r.inUse;
+    e.retry = r.retry;
     e.errAgain++;
     return;
   }
   e.inUse = r.inUse;
+  e.retry = r.retry;
   e.errAgain = 0;
   e.st = r.st;
   e.w = r.w, e.h = r.h;
@@ -337,10 +378,24 @@ void Revalidate(const std::vector<wstring>& paths) {
     if (it == g_cache.end()) continue;
     Entry& e = it->second;
     if (e.busy || e.checkedAt + 1500 > now) continue;
+    if (mdnet::IsCachePath(p)) {  // (nobody changes a cache file; a failed download: after 30 s, 1 min … 8 min)
+      if (e.st == St::Error && e.retry && e.checkedAt + (30000ull << std::min(e.errAgain, 4)) < now) Enqueue(e, true);
+      continue;
+    }
     // an image that could not be read is read again although the file looks the same: one in use (being written)
     // for as long as it is, another error twice more (written without its time or size changing at the end)
     Enqueue(e, e.st == St::Error && (e.inUse || e.errAgain < 2));
   }
+}
+
+void Reload(const wstring& path) {
+  auto it = g_cache.find(Key(path));
+  if (it == g_cache.end() || it->second.busy) return;
+  Entry& e = it->second;
+  e.st = St::Loading;
+  e.stamp = 0;
+  Enqueue(e, true);
+  Notify(wstring(path));
 }
 
 void ReleaseTarget(ID2D1RenderTarget* rt) {

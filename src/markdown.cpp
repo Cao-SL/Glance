@@ -12,7 +12,9 @@
 #include "languages.h"
 #include "lexstyle.h"
 #include "mdhtml.h"
+#include "imageview.h"
 #include "mdimage.h"
+#include "mdnet.h"
 #include "mdzoom.h"
 #include "outline.h"
 #include "texmath.h"
@@ -32,8 +34,10 @@ struct MdRun {
 struct MdImg {
   uint32_t pos = 0;
   wstring src, alt;
-  wstring path;                // the local file ("" for remote images and unresolvable sources)
-  float attrW = 0, attrH = 0;  // <img width / height> (CSS px)
+  wstring path;                // the local file, or the cache file of a network / data: image (mdnet.h); "" when
+                               // network images are off or the source cannot be resolved
+  float attrW = 0, attrH = 0;  // <img width / height> (CSS px; attrW < 0: minus a fraction of the text's width)
+  float attrZoom = 1;          // <img style="zoom:50%"> (as Typora writes it)
   enum Kind : uint8_t { Ready, Loading, Missing, Error, Remote } kind = Loading;
   int natW = 0, natH = 0;  // natural size the layout used
   float w = 0, h = 0;      // laid out (DIPs)
@@ -162,6 +166,8 @@ wstring Slug(const wstring& text) {
   return s;
 }
 
+constexpr wchar_t kSizeMark[] = L"#glance-size=";  // (ImageSyntax: a size given with the image)
+
 bool IsRemoteSrc(const wstring& s) {
   return IStarts(s, L"http://") || IStarts(s, L"https://") || IStarts(s, L"//") || IStarts(s, L"data:");
 }
@@ -276,15 +282,22 @@ struct Parser {
       else runs.push_back({start, (uint32_t)t.size(), st, href});
     }
   }
-  // An image: a U+FFFC in the text (a remote image outside a link links to its URL)
-  void AddImage(const wstring& src, const wstring& alt, float w = 0, float h = 0) {
+  // An image: a U+FFFC in the text (a remote image that is not loaded links to its URL, outside a link)
+  void AddImage(const wstring& src, const wstring& alt, float w = 0, float h = 0, float zoom = 1) {
     Append(L"");
     MdImg im;
     im.src = Trim(src);
     im.alt = alt;
+    if (size_t at = im.src.rfind(kSizeMark); at != wstring::npos) {  // ![](file =100x40)
+      swscanf_s(im.src.c_str() + at + wcslen(kSizeMark), L"%fx%f", &w, &h);
+      im.src.resize(at);
+    }
     im.attrW = w, im.attrH = h;
-    if (IsRemoteSrc(im.src)) im.kind = MdImg::Remote;
-    else im.path = LocalTarget(im.src, dir, root);
+    im.attrZoom = zoom;
+    if (IsRemoteSrc(im.src)) {
+      im.path = mdnet::PathFor(im.src);
+      if (im.path.empty()) im.kind = MdImg::Remote;
+    } else im.path = LocalTarget(im.src, dir, root);
     im.pos = (uint32_t)curText->text.size();
     bool link = im.kind == MdImg::Remote && hrefs.empty() && !IStarts(im.src, L"data:");
     if (link) hrefs.push_back(IStarts(im.src, L"//") ? L"https:" + im.src : im.src);
@@ -514,12 +527,27 @@ void Parser::HtmlFragment(const wstring& raw, bool inlineMode) {
           if (curText && !curText->text.empty()) Append(L"\n");
           space = false;
         } else if (name == L"img") {
-          float w = (float)_wtof(attr(L"width").c_str()), h = (float)_wtof(attr(L"height").c_str());
-          if (attr(L"width").find(L'%') != wstring::npos) w = 0;
-          if (attr(L"height").find(L'%') != wstring::npos) h = 0;
+          wstring aw = attr(L"width"), ah = attr(L"height");
+          float zoom = 1;
+          wstring css = Lower(attr(L"style"));
+          for (size_t a = 0; a < css.size();) {  // style="width:300px; zoom:50%": before the attributes
+            size_t e = std::min(css.find(L';', a), css.size()), c = css.find(L':', a);
+            if (c < e) {
+              wstring k = Trim(css.substr(a, c - a)), v = Trim(css.substr(c + 1, e - c - 1));
+              bool num = !v.empty() && (iswdigit(v[0]) || v[0] == L'.') && v.find(L"em") == wstring::npos && v.find(L'v') == wstring::npos;
+              if (k == L"width" && num) aw = v;
+              else if (k == L"height" && num) ah = v;
+              else if (k == L"zoom" && num) zoom = (float)_wtof(v.c_str()) / (v.back() == L'%' ? 100.f : 1.f);
+            }
+            a = e + 1;
+          }
+          float w = (float)_wtof(aw.c_str()), h = (float)_wtof(ah.c_str());
+          if (aw.find(L'%') != wstring::npos) w = -std::clamp(w, 0.f, 100.f) / 100;
+          if (ah.find(L'%') != wstring::npos) h = 0;
+          if (!(zoom >= 0.01f && zoom <= 20)) zoom = 1;
           if (space && lastChar() != L'\n' && lastChar() != L' ') Append(L" ");
           space = false;
-          AddImage(attr(L"src"), attr(L"alt"), w, h);
+          AddImage(attr(L"src"), attr(L"alt"), w, h, zoom);
         } else if (name == L"a") {
           if (!close) hrefs.push_back(attr(L"href"));
           else if (!hrefs.empty()) hrefs.pop_back();
@@ -903,7 +931,7 @@ struct Fnv {
     }
     Val((uint32_t)t.imgs.size());
     for (auto& im : t.imgs) {
-      Val(im.pos), Val(im.attrW), Val(im.attrH), Val((uint8_t)(im.kind == MdImg::Remote));
+      Val(im.pos), Val(im.attrW), Val(im.attrH), Val(im.attrZoom), Val((uint8_t)(im.kind == MdImg::Remote));
       Str(im.src), Str(im.alt), Str(im.path);
     }
     Val((uint32_t)t.maths.size());
@@ -977,25 +1005,26 @@ string Hex(std::string_view s) {
 bool Mathy(std::string_view s) { return s.find_first_of("\\^_=+<>{}|") != string::npos; }
 bool SpaceOrPunct(char c) { return c == ' ' || c == '\t' || (c > 0 && c < 0x7F && ispunct((unsigned char)c)); }
 
+// The last character of the inline code at l[i] (to the matching run of backticks; without one, of the run)
+size_t SkipCode(const string& l, size_t i) {
+  size_t n = 0;
+  while (i + n < l.size() && l[i + n] == '`') n++;
+  for (size_t j = i + n; (j = l.find('`', j)) != string::npos;) {
+    size_t m = 0;
+    while (j + m < l.size() && l[j + m] == '`') m++;
+    if (m == n) return j + m - 1;
+    j += m;
+  }
+  return i + n - 1;
+}
+
 // \( … \) and \[ … \] within a line (outside inline code); false: unchanged
 bool InlineDelims(string& l) {
   if (l.find("\\(") == string::npos && l.find("\\[") == string::npos) return false;
   bool changed = false;
   for (size_t i = 0; i < l.size(); i++) {
-    if (l[i] == '`') {  // inline code: to the matching run of backticks
-      size_t n = 0;
-      while (i + n < l.size() && l[i + n] == '`') n++;
-      size_t j = i + n, e = string::npos;
-      while ((j = l.find('`', j)) != string::npos) {
-        size_t m = 0;
-        while (j + m < l.size() && l[j + m] == '`') m++;
-        if (m == n) {
-          e = j + m;
-          break;
-        }
-        j += m;
-      }
-      i = e == string::npos ? i + n - 1 : e - 1;
+    if (l[i] == '`') {
+      i = SkipCode(l, i);
       continue;
     }
     if (l[i] != '\\' || i + 1 >= l.size() || (l[i + 1] != '(' && l[i + 1] != '[') || Escaped(l, i)) continue;
@@ -1020,11 +1049,104 @@ bool InlineDelims(string& l) {
   }
   return changed;
 }
+
+// Image syntax CommonMark leaves as text but other editors read (outside inline code):
+//   ![x](my photo (1).png)   white space in the path          -> ![x](<my photo (1).png>)
+//   ![x](a.png =300x200)     a size (either may be left out)  -> ![x](<a.png#glance-size=300x200>)
+//   ![[a.png|300]]           an embedded file (Obsidian)      -> ![a.png](<a.png#glance-size=300x0>)
+// l unchanged: false.
+bool ImageSyntax(string& l) {
+  if (l.find("![") == string::npos) return false;
+  bool changed = false;
+  auto num = [](std::string_view s) { return s.size() <= 5 && s.find_first_not_of("0123456789") == string::npos; };
+  // "300x200", "300x", "x200" (and "300" when plain), as "#glance-size=300x200"
+  auto size = [&](std::string_view s, bool plain, string& mark) {
+    size_t x = s.find_first_of("xX");
+    if (x == string::npos && !plain) return false;
+    std::string_view a = s.substr(0, x), b = x == string::npos ? std::string_view() : s.substr(x + 1);
+    if ((a.empty() && b.empty()) || !num(a) || !num(b)) return false;
+    mark = "#glance-size=" + (a.empty() ? "0" : string(a)) + "x" + (b.empty() ? "0" : string(b));
+    return true;
+  };
+  for (size_t i = 0; i < l.size(); i++) {
+    if (l[i] == '`') {
+      i = SkipCode(l, i);
+      continue;
+    }
+    if (l[i] != '!' || i + 1 >= l.size() || l[i + 1] != '[' || Escaped(l, i)) continue;
+    string rep;
+    size_t end = 0;
+    if (i + 2 < l.size() && l[i + 2] == '[') {
+      size_t e = l.find("]]", i + 3);
+      if (e == string::npos) continue;
+      std::string_view in = std::string_view(l).substr(i + 3, e - i - 3);
+      size_t bar = in.find('|');
+      std::string_view file = in.substr(0, bar), opt = bar == string::npos ? std::string_view() : in.substr(bar + 1);
+      if (!file.empty() && file.back() == '\\') file.remove_suffix(1);  // (in a table: \|)
+      while (!file.empty() && file[0] == ' ') file.remove_prefix(1);
+      file = RTrim(file);
+      wstring w = Widen(file);
+      if (file.empty() || file.find_first_of("<>") != string::npos || (!IsImagePath(w) && PathExt(w) != L"svg")) continue;
+      string mark, alt(file);
+      if (!opt.empty() && !size(opt, true, mark)) alt = string(opt);
+      for (size_t k = 0; (k = alt.find_first_of("[]", k)) != string::npos; k += 2) alt.insert(k, 1, '\\');
+      rep = "![" + alt + "](<" + string(file) + mark + ">)";
+      end = e + 2;
+    } else {
+      size_t p = i + 2;
+      int depth = 1;
+      for (; p < l.size(); p++) {
+        if (l[p] == '\\') p++;
+        else if (l[p] == '[') depth++;
+        else if (l[p] == ']' && !--depth) break;
+      }
+      if (p + 1 >= l.size() || l[p + 1] != '(') continue;
+      size_t a = p + 2, e = a;
+      for (depth = 1; e < l.size(); e++) {
+        if (l[e] == '(') depth++;
+        else if (l[e] == ')' && !--depth) break;
+      }
+      if (e >= l.size()) continue;
+      std::string_view in = RTrim(std::string_view(l).substr(a, e - a));
+      while (!in.empty() && in[0] == ' ') in.remove_prefix(1);
+      if (in.empty() || in.find_first_of("<>") != string::npos) continue;
+      string title, mark;
+      if (char q = in.back(); q == '"' || q == '\'')
+        if (size_t o = in.find(string(" ") + q); o != string::npos && o + 2 < in.size()) {
+          title = string(in.substr(o));
+          in = RTrim(in.substr(0, o));
+        }
+      if (size_t o = in.rfind(" ="); o != string::npos && size(in.substr(o + 2), false, mark)) in = RTrim(in.substr(0, o));
+      if (in.empty() || (mark.empty() && in.find_first_of(" \t") == string::npos)) continue;  // (well-formed as it is)
+      rep = l.substr(i, a - i) + "<" + string(in) + mark + ">" + title + ")";
+      end = e + 1;
+    }
+    l.replace(i, end - i, rep);
+    i += rep.size() - 1;
+    changed = true;
+  }
+  return changed;
+}
+
+// Is there an image for ImageSyntax anywhere? (Without: the text is not split into lines for it.)
+bool OddImages(const string& in) {
+  for (size_t i = 0; (i = in.find("![", i)) != string::npos;) {
+    size_t e = std::min(in.find('\n', i), in.size());
+    if (i + 2 < in.size() && in[i + 2] == '[') return true;
+    size_t p = in.find("](", i);
+    if (p < e) {
+      size_t c = in.find_first_not_of(' ', p + 2);
+      if (c < e && in[c] != '<' && in.find_first_of(" \t", c) < std::min(in.find(')', c), e)) return true;
+    }
+    i += 2;
+  }
+  return false;
+}
 }  // namespace mathpre
 
 bool MathPrepass(const string& in, string& out) {
   using namespace mathpre;
-  if (in.find("\\(") == string::npos && in.find("\\[") == string::npos && in.find("$$") == string::npos) return false;
+  if (in.find("\\(") == string::npos && in.find("\\[") == string::npos && in.find("$$") == string::npos && !OddImages(in)) return false;
   std::vector<string> lines;
   for (size_t a = 0;;) {
     size_t e = in.find('\n', a);
@@ -1103,6 +1225,7 @@ bool MathPrepass(const string& in, string& out) {
     }
     // inline \( … \) and \[ … \]
     changed |= InlineDelims(l);
+    changed |= ImageSyntax(l);
   }
   if (!changed) return false;
   out.clear();
@@ -1210,6 +1333,7 @@ void DisposeBlocks(std::vector<std::unique_ptr<MdBlock>>& v) {
 }  // namespace
 
 MarkdownView::MarkdownView() : alive_(std::make_shared<int>(0)) {
+  mdnet::Init();
   imgListen_ = mdimg::Listen([this](const wstring& p) { ImageChanged(p); });
 }
 MarkdownView::~MarkdownView() {
@@ -1273,6 +1397,11 @@ void MarkdownView::Refresh() {
   }
   StartParse();
   Invalidate();
+}
+
+void MarkdownView::Reparse() {
+  text_.reset();
+  Refresh();
 }
 
 void MarkdownView::StartParse() {
@@ -1498,6 +1627,27 @@ class InlineBox final : public IDWriteInlineObject {
   float w_, h_, b_;
 };
 
+// The size of a loaded image, never wider than the text
+void FitImage(const MdImg& im, const mdimg::Info& info, float avail, float s, float& w, float& h) {
+  avail = std::max(avail, 24.f);
+  float full = avail < 50000 ? avail : 300 * s;  // (a table measuring its columns' natural width: CSS's default object size)
+  w = std::max(1, info.w) * s, h = std::max(1, info.h) * s;
+  float aw = im.attrW < 0 ? full * -im.attrW : im.attrW * s, ah = im.attrH * s;
+  if (aw > 0 && ah > 0) w = aw, h = ah;
+  else if (aw > 0) h = h * aw / w, w = aw;
+  else if (ah > 0) w = w * ah / h, h = ah;
+  else if (info.ratioOnly) h = h * full / w, w = full;  // an SVG of no size of its own fills the width, as in a browser
+  w *= im.attrZoom, h *= im.attrZoom;
+  if (w > avail) h = h * avail / w, w = avail;
+  w = std::max(1.f, w), h = std::max(1.f, h);
+}
+
+// What a placeholder calls an image: the start of a data: URI only
+wstring SrcName(const MdImg& im) {
+  if (IStarts(im.src, L"data:")) return L"内嵌图片 (data:)";
+  return im.src.size() > 300 ? im.src.substr(0, 300) + L"…" : im.src;
+}
+
 // The size an image takes: its natural size (CSS px or image pixels = DIPs, times the zoom, as browsers do), or
 // <img width/height>, never wider than the text; a placeholder box while it loads, or when it cannot be shown.
 void SizeImage(MdImg& im, float avail, float s) {
@@ -1509,12 +1659,12 @@ void SizeImage(MdImg& im, float avail, float s) {
   };
   if (im.kind == MdImg::Remote) {
     im.natW = im.natH = 0;
-    placeholder(!Trim(im.alt).empty() ? Trim(im.alt) : IStarts(im.src, L"data:") ? L"内嵌图片 (data:)" : im.src);
+    placeholder(!Trim(im.alt).empty() ? Trim(im.alt) : SrcName(im));
     return;
   }
   if (im.path.empty()) {
     im.kind = MdImg::Missing;
-    placeholder(L"无法定位图片: " + im.src);
+    placeholder(L"无法定位图片: " + SrcName(im));
     return;
   }
   mdimg::Info info = mdimg::Query(im.path);
@@ -1522,7 +1672,7 @@ void SizeImage(MdImg& im, float avail, float s) {
   switch (info.st) {
     case mdimg::St::Loading:
       im.kind = MdImg::Loading;
-      placeholder(!Trim(im.alt).empty() ? Trim(im.alt) : PathName(im.path));
+      placeholder(!Trim(im.alt).empty() ? Trim(im.alt) : mdnet::IsCachePath(im.path) ? SrcName(im) : PathName(im.path));
       return;
     case mdimg::St::Missing:
       im.kind = MdImg::Missing;
@@ -1530,22 +1680,13 @@ void SizeImage(MdImg& im, float avail, float s) {
       return;
     case mdimg::St::Error:
       im.kind = MdImg::Error;
-      placeholder(L"无法显示图片: " + im.src + (info.err.empty() ? L"" : L" (" + info.err + L")"));
+      placeholder(L"无法显示图片: " + SrcName(im) + (info.err.empty() ? L"" : L" (" + info.err + L")"));
       return;
     default: break;
   }
   im.kind = MdImg::Ready;
   im.label.clear();
-  float w = std::max(1, info.w) * s, h = std::max(1, info.h) * s;
-  if (im.attrW > 0 && im.attrH > 0) w = im.attrW * s, h = im.attrH * s;
-  else if (im.attrW > 0) h = h * im.attrW * s / w, w = im.attrW * s;
-  else if (im.attrH > 0) w = w * im.attrH * s / h, h = im.attrH * s;
-  else if (info.ratioOnly) {  // an SVG of no size of its own fills the width, as in a browser (300 when a table
-    float fw = avail < 50000 ? avail : 300 * s;  // measures its columns' natural width: CSS's default object size)
-    h = h * fw / w, w = fw;
-  }
-  if (w > avail) h = h * avail / w, w = avail;
-  im.w = std::max(1.f, w), im.h = std::max(1.f, h);
+  FitImage(im, info, avail, s, im.w, im.h);
 }
 }  // namespace
 
@@ -1746,14 +1887,9 @@ float TextHeight(const MdText& t, const MdFontMet& m, float avail, float fill = 
 float ImageHeight(const MdImg& im, float avail, float s) {
   mdimg::Info info;
   if (im.kind == MdImg::Remote || im.path.empty() || !mdimg::Peek(im.path, info) || info.st != mdimg::St::Ready) return 26 * s;
-  float w = std::max(1, info.w) * s, h = std::max(1, info.h) * s;
-  if (im.attrW > 0 && im.attrH > 0) w = im.attrW * s, h = im.attrH * s;
-  else if (im.attrW > 0) h = h * im.attrW * s / w, w = im.attrW * s;
-  else if (im.attrH > 0) w = w * im.attrH * s / h, h = im.attrH * s;
-  avail = std::max(avail, 24.f);
-  if (info.ratioOnly && im.attrW <= 0 && im.attrH <= 0) return std::max(1.f, h * avail / w);
-  if (w > avail) h = h * avail / w;
-  return std::max(1.f, h);
+  float w, h;
+  FitImage(im, info, avail, s, w, h);
+  return h;
 }
 
 float TextWithImages(const MdText& t, const MdFontMet& m, float avail, float s) {
@@ -2349,6 +2485,12 @@ bool MarkdownView::ZoomBlock(int block) {
   return true;
 }
 
+// The URL of a network image ("" for others)
+static wstring ImageUrl(const MdImg& im) {
+  if (!IsRemoteSrc(im.src) || IStarts(im.src, L"data:")) return {};
+  return IStarts(im.src, L"//") ? L"https:" + im.src : im.src;
+}
+
 bool MarkdownView::ZoomImage(int ref) {
   if (ref < 0 || ref >= (int)imgRefs_.size()) return false;
   const ImgRef& r = imgRefs_[ref];
@@ -2360,8 +2502,14 @@ bool MarkdownView::ZoomImage(int ref) {
   z->block = r.b->index;
   z->srcLine = r.b->srcLine;
   z->path = im.path;
+  if (mdnet::IsCachePath(im.path)) z->url = IStarts(im.src, L"data:") ? L"data:" : ImageUrl(im);
   z->imgIndex = r.i;
   z->title = PathName(im.path);
+  if (!z->url.empty()) {  // (the name in the URL)
+    wstring u = z->url.substr(0, z->url.find_first_of(L"?#"));
+    z->title = z->url == L"data:" ? L"内嵌图片" : PercentDecode(u.substr(u.rfind(L'/') + 1));
+    if (z->title.empty()) z->title = z->url;
+  }
   selecting_ = false;
   Capture(false);
   HideTip();
@@ -2991,7 +3139,13 @@ void MarkdownView::ContextMenu(float x, float y) {
   }
   int code = CodeBlockAt(x, y);
   int img = ImageAt(x, y);  // (the zoom viewer: ids 40-49)
-  if (img >= 0 && imgRefs_[img].t->imgs[imgRefs_[img].i].kind != MdImg::Ready) img = -1;
+  wstring imgUrl, imgReload;
+  if (img >= 0) {
+    const MdImg& im = imgRefs_[img].t->imgs[imgRefs_[img].i];
+    imgUrl = ImageUrl(im);
+    if (im.kind == MdImg::Error && !imgUrl.empty()) imgReload = im.path;
+    if (im.kind != MdImg::Ready) img = -1;
+  }
   if (code >= 0 && blocks_[code]->mmd && blocks_[code]->mmd->Drawn()) {  // a diagram: export it
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 40, L"放大查看\t双击");
@@ -3001,6 +3155,12 @@ void MarkdownView::ContextMenu(float x, float y) {
   else if (img >= 0) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 40, L"放大查看\t双击");
+  }
+  if (!imgUrl.empty()) {
+    if (img < 0) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (!imgReload.empty()) AppendMenuW(m, MF_STRING, 5, L"重新加载图片");
+    AppendMenuW(m, MF_STRING, 6, L"在浏览器中打开图片");
+    AppendMenuW(m, MF_STRING, 7, L"复制图片地址");
   }
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);  // Markdown -> HTML (mdhtml.h)
   AppendMenuW(m, MF_STRING | (text_ ? 0 : MF_GRAYED), 20, HasSelection() ? L"复制为富文本 (选中内容)" : L"复制为富文本 (全文)");
@@ -3021,6 +3181,9 @@ void MarkdownView::ContextMenu(float x, float y) {
   else if (cmd == 2) SelectAll();
   else if (cmd == 3) Copy(link);
   else if (cmd == 4) CopyCode(code);
+  else if (cmd == 5) mdimg::Reload(imgReload);
+  else if (cmd == 6) OpenUrl(imgUrl);
+  else if (cmd == 7) Copy(imgUrl);
   else if (cmd >= 10 && cmd <= 13) DiagramAction(code, cmd - 9);
   else if (cmd == 30 && onOpenFind) onOpenFind(FindSeed());
   else if (cmd == 20) CopyRich();

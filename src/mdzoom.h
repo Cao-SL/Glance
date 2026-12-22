@@ -25,6 +25,7 @@ struct MdZoom {
   wstring note;                         // the newest source cannot be drawn: why (the last good build shows)
   // image: its file; the full-resolution pixels of a raster one and their bitmap on the pane's render target
   wstring path;
+  wstring url;       // a network image's address ("data:" for an embedded one): path is only its cache file
   int imgIndex = 0;  // the image's index in its text (to find it again)
   std::shared_ptr<ImageView::Pixels> px;
   bool decoding = false;

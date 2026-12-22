@@ -54,7 +54,7 @@ const wstring& TestText();
 wstring Remote(const wstring& arg);
 
 // ---- implemented in markdown.cpp (the preview's own pieces, so both agree)
-bool MathPrepass(const string& in, string& out);  // \(…\) / \[…\] / $$ blocks as md4c reads them
+bool MathPrepass(const string& in, string& out);  // \(…\) / \[…\] / $$ blocks and image paths with spaces as md4c reads them; an image's size: "#glance-size=WxH" on its path
 wstring Slug(const wstring& heading);              // GitHub-style anchor
 wstring LocalTarget(const wstring& target, const wstring& dir, const wstring& root);  // a link / image's local file
 struct SynSpan {

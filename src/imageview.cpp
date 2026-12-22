@@ -6,6 +6,7 @@
 
 #include "editor.h"
 #include "languages.h"
+#include "svgtext.h"
 
 bool IsImagePath(const wstring& path) {
   static const wchar_t* exts[] = {L"png",  L"jpg", L"jpeg", L"jfif", L"jpe", L"gif",  L"bmp",  L"dib", L"ico", L"cur",
@@ -202,6 +203,7 @@ void ImageView::LoadSvg() {
   svgText_ = src ? DocText(src.get()) : string();
   svgW_ = svgH_ = 0;
   if (!SvgNaturalSize(svgText_, svgW_, svgH_)) error_ = L"不是有效的 SVG 文档";
+  else svgText_ = SvgPrepare(svgText_);
 }
 
 bool SvgNaturalSize(const string& text, float& outW, float& outH, bool* ratioOnly) {

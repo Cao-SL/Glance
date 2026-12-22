@@ -258,7 +258,7 @@ std::vector<MarkdownView::ZoomBtn> MarkdownView::ZoomButtons() {
   if (diagram) {
     add(BtnMore, ib);
     if (copy) add(BtnCopy, ib);
-  } else add(BtnOpen, ib);
+  } else if (zv_->url != L"data:") add(BtnOpen, ib);
   if (fitGroup) {
     x -= gap;
     add(BtnActual, wActual);
@@ -295,7 +295,11 @@ void MarkdownView::ZoomPress(int id) {
       if (z.kind == MdZoom::Diagram) DiagramAction(z.block, mermaid::ExCopyImage);
       break;
     case BtnOpen: {
-      wstring path = z.path;
+      wstring path = z.path, url = z.url;
+      if (!url.empty()) {
+        if (url != L"data:") OpenUrl(url);
+        break;
+      }
       ZoomClose();
       if (g_wb) g_wb->OpenFile(path);
       break;
@@ -327,11 +331,11 @@ void MarkdownView::ZoomMenu(float x, float y, bool levels) {
     AppendMenuW(m, MF_STRING | (!z.fit && std::abs(s - 1) < 0.005f ? MF_CHECKED : 0), 47, L"实际大小 (100%)\t1");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     if (z.kind == MdZoom::Diagram) mermaid::AppendExportItems(m, 10);
-    else {
-      AppendMenuW(m, MF_STRING, 42, L"在标签页中打开图片");
-      AppendMenuW(m, MF_STRING, 43, L"复制图片路径");
+    else if (z.url != L"data:") {
+      AppendMenuW(m, MF_STRING, 42, z.url.empty() ? L"在标签页中打开图片" : L"在浏览器中打开图片");
+      AppendMenuW(m, MF_STRING, 43, z.url.empty() ? L"复制图片路径" : L"复制图片地址");
     }
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (z.url != L"data:") AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 48, L"关闭\tEsc");
   }
   if (ProbeMenu(m)) return;
@@ -351,8 +355,8 @@ void MarkdownView::ZoomMenu(float x, float y, bool levels) {
   else if (cmd >= 10 && cmd <= 13 && zv_->kind == MdZoom::Diagram) DiagramAction(zv_->block, cmd - 9);
   else if (cmd == 42) ZoomPress(BtnOpen);
   else if (cmd == 43) {
-    Copy(zv_->path);
-    if (g_wb) g_wb->Notify(L"已复制图片路径");
+    Copy(zv_->url.empty() ? zv_->path : zv_->url);
+    if (g_wb) g_wb->Notify(zv_->url.empty() ? L"已复制图片路径" : L"已复制图片地址");
   }
 }
 
@@ -526,7 +530,7 @@ void MarkdownView::ZoomMouseMove(float x, float y) {
   if (hb != z.hoverBtn) {
     z.hoverBtn = hb;
     const BtnInfo* bi = Info(hb);
-    if (bi) ShowTip(hwnd, bi->tip);
+    if (bi) ShowTip(hwnd, hb == BtnOpen && !z.url.empty() ? L"在浏览器中打开图片" : bi->tip);
     else HideTip();
     Invalidate();
   }

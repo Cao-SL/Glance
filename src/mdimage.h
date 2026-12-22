@@ -1,4 +1,4 @@
-// Images of the Markdown preview: local files decoded with WIC (SVG rendered with Direct2D) on one background
+// Images of the Markdown preview: local files (and the cache files of network and data: images, mdnet.h) decoded with WIC (SVG rendered with Direct2D) on one background
 // worker, cached per path (with the file's time and size: a changed file is decoded again), decoded pixels kept
 // within a memory budget (the least recently drawn are dropped first and decoded again when drawn).
 // All functions are for the UI thread.
@@ -25,6 +25,8 @@ bool Draw(ID2D1RenderTarget* rt, const wstring& path, D2D1_RECT_F dst);
 void ReleaseTarget(ID2D1RenderTarget* rt);
 // Checks (in the background) whether these files changed since they were read; changed ones load again.
 void Revalidate(const std::vector<wstring>& paths);
+// Loads the image again from the start (a failed download, on the user's wish).
+void Reload(const wstring& path);
 // Called with the path whenever an image's state, size or pixels change.
 int Listen(std::function<void(const wstring& path)> f);
 void Unlisten(int id);

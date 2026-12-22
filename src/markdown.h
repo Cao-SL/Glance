@@ -24,6 +24,7 @@ class MarkdownView : public Pane {
   ~MarkdownView();
   void SetDoc(DocPtr preview);  // preview doc (source weak ref inside)
   void Refresh();               // re-read source text (debounced by caller)
+  void Reparse();               // the same text again (what images are shown changed)
   void ScrollToSourceLine(int line);
   Doc* Current() const { return doc_.get(); }
   void ApplyZoom(int zoom);

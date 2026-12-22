@@ -37,6 +37,7 @@
 #include "markdown.h"
 #include "mdedit.h"
 #include "mdhtml.h"
+#include "mdnet.h"
 #include "print.h"
 #include "htmlmd.h"
 #include "mermaid.h"
@@ -3052,6 +3053,12 @@ void Workbench::SettingsMenu(int selected) {
         },
         true);
   }
+  toggle(L"Markdown: 显示网络图片", L"markdown", L"remoteImages", true, L"预览时下载 http(s) 图片；关闭后只显示带链接的占位",
+         [this](bool on) {
+           mdnet::SetEnabled(on);
+           for (auto& g : groups_)
+             if (g->md) g->md->Reparse();
+         }, true);
   toggle(L"终端: 选中即复制", L"terminal", L"copyOnSelect", false, L"", nullptr, true);
   {
     int size = settings::GetInt(L"terminal", L"fontSize", 13);

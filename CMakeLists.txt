@@ -47,7 +47,7 @@ add_executable(glance WIN32 ${APP_SRC} ${CMAKE_SOURCE_DIR}/res/glance.rc)
 target_include_directories(glance PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(glance PRIVATE /W3 /wd4244 /wd4267 /wd4996)
 target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
-  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp)
+  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp)
 target_link_options(glance PRIVATE /MANIFEST:NO)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(glance PRIVATE /O2)

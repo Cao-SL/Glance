@@ -799,6 +799,13 @@ int LeaveSpan(MD_SPANTYPE t, void*, void* u) {
     R->r.images++;
     string extra;
     int item = -1;
+    if (size_t at = R->imgSrc.rfind("#glance-size="); at != string::npos) {  // (MathPrepass)
+      int w = 0, h = 0;
+      sscanf_s(R->imgSrc.c_str() + at, "#glance-size=%dx%d", &w, &h);
+      if (w > 0) extra += " width=\"" + Int(w) + "\"";
+      if (h > 0) extra += " height=\"" + Int(h) + "\"";
+      R->imgSrc.resize(at);
+    }
     string src = R->ImageSrc(R->imgSrc, extra, item);
     string& out = R->out;
     out += "<img src=\"";
