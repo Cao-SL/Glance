@@ -112,8 +112,8 @@ Windows 11 的右键菜单第一层只接受带签名包的扩展，所以“用
 安装包也可以不带界面运行：
 
 ```powershell
-Glance-0.5.0-setup.exe /S                      # 静默安装（升级时沿用上次的选择）
-Glance-0.5.0-setup.exe /S /D=D:\Tools\Glance /MENU=1 /STARTMENU=1 /DESKTOP=0 /PATH=0
+Glance-0.6.0-setup.exe /S                      # 静默安装（升级时沿用上次的选择）
+Glance-0.6.0-setup.exe /S /D=D:\Tools\Glance /MENU=1 /STARTMENU=1 /DESKTOP=0 /PATH=0
 & "$env:LOCALAPPDATA\Programs\Glance\uninstall.exe" /uninstall /S          # 静默卸载；加 /PURGE 同时删除设置和数据
 ```
 
