@@ -7,6 +7,7 @@
 #include "base.h"
 #include "cli.h"
 #include "gfx.h"
+#include "jumplist.h"
 #include "settings.h"
 #include "textio.h"
 #include "workbench.h"
@@ -180,6 +181,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     return 1;
   }
   wb->Restore(args);
+  jumplist::Update();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0)) {

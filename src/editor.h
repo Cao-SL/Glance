@@ -184,6 +184,12 @@ class EditorGroup : public Pane {
 
   // code intelligence (current document)
   bool GoToDefinition();             // at the caret; false when nothing was found
+  sptr_t CaretPos() const { return sci(SCI_GETCURRENTPOS); }
+  void GoToTypeDefinition();  // at the caret: the declaration of the type of the thing there
+  void GoToImplementation();  // at the caret: what implements or overrides it
+  // test hook: "at" shows the hover tip of the name at the caret as if the mouse rested there; "" = the tip shown last
+  wstring TestTip(const wstring& arg);
+  wstring TestSuggest();  // test hook: whether the completion list is up, and the list shown last ("members ..." / "words ...")
   wstring WordAtCaret() const;       // identifier under the caret
   void RefreshSemantic();            // re-color the visible range soon
   const sym::DocSymbols* Symbols();  // symbols of the current text document (nullptr if unsupported)
@@ -251,6 +257,9 @@ class EditorGroup : public Pane {
   bool wrap_ = false;
   bool identStyles_[256] = {};
   sptr_t linkStart_ = -1, linkEnd_ = -1;  // Ctrl+hover link range
+  sptr_t dwellPos_ = -1;                  // where the mouse rests (hover tips that arrive later)
+  string lastTip_;                        // the hover tip shown last (test hook)
+  string lastSuggest_;                    // the completion list shown last (test hook)
 
   // merge conflicts (see ConflictCount)
   std::vector<conflict::Block> conflicts_;  // of attached_, as of the last scan
@@ -277,6 +286,12 @@ class EditorGroup : public Pane {
   bool WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const;
   std::vector<sym::Location> DefinitionsAt(sptr_t pos, sptr_t* ws = nullptr, sptr_t* we = nullptr);
   bool GoToDefinitionAt(sptr_t pos);
+  bool GoToDefinitionByName(sptr_t pos, bool candidates);  // the name-based lookup (sym::); candidates: never jumps
+  bool JumpAt(sptr_t pos, int what);                       // what: lang::service::Jump
+  void SuggestWords(bool manual);                          // completion from the document's words and the index
+  void SuggestMembers(sptr_t ws, bool manual);             // completion after "." from the language's resolver
+  bool MemberAccessBefore(sptr_t pos);  // "." ends there, or in C and C++ "->" or "::"
+  void ShowNameTip(sptr_t pos);                            // its hover tip
   bool OpenImportAt(sptr_t pos);
   void SetLink(sptr_t a, sptr_t b);
   void ShowDefinitionTip(sptr_t pos);
@@ -288,6 +303,9 @@ class EditorGroup : public Pane {
   float TabsH() const { return 35; }
   float CrumbsH() const;  // the breadcrumbs bar under the tabs (0: not shown)
   void Attach(Doc* d);
+  void LetGo(Doc* d);
+  void ShowNothing();
+  void TabsClosed();
   void SaveState();
   void RestoreState(Doc* d);
   void ApplyGoto(int line, int col, int len);

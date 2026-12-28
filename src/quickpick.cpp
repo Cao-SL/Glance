@@ -3,9 +3,84 @@
 #include "commands.h"
 #include "editor.h"
 #include "files.h"
+#include "lang/core/index.h"
 #include "workbench.h"
 
+#include <emmintrin.h>
+
 static const float kRowH = 24;
+
+// ---- file query (names in the workspace index) ----
+static constexpr size_t kFileRows = 200;       // best matches shown
+static constexpr size_t kInlineFiles = 10000;  // up to this many paths are matched at once on the UI thread (< 1 ms)
+
+struct QuickPick::FileQuery {
+  std::shared_ptr<const fileindex::List> list;
+  wstring text;
+  int gotoLine = 0;
+  std::shared_ptr<const FileQuery> base;  // a finished query on the same list whose text this one extends
+  std::atomic<bool> cancel{false};
+  // results
+  std::vector<uint32_t> hits;  // every match, in list order: all a longer text can match
+  std::vector<uint32_t> top;   // the best ones, best first
+  // workspace symbols instead of files (list is null then)
+  std::shared_ptr<const lang::index::Snapshot> symbols;
+  std::vector<lang::index::DeclHit> decls;
+  double ms = 0, showMs = 0;  // matching, and listing the result on the UI thread (for the test hooks)
+
+  static double Ms() {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return t.QuadPart * 1000.0 / f.QuadPart;
+  }
+
+  ~FileQuery() { fileindex::Release(std::move(list)); }
+
+  bool Extends(const FileQuery& q) const { return q.list == list && text.compare(0, q.text.size(), q.text) == 0; }
+
+  // Any thread; false when cancelled.
+  bool Run() {
+    const double t0 = Ms();
+    if (symbols) {  // (short queries stay focused on types and functions)
+      decls = symbols->Fuzzy(text, 300, text.size() >= 3, &cancel);
+      ms = Ms() - t0;
+      return !cancel;
+    }
+    struct Hit {
+      int score;
+      uint32_t len, idx;
+    };
+    std::vector<Hit> found;
+    const FuzzyPattern pat(text);
+    const auto& L = *list;
+    const size_t n = base ? base->hits.size() : L.size();
+    auto at = [&](size_t k) { return base ? base->hits[k] : (uint32_t)k; };
+    for (size_t k = 0; k < n; k++) {
+      if (k % 2048 == 0 && cancel) return false;
+      if (k + 8 < n) {  // (the characters of the paths are the memory this waits for)
+        const char* next = (const char*)L[at(k + 8)].data();
+        _mm_prefetch(next, _MM_HINT_T0);
+        _mm_prefetch(next + 64, _MM_HINT_T0);
+      }
+      uint32_t i = at(k);
+      int s = pat.Score(L[i]);
+      if (s >= 0) found.push_back({s, (uint32_t)L[i].size(), i});
+    }
+    base.reset();
+    hits.reserve(found.size());
+    for (auto& h : found) hits.push_back(h.idx);
+    size_t keep = std::min(found.size(), kFileRows);
+    std::partial_sort(found.begin(), found.begin() + keep, found.end(), [](const Hit& a, const Hit& b) {
+      if (a.score != b.score) return a.score > b.score;
+      return a.len < b.len;
+    });
+    for (size_t k = 0; k < keep; k++) top.push_back(found[k].idx);
+    ms = Ms() - t0;
+    return !cancel;
+  }
+};
+// ---- end of file query ----
 
 QuickPick::QuickPick() = default;
 QuickPick::~QuickPick() = default;
@@ -16,20 +91,13 @@ bool QuickPick::CreatePick(HWND parent) {
   input_->Create(hwnd, false, L"");
   input_->onChange = [this] { Filter(); };
   input_->onKey = [this](UINT vk, unsigned mods) -> bool {
-    int n = (int)items_.size();
     switch (vk) {
       case VK_ESCAPE: Close(); return true;
-      case VK_RETURN: Accept(sel_); return true;
-      case VK_DOWN: if (n) sel_ = (sel_ + 1) % n; EnsureVisible(); Invalidate(); return true;
-      case VK_UP: if (n) sel_ = (sel_ + n - 1) % n; EnsureVisible(); Invalidate(); return true;
-      case VK_NEXT: sel_ = std::min(n - 1, sel_ + VisibleRows()); EnsureVisible(); Invalidate(); return true;
-      case VK_PRIOR: sel_ = std::max(0, sel_ - VisibleRows()); EnsureVisible(); Invalidate(); return true;
+      case VK_RETURN: case VK_DOWN: case VK_UP: case VK_NEXT: case VK_PRIOR: ListKey(vk); return true;
       case VK_TAB: return true;
     }
     if ((mods & MOD_CTRL_) && (vk == 'P' || vk == 'E') && !custom_) {  // repeated Ctrl+P cycles down
-      if (n) sel_ = (sel_ + 1) % n;
-      EnsureVisible();
-      Invalidate();
+      ListKey(VK_DOWN);
       return true;
     }
     return false;
@@ -42,6 +110,25 @@ bool QuickPick::CreatePick(HWND parent) {
       });
   };
   return true;
+}
+
+// Enter and the keys that move the selection. While the list still belongs to an earlier text they wait for the
+// results of the text as typed, and act on those.
+void QuickPick::ListKey(UINT vk) {
+  if (pending_) {
+    pendingKeys_.push_back(vk);
+    return;
+  }
+  int n = (int)items_.size();
+  switch (vk) {
+    case VK_RETURN: Accept(sel_); return;
+    case VK_DOWN: if (n) sel_ = (sel_ + 1) % n; break;
+    case VK_UP: if (n) sel_ = (sel_ + n - 1) % n; break;
+    case VK_NEXT: sel_ = std::max(0, std::min(n - 1, sel_ + VisibleRows())); break;
+    case VK_PRIOR: sel_ = std::max(0, sel_ - VisibleRows()); break;
+  }
+  EnsureVisible();
+  Invalidate();
 }
 
 void QuickPick::Reposition() {
@@ -118,6 +205,8 @@ void QuickPick::OpenList(const wstring& placeholder, std::vector<PickItem> items
 void QuickPick::Close(bool refocus) {
   if (!open_) return;
   open_ = false;
+  CancelQuery();
+  done_.reset();
   ShowWindow(hwnd, SW_HIDE);
   source_.clear();
   items_.clear();
@@ -145,8 +234,156 @@ static wchar_t IconForFile(const wstring& name) {
   return ic::FileCode;
 }
 
+void QuickPick::CancelQuery() {
+  if (pending_) pending_->cancel = true;
+  pending_.reset();
+  pendingKeys_.clear();
+}
+
+void QuickPick::FilterFiles(const wstring& text, int gotoLine) {
+  auto list = fileindex::Get();
+  if (pending_ && pending_->text == text && pending_->list == list && pendingKeys_.empty()) {
+    pending_->gotoLine = gotoLine;  // (already on its way)
+    return;
+  }
+  CancelQuery();
+  auto q = std::make_shared<FileQuery>();
+  q->list = std::move(list);
+  q->text = text;
+  q->gotoLine = gotoLine;
+  if (done_ && q->Extends(*done_)) q->base = done_;
+  if ((q->base ? q->base->hits.size() : q->list->size()) <= kInlineFiles) {
+    q->Run();
+    ShowFiles(q);
+    return;
+  }
+  StartQuery(q);
+}
+
+void QuickPick::StartQuery(std::shared_ptr<FileQuery> q) {
+  // What is listed stays until the results are here (tens of milliseconds, with hundreds of thousands of files).
+  pending_ = q;
+  std::thread([this, q]() mutable {
+    if (!q->Run()) return;
+    RunOnUI([this, q] {
+      if (pending_ != q) return;  // (typed on, or closed)
+      pending_.reset();
+      std::vector<UINT> keys;
+      keys.swap(pendingKeys_);
+      ShowFiles(q);
+      for (UINT vk : keys) {
+        if (!open_) break;
+        ListKey(vk);
+      }
+    });
+  }).detach();
+}
+
+PickItem QuickPick::FileItem(const wstring& rel, const wstring& full, int gotoLine) const {
+  PickItem it;
+  it.label = PathName(rel);
+  it.desc = PathParent(rel);
+  it.icon = IconForFile(it.label);
+  it.accept = [full, gotoLine] { g_wb->OpenFile(full, gotoLine > 0 ? gotoLine : -1); };
+  return it;
+}
+
+void QuickPick::FilterSymbols(const wstring& text) {
+  CancelQuery();
+  auto q = std::make_shared<FileQuery>();
+  q->text = text;
+  q->symbols = lang::index::Current();
+  if (q->symbols->DeclCount() > 20000) return StartQuery(q);
+  q->Run();
+  ShowFiles(q);
+}
+
+void QuickPick::ShowSymbols(const FileQuery& q) {
+  const wstring& root = g_wb->root;
+  items_.clear();
+  sel_ = top_ = 0;
+  for (auto& h : q.decls) {
+    sym::Location loc{q.symbols->PathOf(h.file), {}};
+    loc.s.name = h.name;
+    loc.s.container = h.container;
+    loc.s.kind = lang::index::SymKind(h.kind, h.flags);
+    loc.s.decl = h.flags & lang::F_NoBody;
+    loc.s.line = (int)h.at.line;
+    loc.s.col16 = (int)h.at.col16;
+    loc.s.pos = (int)h.pos;
+    PickItem it;
+    it.label = Widen(h.name);
+    if (h.kind == lang::DeclKind::Destructor && !h.name.starts_with('~')) it.label = L"~" + it.label;  // (C#: named by its type)
+    FuzzyScore(q.text, it.label, &it.hl);
+    wstring rel = root.empty() ? loc.path : PathRel(loc.path, root);
+    it.desc = (h.container.empty() ? L"" : Widen(h.container) + L"  ") + rel + Format(L":%d", loc.s.line + 1);
+    it.detail = sym::KindName(loc.s.kind);
+    it.icon = sym::KindIcon(loc.s.kind);
+    it.accept = [loc] { g_wb->GoToLocation(loc, nullptr); };
+    items_.push_back(std::move(it));
+  }
+  if (items_.empty()) {
+    PickItem it;
+    it.label = sym::Building() ? L"正在建立符号索引..." : L"没有匹配的符号";
+    items_.push_back(std::move(it));
+  }
+  done_.reset();
+  Reposition();
+  Invalidate();
+}
+
+void QuickPick::ShowFiles(std::shared_ptr<FileQuery> q) {
+  if (q->symbols) return ShowSymbols(*q);
+  const double t0 = FileQuery::Ms();
+  const wstring& root = g_wb->root;
+  const wstring& fq = q->text;
+  items_.clear();
+  sel_ = top_ = 0;
+  const FuzzyPattern pat(fq);
+  std::vector<int> pos;
+  for (uint32_t idx : q->top) {
+    const wstring& rel = (*q->list)[idx];
+    PickItem it = FileItem(rel, PathJoin(root, rel), q->gotoLine);
+    // highlight positions inside the name part
+    pat.Score(rel, &pos);
+    size_t nameStart = rel.size() - it.label.size();
+    for (int p : pos)
+      if ((size_t)p >= nameStart) it.hl.push_back(p - (int)nameStart);
+    items_.push_back(std::move(it));
+  }
+  // Absolute path typed?
+  if (items_.empty() && (fq.size() > 2 && (fq[1] == L':' || fq[0] == L'\\'))) {
+    wstring full = FullPath(fq);
+    if (IsFile(full)) items_.push_back(FileItem(full, full, q->gotoLine));
+  }
+  if (items_.empty()) {
+    PickItem it;
+    it.label = fileindex::Building() ? L"正在索引文件..." : L"没有匹配的结果";
+    items_.push_back(std::move(it));
+  }
+  done_ = std::move(q);
+  Reposition();
+  Invalidate();
+  done_->showMs = FileQuery::Ms() - t0;
+}
+
 void QuickPick::Filter() {
   wstring q = input_->Text();
+  int gotoLine = 0;
+  if (!inputMode_ && !custom_ && !q.empty() && !wcschr(L">@#:", q[0])) {
+    // File mode, optional ":line" suffix
+    wstring fq = q;
+    size_t colon = fq.rfind(L':');
+    if (colon != wstring::npos && colon > 0 && colon + 1 < fq.size() && iswdigit(fq[colon + 1])) {
+      gotoLine = _wtoi(fq.c_str() + colon + 1);
+      fq = fq.substr(0, colon);
+    }
+    fq = Trim(fq);
+    if (!fq.empty()) return FilterFiles(fq, gotoLine);
+  }
+  if (!inputMode_ && !custom_ && !q.empty() && q[0] == L'#')
+    if (wstring sq = Trim(q.substr(1)); !sq.empty()) return FilterSymbols(sq);
+  CancelQuery();
   items_.clear();
   sel_ = top_ = 0;
   if (inputMode_) {
@@ -241,65 +478,11 @@ void QuickPick::Filter() {
       items_.push_back(std::move(it));
     }
   } else if (!q.empty() && q[0] == L'#') {
-    // workspace symbols
-    wstring sq = Trim(q.substr(1));
+    // workspace symbols, no name typed yet
     const wstring& root = g_wb->root;
-    if (sq.empty()) {
-      PickItem it;
-      it.label = root.empty() ? L"打开文件夹后可搜索工作区符号" : sym::Building() ? L"正在建立符号索引..." : Format(L"键入以搜索 %s 个符号", FormatCount((uint64_t)sym::SymbolCount()).c_str());
-      items_.push_back(std::move(it));
-    } else {
-      struct Hit {
-        int score;
-        wstring path;
-        sym::Symbol s;
-      };
-      std::vector<Hit> hits;
-      string lowFirst;
-      for (wchar_t c : sq) if (c < 128) lowFirst += (char)towlower(c);
-      sym::ForEach([&](const wstring& path, const sym::Symbol& s) {
-        if (s.kind == sym::Kind::Field || s.kind == sym::Kind::Variable) {
-          if (sq.size() < 3) return true;  // keep short queries focused on types and functions
-        }
-        // cheap prefilter: every ASCII query char must appear in the name
-        size_t at = 0;
-        for (char c : lowFirst) {
-          size_t k = at;
-          while (k < s.name.size() && (char)tolower((unsigned char)s.name[k]) != c) k++;
-          if (k >= s.name.size()) return true;
-          at = k + 1;
-        }
-        int sc = FuzzyScore(sq, Widen(s.name));
-        if (sc < 0) return true;
-        if (sym::IsTypeKind(s.kind)) sc += 2;
-        else if (s.kind == sym::Kind::Function || s.kind == sym::Kind::Method) sc += 1;
-        hits.push_back({sc, path, s});
-        return hits.size() < 20000;
-      });
-      size_t keep = std::min<size_t>(hits.size(), 300);
-      std::partial_sort(hits.begin(), hits.begin() + keep, hits.end(), [](auto& a, auto& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return a.s.name.size() < b.s.name.size();
-      });
-      for (size_t k = 0; k < keep; k++) {
-        auto& h = hits[k];
-        PickItem it;
-        it.label = Widen(h.s.name);
-        FuzzyScore(sq, it.label, &it.hl);
-        wstring rel = root.empty() ? h.path : PathRel(h.path, root);
-        it.desc = (h.s.container.empty() ? L"" : Widen(h.s.container) + L"  ") + rel + Format(L":%d", h.s.line + 1);
-        it.detail = sym::KindName(h.s.kind);
-        it.icon = sym::KindIcon(h.s.kind);
-        sym::Location loc{h.path, h.s};
-        it.accept = [loc] { g_wb->GoToLocation(loc, nullptr); };
-        items_.push_back(std::move(it));
-      }
-      if (items_.empty()) {
-        PickItem it;
-        it.label = sym::Building() ? L"正在建立符号索引..." : L"没有匹配的符号";
-        items_.push_back(std::move(it));
-      }
-    }
+    PickItem it;
+    it.label = root.empty() ? L"打开文件夹后可搜索工作区符号" : sym::Building() ? L"正在建立符号索引..." : Format(L"键入以搜索 %s 个符号", FormatCount((uint64_t)sym::SymbolCount()).c_str());
+    items_.push_back(std::move(it));
   } else if (!q.empty() && q[0] == L':') {
     EditorGroup* g = g_wb->ActiveGroup();
     int line = 0, col = 0;
@@ -316,70 +499,11 @@ void QuickPick::Filter() {
     }
     items_.push_back(std::move(it));
   } else {
-    // File mode, optional ":line" suffix
-    wstring fq = q;
-    int gotoLine = 0;
-    size_t colon = fq.rfind(L':');
-    if (colon != wstring::npos && colon > 0 && colon + 1 < fq.size() && iswdigit(fq[colon + 1])) {
-      gotoLine = _wtoi(fq.c_str() + colon + 1);
-      fq = fq.substr(0, colon);
-    }
-    fq = Trim(fq);
+    // No file name typed: the files opened last
     const wstring& root = g_wb->root;
-    auto mk = [&](const wstring& rel, const wstring& full) {
-      PickItem it;
-      it.label = PathName(rel);
-      wstring dir = PathParent(rel);
-      it.desc = dir;
-      it.icon = IconForFile(it.label);
-      wstring path = full;
-      it.accept = [this, path, gotoLine] {
-        g_wb->OpenFile(path, gotoLine > 0 ? gotoLine : -1);
-      };
-      return it;
-    };
-    if (fq.empty()) {
-      for (auto& p : recentFiles_) {
-        PickItem it = mk(root.empty() ? p : PathRel(p, root), p);
-        it.detail = L"最近打开";
-        items_.push_back(std::move(it));
-      }
-    } else {
-      auto list = fileindex::Get();
-      struct Hit {
-        int score;
-        size_t idx;
-      };
-      std::vector<Hit> hits;
-      for (size_t i = 0; i < list->size(); i++) {
-        int s = FuzzyScore(fq, (*list)[i]);
-        if (s >= 0) hits.push_back({s, i});
-      }
-      size_t keep = std::min<size_t>(hits.size(), 200);
-      std::partial_sort(hits.begin(), hits.begin() + keep, hits.end(), [&](auto& a, auto& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return (*list)[a.idx].size() < (*list)[b.idx].size();
-      });
-      for (size_t k = 0; k < keep; k++) {
-        const wstring& rel = (*list)[hits[k].idx];
-        PickItem it = mk(rel, PathJoin(root, rel));
-        // highlight positions inside the name part
-        std::vector<int> pos;
-        FuzzyScore(fq, rel, &pos);
-        size_t nameStart = rel.size() - it.label.size();
-        for (int p : pos)
-          if ((size_t)p >= nameStart) it.hl.push_back(p - (int)nameStart);
-        items_.push_back(std::move(it));
-      }
-      // Absolute path typed?
-      if (items_.empty() && (fq.size() > 2 && (fq[1] == L':' || fq[0] == L'\\'))) {
-        wstring full = FullPath(fq);
-        if (IsFile(full)) items_.push_back(mk(full, full));
-      }
-    }
-    if (items_.empty() && !fq.empty()) {
-      PickItem it;
-      it.label = fileindex::Building() ? L"正在索引文件..." : L"没有匹配的结果";
+    for (auto& p : recentFiles_) {
+      PickItem it = FileItem(root.empty() ? p : PathRel(p, root), p, gotoLine);
+      it.detail = L"最近打开";
       items_.push_back(std::move(it));
     }
   }
@@ -468,4 +592,31 @@ void QuickPick::MouseDown(float x, float y, int b, unsigned, bool) {
 void QuickPick::Wheel(float n, bool, unsigned) {
   top_ = std::clamp(top_ - (int)std::round(n * 3), 0, std::max(0, (int)items_.size() - VisibleRows()));
   Invalidate();
+}
+
+wstring QuickPick::Remote(const wstring& arg) {
+  size_t sp = arg.find(L' ');
+  wstring op = arg.substr(0, sp), rest = sp == wstring::npos ? L"" : arg.substr(sp + 1);
+  if (op == L"state")
+    return Format(L"open=%d pending=%d keys=%d items=%d sel=%d files=%d hits=%d ms=%.2f show=%.2f text=%s", (int)open_, (int)!!pending_,
+                  (int)pendingKeys_.size(), (int)items_.size(), sel_, done_ ? (int)done_->list->size() : 0,
+                  done_ ? (int)done_->hits.size() : 0, done_ ? done_->ms : 0.0, done_ ? done_->showMs : 0.0, open_ ? input_->Text().c_str() : L"");
+  if (op == L"rows") {
+    wstring out;
+    int n = rest.empty() ? 20 : _wtoi(rest.c_str());
+    for (int i = 0; i < (int)items_.size() && i < n; i++) {
+      out += (i == sel_ ? L"> " : L"  ") + items_[i].label + L" | " + items_[i].desc + L" | ";
+      for (int p : items_[i].hl) out += std::to_wstring(p) + L",";
+      out += L"\n";
+    }
+    return out;
+  }
+  if (op == L"enter") {  // pick enter <text>: types the text and presses Enter before anything else can run
+    if (!open_) return L"error: not open";
+    input_->SetText(rest);
+    bool waits = !!pending_;
+    ListKey(VK_RETURN);
+    return waits ? L"ok deferred" : L"ok at once";
+  }
+  return L"error: pick state|rows [n]|enter <text>";
 }

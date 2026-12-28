@@ -712,6 +712,7 @@ void Seed(const std::vector<wstring>& paths, uint64_t maxBytes) {
 void FileChanged(const wstring& path, const wstring& top, bool own) {
   if (!g || !PathUnder(path, g->root)) return;
   if (PathUnder(path, g->dir) || IEq(path, settings::Path())) return;
+  if (PathUnder(path, PathJoin(PathParent(settings::Path()), L"index"))) return;  // (the symbol index)
   Push({kChanged, path, top, own});
 }
 

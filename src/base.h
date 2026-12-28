@@ -77,6 +77,17 @@ wstring ExeDir();
 
 // Fuzzy subsequence match; returns score (<0 = no match) and matched positions.
 int FuzzyScore(std::wstring_view pattern, std::wstring_view text, std::vector<int>* positions = nullptr);
+// The same match prepared once for scoring many texts: Score() returns exactly what FuzzyScore(pattern, ...) does,
+// several times faster.
+class FuzzyPattern {
+ public:
+  explicit FuzzyPattern(std::wstring_view pattern);
+  int Score(std::wstring_view text, std::vector<int>* positions = nullptr) const;
+
+ private:
+  wstring pat_;
+  std::vector<wstring> match_;  // per pattern character: the characters it matches ("" = a space, skipped)
+};
 
 // Clipboard
 bool SetClipboardText(HWND owner, const wstring& text);

@@ -286,6 +286,11 @@ const Lang* LangForPath(const wstring& path, std::string_view first) {
   // .h defaults to C++
   for (auto& l : Langs())
     if (InList(l.exts, ext)) return &l;
+  // The headers of the C++ library have no extension (<vector>, <QString>): a name without a dot below an "include"
+  // folder that begins like C++.
+  if (ext.empty() && first.size() > 1 && name.find(L'.') == wstring::npos && Lower(path).find(L"\\include\\") != wstring::npos &&
+      ((first[0] == '/' && (first[1] == '/' || first[1] == '*')) || (first[0] == '#' && first[1] != '!')))
+    return LangById(L"cpp");
   if (first.size() > 2 && first[0] == '#' && first[1] == '!') {
     if (first.find("python") != string::npos) return LangById(L"python");
     if (first.find("bash") != string::npos || first.find("/sh") != string::npos) return LangById(L"shellscript");

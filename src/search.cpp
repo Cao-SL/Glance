@@ -1,8 +1,12 @@
 #include "search.h"
 
+#include <condition_variable>
 #include <map>
 #include <optional>
 #include <shlwapi.h>
+#if defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "editor.h"
 #include "files.h"
@@ -166,7 +170,7 @@ void SearchView::Clear() {
   searchGen_++;
   results_.clear();
   rows_.clear();
-  totalMatches_ = filesSearched_ = 0;
+  totalMatches_ = filesSearched_ = skippedLarge_ = 0;
   searching_ = capped_ = false;
   error_.clear();
   status_.clear();
@@ -243,13 +247,17 @@ static void MatchLine(std::wstring_view line, std::wstring_view hay, const std::
     const wchar_t* b = line.data();
     const wchar_t* end = line.data() + line.size();
     const wchar_t* cur = b;
-    while (cur <= end && budget > 0 &&
-           std::regex_search(cur, end, mr, *re,
-                             cur == b ? std::regex_constants::match_default : std::regex_constants::match_prev_avail)) {
-      size_t col = (mr[0].first - b), len = mr[0].length();
-      add(col, len, &mr);
-      cur = mr[0].second + (len == 0 ? 1 : 0);
-      if (len == 0 && cur > end) break;
+    // (the matcher throws when a pattern gets too complex on a line: the matches found before that point stay)
+    try {
+      while (cur <= end && budget > 0 &&
+             std::regex_search(cur, end, mr, *re,
+                               cur == b ? std::regex_constants::match_default : std::regex_constants::match_prev_avail)) {
+        size_t col = (mr[0].first - b), len = mr[0].length();
+        add(col, len, &mr);
+        cur = mr[0].second + (len == 0 ? 1 : 0);
+        if (len == 0 && cur > end) break;
+      }
+    } catch (const std::regex_error&) {
     }
     return;
   }
@@ -351,47 +359,303 @@ struct SearchJob {
   FindOpts opts;
 };
 
-static void SearchFile(const SearchJob& job, const wstring& path, const std::wregex* re, const wstring& needle,
-                       SearchView::FileResult& fr, int& budget) {
-  uint64_t size = FileSize(path);
-  if (size == 0 || size > kMaxFileSize) return;
-  string raw;
-  if (!ReadAll(path, raw)) return;
-  if (LooksBinary(raw.data(), std::min<size_t>(raw.size(), 8000))) return;
-  TextFormat f = DetectFormat(raw.data(), raw.size(), false);
-  wstring text = DecodeText(raw, f);
-  raw.clear();
-  wstring lowered;
-  const wstring* hay = &text;
-  if (!re && !job.opts.matchCase) {
-    lowered = text;
-    if (!lowered.empty()) CharLowerBuffW(lowered.data(), (DWORD)lowered.size());
-    hay = &lowered;
+namespace {
+// Is n in h? With fold, n has its ASCII letters in lower case and they match either case.
+bool ContainsBytes(std::string_view h, std::string_view n, bool fold) {
+  if (n.empty()) return true;
+  if (n.size() > h.size()) return false;
+  auto mask = [&](char c) { return (char)(fold && c >= 'a' && c <= 'z' ? 0x20 : 0); };
+  auto at = [&](const char* p) {
+    for (size_t i = 0; i < n.size(); i++)
+      if ((char)(p[i] | mask(n[i])) != n[i]) return false;
+    return true;
+  };
+  const char *p = h.data(), *last = p + (h.size() - n.size());  // last: the last possible start
+#if defined(_M_X64)
+  // 16 starts at a time: those where the first and the last byte of the needle fit are compared in full
+  const size_t k = n.size() - 1;
+  const __m128i a = _mm_set1_epi8(n[0]), am = _mm_set1_epi8(mask(n[0]));
+  const __m128i b = _mm_set1_epi8(n[k]), bm = _mm_set1_epi8(mask(n[k]));
+  for (; last - p >= 15; p += 16) {
+    __m128i x = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128((const __m128i*)p), am), a);
+    __m128i y = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128((const __m128i*)(p + k)), bm), b);
+    unsigned long m = (unsigned long)_mm_movemask_epi8(_mm_and_si128(x, y)), i;
+    for (; m; m &= m - 1) {
+      _BitScanForward(&i, m);
+      if (at(p + i)) return true;
+    }
   }
-  // quick reject before splitting lines
-  if (!re && hay->find(needle) == wstring::npos) return;
-  size_t pos = 0;
-  int lineNo = 0;
-  while (pos <= text.size() && budget > 0) {
-    size_t e = text.find(L'\n', pos);
-    if (e == wstring::npos) e = text.size();
-    lineNo++;
-    size_t le = e > pos && text[e - 1] == L'\r' ? e - 1 : e;
-    std::wstring_view line(text.data() + pos, le - pos), h(hay->data() + pos, le - pos);
-    MatchLine(line, h, re, needle, job.opts.word, budget, [&](size_t col, size_t len, const std::wcmatch* mr) {
-      SearchView::Match m;
-      m.line = lineNo;
-      m.col = (int)col;
-      m.len = (int)len;
-      m.text = wstring(line.substr(col, len));
-      m.groups = Groups(mr);
-      SetPreview(m, line, col);
-      fr.matches.push_back(std::move(m));
-      budget--;
-    });
-    pos = e + 1;
-  }
+#endif
+  for (; p <= last; p++)
+    if (at(p)) return true;
+  return false;
 }
+
+// Rejects files by their raw bytes, before anything is decoded. It may let a file through for nothing (the search
+// proper decides), but must never reject one with a match:
+//  - UTF-16: never rejected.
+//  - Valid UTF-8: the text holds the needle exactly when the bytes hold the needle's UTF-8 form. Ignoring case, a
+//    character of the needle can also stand for other characters that lower to it (K for the Kelvin sign, any
+//    non-ASCII capital): files with one of those are let through.
+//  - Other bytes (legacy code pages, broken UTF-8): only an ASCII needle can be judged. ASCII characters come from the
+//    same single byte in all of them, except '?', which also stands for bytes that cannot be decoded, and characters
+//    with other forms as above: the longest part of the needle without any of these must be there.
+struct ByteFilter {
+  bool usable = false, fold = false, ascii = false, question = false;
+  string needle, anchor;
+  std::vector<string> others;  // UTF-8 of the characters that lower to one of the needle's (but its ASCII capitals)
+
+  void Init(const wstring& lowered, bool matchCase) {
+    needle = Narrow(lowered);
+    fold = !matchCase;
+    if (Widen(needle) != lowered) return;  // half a surrogate pair
+    ascii = std::all_of(lowered.begin(), lowered.end(), [](wchar_t c) { return c < 0x80; });
+    question = lowered.find(L'?') != wstring::npos;
+    wstring unsure = L"?";
+    if (fold) {
+      if (std::any_of(lowered.begin(), lowered.end(), [](wchar_t c) { return c >= 0xD800 && c < 0xE000; })) return;
+      // the same mapping the search uses, turned around for the needle's characters
+      wstring low(0x10000, 0);
+      for (size_t i = 0; i < low.size(); i++) low[i] = (wchar_t)i;
+      CharLowerBuffW(low.data(), (DWORD)low.size());
+      for (size_t i = 0; i < low.size(); i++) {
+        wchar_t c = low[i];
+        if (c == i || (c >= L'a' && c <= L'z' && i + 32 == c) || lowered.find(c) == wstring::npos) continue;
+        others.push_back(Narrow(wstring(1, (wchar_t)i)));
+        unsure += c;
+      }
+    }
+    if (ascii)
+      for (size_t i = 0; i < lowered.size();) {
+        size_t e = std::min(lowered.find_first_of(unsure, i), lowered.size());
+        if (e - i > anchor.size()) anchor = needle.substr(i, e - i);
+        i = e + 1;
+      }
+    usable = true;
+  }
+
+  bool MayMatch(const string& raw) const {
+    if (!usable) return true;
+    size_t bom;
+    Enc e = DetectBom(raw.data(), raw.size(), &bom);
+    if (e == Enc::UTF16LE || e == Enc::UTF16BE) return true;
+    if (ContainsBytes(raw, needle, fold)) return true;
+    if (ascii && others.empty() && !question) return false;  // the same for every encoding left
+    if (IsValidUtf8(raw.data() + bom, raw.size() - bom, false))
+      return std::any_of(others.begin(), others.end(), [&](const string& o) { return ContainsBytes(raw, o, false); });
+    return !ascii || ContainsBytes(raw, anchor, fold);
+  }
+};
+
+// Bounds what the threads hold in memory together: larger files wait (in order) until enough of the others are done.
+class FileGate {
+ public:
+  static constexpr uint64_t kFree = 256 << 10;          // smaller files pass
+  // bytes on disk of the files being searched: one file of the largest size, so that the peak (bytes plus the
+  // decoded text) stays at what a search one file at a time needs
+  static constexpr uint64_t kTotal = kMaxFileSize;
+  template <class F>
+  bool Enter(uint64_t n, F&& stopped) {
+    std::unique_lock l(mu_);
+    uint64_t ticket = last_++;
+    while (ticket != serving_ || used_ + n > kTotal) {
+      if (stopped()) return false;  // (everyone gives up: the tickets no longer matter)
+      cv_.wait_for(l, std::chrono::milliseconds(50));
+    }
+    used_ += n;
+    serving_++;
+    cv_.notify_all();
+    return true;
+  }
+  void Leave(uint64_t n) {
+    std::lock_guard l(mu_);
+    used_ -= n;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t used_ = 0, last_ = 0, serving_ = 0;
+};
+
+// One search, shared by its threads. Each takes the next file of the list, searches it on its own and hands the result
+// in; the results are released to the UI in list order, so list and cut-off are those of a search one file at a time.
+class SearchRun {
+ public:
+  using FileResult = SearchView::FileResult;
+  SearchJob job;
+  std::shared_ptr<std::wregex> re;
+  std::shared_ptr<const fileindex::List> list;
+  std::shared_ptr<std::atomic<bool>> token;
+  // Called in order, one call at a time. searched / large: totals so far.
+  std::function<void(std::vector<FileResult> files, int searched, int large, bool capped, bool done)> post;
+
+  void Run(const std::shared_ptr<SearchRun>& self) {
+    if (!list || list->empty()) {
+      auto walked = std::make_shared<fileindex::List>();
+      fileindex::Walk(job.root, *walked, 300000, token.get());
+      list = walked;
+    }
+    if (*token) return;
+    if (list->empty()) return post({}, 0, 0, false, true);
+    inc_ = Patterns(job.include), exc_ = Patterns(job.exclude);
+    needle_ = job.opts.matchCase ? job.text : Lower(job.text);
+    if (!re) filter_.Init(needle_, job.opts.matchCase);
+    state_.assign(list->size(), 0);
+    // One core is left to the UI. Beyond 8 threads the disk and the virus scanner are the limit, not the CPU.
+    size_t n = std::clamp((int)std::thread::hardware_concurrency() - 1, 1, 8);
+    n = std::min(n, list->size());
+    for (size_t i = 1; i < n; i++) {
+      try {
+        std::thread([self] { self->Work(); }).detach();
+      } catch (const std::system_error&) {
+        break;  // (the threads started so far do all the work)
+      }
+    }
+    Work();
+  }
+
+ private:
+  enum : uint8_t { kDone = 1, kSearched = 2, kLarge = 4 };
+  std::vector<wstring> inc_, exc_;
+  wstring needle_;
+  ByteFilter filter_;
+  FileGate gate_;
+  std::atomic<size_t> claim_{0};
+  std::atomic<int> found_{0};           // matches handed in, released or not
+  std::atomic<bool> finished_{false};
+  // under mu_
+  std::mutex mu_;
+  std::vector<uint8_t> state_;          // per file of the list
+  std::map<size_t, FileResult> ready_;  // handed in, but an earlier file is still being searched
+  size_t next_ = 0;                     // the first file not released
+  std::vector<FileResult> chunk_;       // released, not posted
+  int left_ = kMaxMatches;              // what the released files leave of the limit
+  int searched_ = 0, large_ = 0;
+  uint64_t lastPost_ = 0;
+
+  bool Stopped() const { return *token || finished_; }
+
+  void Work() {
+    string raw;
+    while (!Stopped()) {
+      // files are taken in order: once the limit is reached by those handed in, later ones cannot be in the list
+      const int found = found_;
+      if (found >= kMaxMatches) return;
+      size_t i = claim_++;
+      if (i >= list->size()) return;
+      const wstring& rel = (*list)[i];
+      FileResult fr;
+      uint8_t st = kDone;
+      if ((inc_.empty() || MatchAny(rel, inc_)) && (exc_.empty() || !MatchAny(rel, exc_))) {
+        st |= kSearched;
+        fr.path = PathJoin(job.root, rel);
+        try {
+          if (SearchFile(fr, raw, kMaxMatches - found)) st |= kLarge;
+        } catch (...) {  // out of memory and the like: an exception leaving a search thread would end the program
+          fr.matches.clear();
+        }
+        if (Stopped()) return;  // (the file may be half searched)
+      }
+      HandIn(i, st, std::move(fr));
+    }
+  }
+
+  void HandIn(size_t i, uint8_t st, FileResult fr) {
+    std::lock_guard l(mu_);
+    if (Stopped()) return;
+    if (!fr.matches.empty()) {
+      found_ += (int)fr.matches.size();
+      ready_.emplace(i, std::move(fr));
+    }
+    state_[i] = st;
+    for (; next_ < state_.size() && state_[next_] && left_ > 0; next_++) {
+      if (state_[next_] & kSearched) searched_++;
+      if (state_[next_] & kLarge) large_++;
+      auto it = ready_.begin();
+      if (it == ready_.end() || it->first != next_) continue;
+      auto& m = it->second.matches;
+      if ((int)m.size() > left_) m.erase(m.begin() + left_, m.end());
+      left_ -= (int)m.size();
+      chunk_.push_back(std::move(it->second));
+      ready_.erase(it);
+    }
+    bool done = left_ <= 0 || next_ == state_.size();
+    if (done) finished_ = true;
+    uint64_t since = NowMs() - lastPost_;
+    if (!done && since < (chunk_.empty() ? 120 : 60)) return;
+    std::vector<FileResult> c;
+    c.swap(chunk_);
+    post(std::move(c), searched_, large_, left_ <= 0, done);
+    lastPost_ = NowMs();
+  }
+
+  // Finds up to `budget` matches. Returns true when the file was skipped for its size.
+  bool SearchFile(FileResult& fr, string& raw, int budget) {
+    uint64_t size = FileSize(fr.path);
+    if (size > kMaxFileSize) return true;
+    if (size == 0) return false;
+    const bool gated = size > FileGate::kFree;
+    if (gated && !gate_.Enter(size, [&] { return Stopped(); })) return false;
+    ScopeExit leave{[&] {
+      if (raw.capacity() > FileGate::kFree) string().swap(raw);  // small buffers are used again for the next file
+      if (gated) gate_.Leave(size);
+    }};
+    if (!ReadAll(fr.path, raw)) return false;
+    if (LooksBinary(raw.data(), std::min<size_t>(raw.size(), 8000))) return false;
+    if (!filter_.MayMatch(raw) || Stopped()) return false;
+    wstring text = DecodeText(raw, DetectFormat(raw.data(), raw.size(), false));
+    if (raw.capacity() > FileGate::kFree) string().swap(raw);
+    if (!re && job.opts.matchCase && text.find(needle_) == wstring::npos) return false;
+    const bool lower = !re && !job.opts.matchCase;
+    wstring lowered;
+    size_t pos = 0;
+    int lineNo = 0;
+    // a window of whole lines at a time, so that only a small part of the text is needed in lower case as well
+    while (pos <= text.size() && budget > 0) {
+      constexpr size_t kWindow = 32 << 10;
+      size_t end = text.size() - pos > kWindow ? text.find(L'\n', pos + kWindow) : wstring::npos;
+      end = end == wstring::npos ? text.size() : end + 1;
+      const size_t base = pos;
+      std::wstring_view hay(text.data() + base, end - base);
+      if (lower) {
+        lowered.assign(hay);
+        if (!lowered.empty()) CharLowerBuffW(lowered.data(), (DWORD)lowered.size());
+        hay = lowered;
+      }
+      if (Stopped()) return false;
+      if (!re && hay.find(needle_) == wstring::npos) {
+        if (end == text.size()) break;
+        lineNo += (int)std::count(hay.begin(), hay.end(), L'\n');
+        pos = end;
+        continue;
+      }
+      do {
+        size_t e = text.find(L'\n', pos);
+        if (e == wstring::npos) e = text.size();
+        lineNo++;
+        size_t le = e > pos && text[e - 1] == L'\r' ? e - 1 : e;
+        std::wstring_view line(text.data() + pos, le - pos), h = hay.substr(pos - base, le - pos);
+        MatchLine(line, h, re.get(), needle_, job.opts.word, budget, [&](size_t col, size_t len, const std::wcmatch* mr) {
+          SearchView::Match m;
+          m.line = lineNo;
+          m.col = (int)col;
+          m.len = (int)len;
+          m.text = wstring(line.substr(col, len));
+          m.groups = Groups(mr);
+          SetPreview(m, line, col);
+          fr.matches.push_back(std::move(m));
+          budget--;
+        });
+        pos = e + 1;
+        if (re && Stopped()) return false;
+      } while (pos < end && budget > 0);
+    }
+    return false;
+  }
+};
+}  // namespace
 
 void SearchView::Start() {
   if (replacing_) {
@@ -440,58 +704,28 @@ void SearchView::Start() {
   cancel_ = token;
   searching_ = true;
   Invalidate();
-  auto files = fileindex::Get();
-  std::thread([this, job, re, token, files] {
-    std::shared_ptr<const fileindex::List> list = files;
-    if (!list || list->empty()) {
-      auto walked = std::make_shared<fileindex::List>();
-      fileindex::Walk(job.root, *walked, 300000, token.get());
-      list = walked;
-    }
-    auto inc = Patterns(job.include), exc = Patterns(job.exclude);
-    wstring needle = job.opts.matchCase ? job.text : Lower(job.text);
-    int budget = kMaxMatches;
-    std::vector<FileResult> chunk;
-    int searched = 0, sinceLast = 0;
-    uint64_t lastPost = NowMs();
-    auto post = [&](bool done) {
-      std::vector<FileResult> c;
-      c.swap(chunk);
-      int s = searched;
-      bool capped = budget <= 0;
-      RunOnUI([this, c = std::move(c), s, done, capped, token]() mutable {
-        if (*token) return;
-        for (auto& f : c) {
-          totalMatches_ += (int)f.matches.size();
-          results_.push_back(std::move(f));
-        }
-        filesSearched_ = s;
-        capped_ = capped;
-        if (done) searching_ = false;
-        Flatten();
-        Invalidate();
-      });
-      lastPost = NowMs();
-      sinceLast = 0;
-    };
-    for (auto& rel : *list) {
+  auto run = std::make_shared<SearchRun>();
+  run->job = std::move(job);
+  run->re = re;
+  run->list = fileindex::Get();
+  run->token = token;
+  run->post = [this, token](std::vector<FileResult> files, int searched, int large, bool capped, bool done) {
+    RunOnUI([this, token, c = std::move(files), searched, large, capped, done]() mutable {
       if (*token) return;
-      if (budget <= 0) break;
-      if (!inc.empty() && !MatchAny(rel, inc)) continue;
-      if (!exc.empty() && MatchAny(rel, exc)) continue;
-      FileResult fr;
-      fr.path = PathJoin(job.root, rel);
-      SearchFile(job, fr.path, re.get(), needle, fr, budget);
-      searched++;
-      if (!fr.matches.empty()) {
-        chunk.push_back(std::move(fr));
-        sinceLast++;
+      const size_t had = results_.size();
+      for (auto& f : c) {
+        totalMatches_ += (int)f.matches.size();
+        results_.push_back(std::move(f));
       }
-      if (sinceLast >= 50 || (NowMs() - lastPost > 120 && (!chunk.empty() || searched % 500 == 0))) post(false);
-    }
-    if (*token) return;
-    post(true);
-  }).detach();
+      filesSearched_ = searched;
+      skippedLarge_ = large;
+      capped_ = capped;
+      if (done) searching_ = false;
+      AppendRows(had);
+      Invalidate();
+    });
+  };
+  std::thread([run] { run->Run(run); }).detach();
 }
 
 // ---------------------------------------------------------------- replace worker
@@ -982,9 +1216,10 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
     return L"ok";
   }
   if (op == L"state") {
-    wstring s = Format(L"searching=%d replacing=%d files=%d matches=%d showReplace=%d replaceAllEnabled=%d status=%s",
+    wstring s = Format(L"searching=%d replacing=%d files=%d matches=%d showReplace=%d replaceAllEnabled=%d "
+                       L"skippedLarge=%d status=%s",
                        (int)searching_, (int)replacing_, (int)results_.size(), totalMatches_, (int)showReplace_,
-                       (int)(CanReplace() && !searching_), status_.c_str());
+                       (int)(CanReplace() && !searching_), skippedLarge_, status_.c_str());
     int lines = 0;
     for (auto& f : results_) {
       if (lines++ > 120) break;
@@ -1001,6 +1236,23 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
       }
     }
     return s;
+  }
+  if (op == L"digest") {  // everything in the list as one number (state shows only the first lines)
+    uint64_t h = 14695981039346656037ull;
+    auto add = [&](const void* p, size_t n) {
+      for (size_t i = 0; i < n; i++) h = (h ^ ((const unsigned char*)p)[i]) * 1099511628211ull;
+    };
+    auto str = [&](const wstring& s) { add(s.c_str(), (s.size() + 1) * sizeof(wchar_t)); };
+    for (auto& f : results_) {
+      str(PathRel(f.path, g_wb->root));
+      for (auto& m : f.matches) {
+        for (int v : {m.line, m.col, m.len, m.pvStart}) add(&v, sizeof v);
+        str(m.preview), str(m.text);
+        for (auto& g : m.groups) str(g);
+      }
+    }
+    return Format(L"searching=%d files=%d matches=%d capped=%d searched=%d rows=%d digest=%016llx", (int)searching_,
+                  (int)results_.size(), totalMatches_, (int)capped_, filesSearched_, (int)rows_.size(), h);
   }
   if (op == L"cancelReplace") return CancelReplace(), L"ok";
   if (op == L"clear") return Clear(), L"ok";  // as on a folder switch
@@ -1040,13 +1292,17 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
 // ---------------------------------------------------------------- results view
 void SearchView::Flatten() {
   rows_.clear();
-  for (int f = 0; f < (int)results_.size(); f++) {
+  AppendRows(0);
+  if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
+  if (hover_ >= (int)rows_.size()) hover_ = -1;
+}
+
+void SearchView::AppendRows(size_t from) {
+  for (int f = (int)from; f < (int)results_.size(); f++) {
     rows_.push_back({f, -1});
     if (results_[f].collapsed) continue;
     for (int m = 0; m < (int)results_[f].matches.size(); m++) rows_.push_back({f, m});
   }
-  if (sel_ >= (int)rows_.size()) sel_ = (int)rows_.size() - 1;
-  if (hover_ >= (int)rows_.size()) hover_ = -1;
 }
 
 // Shown in a preview: line breaks and tabs of a replacement as visible single characters.
@@ -1079,6 +1335,28 @@ int SearchView::HitRowAct(float x, float y) const {
     if (x >= ax && x < ax + 20) return acts[i];
   }
   return -1;
+}
+
+float SearchView::SummaryTop() const { return (showFilters_ ? 154.f : 94.f) + Off(); }
+
+wstring SearchView::Summary(bool* bad) const {
+  *bad = !error_.empty();
+  if (!error_.empty()) return error_;
+  if (replacing_) {
+    int done = replaceDone_ ? replaceDone_->load() : 0;
+    bool stopping = replaceCancel_ && *replaceCancel_;
+    return Format(stopping ? L"正在停止替换... %d / %d 个文件" : L"正在替换... %d / %d 个文件", done, replaceTotal_);
+  }
+  if (searching_) return Format(L"正在搜索... 已检查 %s 个文件", FormatCount(filesSearched_).c_str());
+  wstring skipped =
+      skippedLarge_ ? Format(L"，已跳过 %s 个大于 16 MB 的文件", FormatCount(skippedLarge_).c_str()) : wstring();
+  if (!results_.empty())
+    return Format(L"%s 个文件中有 %s 个结果%s", FormatCount(results_.size()).c_str(), FormatCount(totalMatches_).c_str(),
+                  capped_ ? L" (结果过多，已截断)" : L"") +
+           skipped;
+  if (!status_.empty()) return *bad = statusBad_, status_;
+  if (!query_->Text().empty() && filesSearched_ > 0) return L"未找到结果" + skipped + L"。";
+  return {};
 }
 
 void SearchView::Paint(Canvas& c) {
@@ -1128,20 +1406,9 @@ void SearchView::Paint(Canvas& c) {
     box(kBoxX, 125 + off, exclude_.get(), W() - kBoxX - 10);
   }
   // summary (and the outcome of the last replace)
-  float sy = (showFilters_ ? 154.f : 94.f) + off;
-  wstring sum, line2;
-  bool sumBad = !error_.empty();
-  if (!error_.empty()) sum = error_;
-  else if (replacing_) {
-    int done = replaceDone_ ? replaceDone_->load() : 0;
-    bool stopping = replaceCancel_ && *replaceCancel_;
-    sum = Format(stopping ? L"正在停止替换... %d / %d 个文件" : L"正在替换... %d / %d 个文件", done, replaceTotal_);
-  } else if (searching_) sum = Format(L"正在搜索... 已检查 %s 个文件", FormatCount(filesSearched_).c_str());
-  else if (results_.empty() && !status_.empty()) sum = status_, sumBad = statusBad_;
-  else if (!query_->Text().empty() && results_.empty() && filesSearched_ > 0) sum = L"未找到结果。";
-  else if (!results_.empty())
-    sum = Format(L"%s 个文件中有 %s 个结果%s", FormatCount(results_.size()).c_str(), FormatCount(totalMatches_).c_str(),
-                 capped_ ? L" (结果过多，已截断)" : L"");
+  float sy = SummaryTop();
+  bool sumBad = false;
+  wstring sum = Summary(&sumBad);
   if (!sum.empty()) c.Text(sum, 20, sy, W() - 30, 20, sumBad ? t.gitDeleted : t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
   if (!status_.empty() && !results_.empty())
     c.Text(status_, 20, sy + 18, W() - 30, 20, statusBad_ ? t.gitModified : t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
@@ -1262,12 +1529,13 @@ void SearchView::MouseMove(float x, float y, unsigned) {
     return;
   }
   int h = HitRow(y), tg = HitToggle(x, y), a = HitAction(x, y);
+  bool bad, sum = y >= SummaryTop() && y < SummaryTop() + 18 && x >= 20;
   int old = hover_;
   hover_ = h;  // the row actions shown depend on the hovered row
   int ra = h >= 0 ? HitRowAct(x, y) : -1;
   hover_ = old;
-  if (h != hover_ || tg != hoverToggle_ || a != hoverAction_ || ra != hoverRowAct_) {
-    hover_ = h, hoverToggle_ = tg, hoverAction_ = a, hoverRowAct_ = ra;
+  if (h != hover_ || tg != hoverToggle_ || a != hoverAction_ || ra != hoverRowAct_ || sum != hoverSum_) {
+    hover_ = h, hoverToggle_ = tg, hoverAction_ = a, hoverRowAct_ = ra, hoverSum_ = sum;
     Invalidate();
     static const wchar_t* tt[6] = {L"区分大小写 (Alt+C)", L"全字匹配 (Alt+W)", L"使用正则表达式 (Alt+R)",
                                    L"切换包含/排除的文件", L"切换替换", L"全部替换 (Ctrl+Alt+Enter)"};
@@ -1277,12 +1545,16 @@ void SearchView::MouseMove(float x, float y, unsigned) {
     else if (ra == ACT_REPLACE) ShowTip(hwnd, rows_[h].match < 0 ? L"全部替换 (此文件)" : L"替换");
     else if (ra == ACT_DISMISS) ShowTip(hwnd, L"移除 (Delete)");
     else if (h >= 0 && rows_[h].match < 0) ShowTip(hwnd, results_[rows_[h].file].path);
+    else if (wstring s = sum ? Summary(&bad) : wstring();
+             !s.empty() && gfx::TextWidth(s, gfx::Fmt(gfx::Role::UISmall)) > W() - 30)
+      ShowTip(hwnd, s);  // cut off in a narrow side bar
     else HideTip();
   }
 }
 
 void SearchView::MouseLeave() {
   hover_ = hoverToggle_ = hoverAction_ = hoverRowAct_ = -1;
+  hoverSum_ = false;
   HideTip();
   Invalidate();
 }

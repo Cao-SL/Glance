@@ -28,6 +28,8 @@
 #include "format.h"
 #include "hugeview.h"
 #include "imageview.h"
+#include "lang/core/index.h"
+#include "lang/service.h"
 #include "languages.h"
 #include "linediff.h"
 #include "markdown.h"
@@ -816,22 +818,16 @@ bool EditorGroup::CloseTab(int i, bool ask) {
   if (ask && last && d->dirty && !g_wb->ConfirmClose({d.get()})) return false;
   if (i == active) SaveState();
   tabs.erase(tabs.begin() + i);
-  states_.erase(d.get());
   if (previewTab == i) previewTab = -1;
   else if (previewTab > i) previewTab--;
-  if (attached_ == d.get() && (active == i)) {
+  if (attached_ == d.get() && active == i && !tabs.empty()) {  // (the last one: ShowNothing)
     sci(SCI_SETDOCPOINTER, 0, 0);
     attached_ = nullptr;
   }
-  if (md->Current() == d.get()) md->SetDoc(nullptr);
-  if (img->Current() == d.get()) img->SetDoc(nullptr);
-  if (hex->Current() == d.get()) hex->SetDoc(nullptr);
-  if (table->Current() == d.get()) table->SetDoc(nullptr);
-  diff->Forget(d.get());
-  if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
+  LetGo(d.get());
   if (tabs.empty()) {
     active = -1;
-    Attach(nullptr);
+    ShowNothing();
   } else {
     if (active > i || active >= (int)tabs.size()) active = std::max(0, active - 1);
     int a = active;
@@ -839,6 +835,33 @@ bool EditorGroup::CloseTab(int i, bool ask) {
     ActivateTab(a, HasFocus() || EditorFocused());
   }
   if (last) g_wb->ForgetDoc(d.get());
+  TabsClosed();
+  return true;
+}
+
+// A closed tab's document: its view state here goes, and the views showing it are emptied. (The text view: Attach.)
+void EditorGroup::LetGo(Doc* d) {
+  states_.erase(d);
+  if (md->Current() == d) md->SetDoc(nullptr);
+  if (img->Current() == d) img->SetDoc(nullptr);
+  if (hex->Current() == d) hex->SetDoc(nullptr);
+  if (table->Current() == d) table->SetDoc(nullptr);
+  diff->Forget(d);
+  if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
+}
+
+// No document left. The text view's Direct2D target goes first (a change of technology releases it; the next paint
+// makes a new one): emptying and hiding the view resizes it (scroll bar, breadcrumbs), and Direct2D keeps the old
+// bitmap of every resize, as large as the view, until the target draws again, which a hidden view does not.
+void EditorGroup::ShowNothing() {
+  sptr_t tech = sci(SCI_GETTECHNOLOGY);
+  sci(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT);
+  Attach(nullptr);
+  sci(SCI_SETTECHNOLOGY, tech);
+}
+
+// After tabs were closed: a split group left without any goes too (not inside its own message).
+void EditorGroup::TabsClosed() {
   if (tabs.empty() && g_wb->GroupCount() > 1) {
     EditorGroup* self = this;
     RunOnUI([self] {
@@ -849,7 +872,6 @@ bool EditorGroup::CloseTab(int i, bool ask) {
   g_wb->UpdateStatus();
   g_wb->UpdateTitle();
   Invalidate();
-  return true;
 }
 
 bool EditorGroup::CloseDoc(Doc* d, bool ask) {
@@ -873,7 +895,18 @@ bool EditorGroup::CloseAll(bool ask) {
   for (auto& t : tabs)
     if (t->dirty) dirty.push_back(t.get());
   if (ask && !dirty.empty() && !g_wb->ConfirmClose(dirty)) return false;
-  while (!tabs.empty()) CloseTab((int)tabs.size() - 1, false);
+  if (tabs.empty()) return true;
+  // All at once: closed one by one, every remaining document would be shown in turn (work for nothing, and each
+  // leaves two bitmaps behind in the text view's Direct2D target, see ShowNothing).
+  std::vector<DocPtr> gone;
+  gone.swap(tabs);
+  active = previewTab = -1;
+  for (auto& d : gone) LetGo(d.get());
+  ShowNothing();
+  LayoutTabs();
+  for (auto it = gone.rbegin(); it != gone.rend(); ++it)  // (from the last: the first one is reopened first)
+    if (!g_wb->AnyTabShows(it->get())) g_wb->ForgetDoc(it->get());
+  TabsClosed();
   return true;
 }
 
@@ -1247,6 +1280,10 @@ void EditorGroup::ShowEditorMenu() {
   }
   if (code) {
     AppendMenuW(m, MF_STRING, 10, L"转到定义\tF12");
+    if (lang::service::Handles(d->lang, d->path)) {
+      AppendMenuW(m, MF_STRING, 63, L"转到类型定义");
+      AppendMenuW(m, MF_STRING, 64, L"转到实现\tCtrl+F12");
+    }
     AppendMenuW(m, MF_STRING, 11, L"查找所有引用\tShift+F12");
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 12, L"重命名符号\tF2");
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 13, L"更改所有匹配项\tCtrl+F2");
@@ -1314,6 +1351,8 @@ void EditorGroup::ShowEditorMenu() {
   switch (cmd) {
     case 1: sci(SCI_CUTALLOWLINE); break;
     case 10: cmds::Run(L"editor.goToDefinition"); break;
+    case 63: cmds::Run(L"editor.goToTypeDefinition"); break;
+    case 64: cmds::Run(L"editor.goToImplementation"); break;
     case 11: cmds::Run(L"editor.findReferences"); break;
     case 12: RenameSymbol(); break;
     case 13: run(L"editor.selectAllOccurrences", [this] { SelectAllOccurrences(); }); break;
@@ -1387,10 +1426,15 @@ void EditorGroup::OnNotify(void* p) {
   csvview::EditorNotify(this, n);  // CSV column colours (SCN_STYLENEEDED)
   macro::EditorNotify(this, n);    // keyboard macros: what is recorded
   switch (n->nmhdr.code) {
+    case SCN_MODIFYATTEMPTRO:
+      if (attached_ && attached_->readOnly && attached_->kind == DocKind::Text && lang::service::IsLibraryCopy(attached_->path))
+        g_wb->Notify(L"这是库的声明文件，仅供查看，不能修改。");
+      break;
     case SCN_SAVEPOINTLEFT:
     case SCN_SAVEPOINTREACHED:
       if (d) {
         d->dirty = n->nmhdr.code == SCN_SAVEPOINTLEFT;
+        if (!d->dirty) lang::service::Sync(g_wb->LangDocs());
         if (d->dirty) {
           int i = IndexOf(d);
           if (i == previewTab) previewTab = -1;
@@ -1439,8 +1483,12 @@ void EditorGroup::OnNotify(void* p) {
       break;
     case SCN_CHARADDED:
       if (macro::Quiet quiet; true) OnCharAdded(n->ch);  // (auto-indent, closing brackets: not recorded)
-      if (n->ch < 128 && (isalnum(n->ch) || n->ch == '_' || n->ch == '$') && !sci(SCI_AUTOCACTIVE) &&
-          sci(SCI_GETSELECTIONS) == 1 && !macro::Playing())
+      if ((n->ch == '.' || n->ch == '>' || n->ch == ':') && d && MemberAccessBefore(sci(SCI_GETCURRENTPOS)) &&
+          lang::service::Handles(d->lang, d->path) && sci(SCI_GETSELECTIONS) == 1 && !macro::Playing()) {
+        if (sci(SCI_AUTOCACTIVE)) sci(SCI_AUTOCCANCEL);  // (the words offered for what stands before the dot)
+        TriggerSuggest(false);
+      } else if (n->ch < 128 && (isalnum(n->ch) || n->ch == '_' || n->ch == '$') && !sci(SCI_AUTOCACTIVE) &&
+                 sci(SCI_GETSELECTIONS) == 1 && !macro::Playing())
         TriggerSuggest(false);
       break;
     case SCN_FOCUSIN: g_wb->SetActiveGroup(this); break;
@@ -1451,9 +1499,13 @@ void EditorGroup::OnNotify(void* p) {
     case SCN_DWELLSTART:
       if (GetForegroundWindow() != g_mainHwnd) break;
       if (DiagDwell(n->x, n->y)) break;  // a problem's squiggle or gutter icon: its messages
+      dwellPos_ = n->position;
       if (n->position >= 0) ShowDefinitionTip(n->position);
       break;
-    case SCN_DWELLEND: sci(SCI_CALLTIPCANCEL); break;
+    case SCN_DWELLEND:
+      dwellPos_ = -1;
+      sci(SCI_CALLTIPCANCEL);
+      break;
     case SCN_MARGINCLICK:
       if (n->margin == kMarginDiag) DiagGutterClick(sci(SCI_LINEFROMPOSITION, n->position));
       break;
@@ -1973,7 +2025,51 @@ wstring EditorGroup::WordAtCaret() const {
   return Widen(sci.Text(ws, we));
 }
 
-bool EditorGroup::GoToDefinitionAt(sptr_t pos) {
+// The language's resolver when it has one (lang/service.h): it answers on a worker, at once when it is quick. What it
+// cannot resolve goes to the name-based lookup, which then only offers candidates: a name alone does not say which
+// declaration is meant.
+bool EditorGroup::GoToDefinitionAt(sptr_t pos) { return JumpAt(pos, (int)lang::service::Jump::Definition); }
+void EditorGroup::GoToTypeDefinition() {
+  if (attached_ && attached_ == Current()) JumpAt(sci(SCI_GETCURRENTPOS), (int)lang::service::Jump::TypeDefinition);
+}
+void EditorGroup::GoToImplementation() {
+  if (attached_ && attached_ == Current()) JumpAt(sci(SCI_GETCURRENTPOS), (int)lang::service::Jump::Implementations);
+}
+
+bool EditorGroup::JumpAt(sptr_t pos, int kind) {
+  using lang::service::Jump;
+  static const wchar_t* const kBusy[] = {L"正在解析定义…", L"正在解析类型定义…", L"正在查找实现…"};
+  static const wchar_t* const kNothing[] = {L"", L"未找到类型定义", L"未找到实现"};
+  static const wchar_t* const kTitle[] = {L"的定义", L"的类型定义", L"的实现"};
+  const Jump what = (Jump)kind;
+  Doc* d = attached_;
+  if (!d) return false;
+  if (!lang::service::Handles(d->lang, d->path)) {
+    if (what == Jump::Definition) return GoToDefinitionByName(pos, false);
+    g_wb->Notify(what == Jump::TypeDefinition ? L"此语言不支持转到类型定义" : L"此语言不支持转到实现");
+    return false;
+  }
+  sptr_t ws = -1, we = -1;
+  bool member;
+  wstring word = WordAt(pos, ws, we, member) ? Widen(sci.Text(ws, we)) : wstring();
+  std::weak_ptr<Doc> wcur = g_wb->Share(d);
+  const uint64_t version = d->version;
+  auto told = std::make_shared<bool>(false);  // the "working on it" message is up
+  const bool pending = lang::service::Targets(
+      what, g_wb->LangDocs(), d->path, (uint32_t)pos, 250,
+      [this, wcur, version, word, pos, told, what, kind](std::vector<lang::service::Loc> locs) {
+        if (*told) g_wb->Notify(L"");
+        DocPtr cur = wcur.lock();
+        if (!cur || cur->version != version) return;  // closed or edited meanwhile
+        if (!locs.empty()) return g_wb->GoToLocs(locs, word, cur, kTitle[kind]);
+        if (what != Jump::Definition) return g_wb->Notify(kNothing[kind]);
+        if (attached_ == cur.get()) GoToDefinitionByName(pos, true);
+      });
+  if (pending) *told = true, g_wb->Notify(kBusy[kind]);
+  return true;
+}
+
+bool EditorGroup::GoToDefinitionByName(sptr_t pos, bool candidates) {
   Doc* d = attached_;
   if (!d) return false;
   sptr_t ws = -1, we = -1;
@@ -1988,8 +2084,8 @@ bool EditorGroup::GoToDefinitionAt(sptr_t pos) {
     return false;
   }
   DocPtr cur = g_wb->Share(d);
-  if (locs.size() == 1) g_wb->GoToLocation(locs[0], cur);
-  else g_wb->PickLocation(locs, Widen(sci.Text(ws, we)), cur);
+  if (locs.size() == 1 && !candidates) g_wb->GoToLocation(locs[0], cur);
+  else g_wb->PickLocation(locs, Widen(sci.Text(ws, we)), cur, candidates ? L"按名称匹配的候选" : L"的定义");
   return true;
 }
 
@@ -2117,7 +2213,47 @@ void EditorGroup::ShowDefinitionTip(sptr_t pos) {
   Doc* d = attached_;
   if (!d || !sym::Supported(d->lang)) return;
   int st = (int)sci(SCI_GETSTYLEINDEXAT, pos);
-  if (st < 0 || st > 255 || !identStyles_[st]) return;
+  const bool ident = st >= 0 && st <= 255 && identStyles_[st];
+  if (!lang::service::Handles(d->lang, d->path)) {
+    if (ident) ShowNameTip(pos);
+    return;
+  }
+  // The resolver's answer: what the name is, with its type and documentation. Shown when it arrives, if the mouse
+  // still rests there.
+  std::weak_ptr<Doc> wcur = g_wb->Share(d);
+  const uint64_t version = d->version;
+  lang::service::Hover(g_wb->LangDocs(), d->path, (uint32_t)pos, 30,
+                       [this, wcur, version, pos, ident](bool ok, uint32_t start, uint32_t, string text, string doc) {
+                         DocPtr cur = wcur.lock();
+                         if (!cur || cur->version != version || attached_ != cur.get() || dwellPos_ != pos) return;
+                         if (!ok || text.empty()) {
+                           if (ident) ShowNameTip(pos);
+                           return;
+                         }
+                         if (!doc.empty()) {
+                           if (doc.size() > 900) {  // (cut on a character boundary)
+                             size_t n = 900;
+                             while (n && ((unsigned char)doc[n] & 0xC0) == 0x80) n--;
+                             doc = doc.substr(0, n) + "…";
+                           }
+                           text += "\n\n" + doc;
+                         }
+                         lastTip_ = text;
+                         sci.S(SCI_CALLTIPSHOW, start, text.c_str());
+                       });
+}
+
+wstring EditorGroup::TestTip(const wstring& arg) {
+  if (arg != L"at") return Widen(lastTip_);
+  lastTip_.clear();
+  dwellPos_ = sci(SCI_GETCURRENTPOS);
+  ShowDefinitionTip(dwellPos_);
+  return L"ok";
+}
+
+void EditorGroup::ShowNameTip(sptr_t pos) {
+  Doc* d = attached_;
+  if (!d) return;
   sptr_t ws = -1, we = -1;
   auto locs = DefinitionsAt(pos, &ws, &we);
   if (locs.empty()) return;
@@ -2142,6 +2278,7 @@ void EditorGroup::ShowDefinitionTip(sptr_t pos) {
     return;  // hovering the definition itself
   if (locs.size() > 1) where += "  (+" + std::to_string(locs.size() - 1) + ")";
   string tip = head + "\n" + code + where;
+  lastTip_ = tip;
   sci.S(SCI_CALLTIPSHOW, ws, tip.c_str());
 }
 
@@ -2157,7 +2294,8 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
     if (ws == self->linkStart_) return;
     int st = (int)self->sci(SCI_GETSTYLEINDEXAT, pos);
     bool ident = st >= 0 && st < 256 && self->identStyles_[st];
-    if (ident && !self->DefinitionsAt(pos).empty()) self->SetLink(ws, we);
+    Doc* doc = self->attached_;
+    if (ident && ((doc && lang::service::Handles(doc->lang, doc->path)) || !self->DefinitionsAt(pos).empty())) self->SetLink(ws, we);
     else self->SetLink(-1, -1);
   };
   switch (msg) {
@@ -3338,12 +3476,67 @@ static int ImageFor(sym::Kind k) {
   return kImgVariable;
 }
 
+// After "." in a language that has a resolver: the members of what stands before it (SuggestMembers, which falls back
+// to the words when the resolver has nothing); else the words of the document, its symbols and the index.
 void EditorGroup::TriggerSuggest(bool manual) {
   Doc* d = attached_;
   if (!d || d->readOnly || d->kind != DocKind::Text || d->binary || sci(SCI_GETSELECTIONS) > 1) return;
   if (!manual && !settings::GetBool(L"editor", L"quickSuggestions", true)) return;
+  if (sci(SCI_GETLENGTH) > kSymsLimit) return;
+  sptr_t ws = sci(SCI_WORDSTARTPOSITION, sci(SCI_GETCURRENTPOS), 1);
+  if (MemberAccessBefore(ws) && lang::service::Handles(d->lang, d->path)) return SuggestMembers(ws, manual);
+  SuggestWords(manual);
+}
+
+bool EditorGroup::MemberAccessBefore(sptr_t pos) {
+  Doc* d = attached_;
+  if (!d || pos < 1) return false;
+  const int c = (int)sci(SCI_GETCHARAT, pos - 1);
+  if (c == '.') return true;
+  if (pos < 2 || !d->lang || (wcscmp(d->lang->id, L"cpp") && wcscmp(d->lang->id, L"c"))) return false;
+  const int b = (int)sci(SCI_GETCHARAT, pos - 2);
+  return (c == '>' && b == '-') || (c == ':' && b == ':');
+}
+
+void EditorGroup::SuggestMembers(sptr_t ws, bool manual) {
+  Doc* d = attached_;
+  const sptr_t pos = sci(SCI_GETCURRENTPOS);
+  std::weak_ptr<Doc> wcur = g_wb->Share(d);
+  const uint64_t version = d->version;
+  lang::service::Members(g_wb->LangDocs(), d->path, (uint32_t)ws, 60, [this, wcur, version, ws, pos, manual](std::vector<lang::service::Member> members) {
+    DocPtr cur = wcur.lock();
+    if (!cur || cur->version != version || attached_ != cur.get() || sci(SCI_GETCURRENTPOS) != pos || sci(SCI_AUTOCACTIVE)) return;
+    if (members.empty()) return SuggestWords(manual);
+    const string prefix = sci.Text(ws, pos);
+    auto starts = [&](const string& w, bool exact) {
+      if (w.size() < prefix.size()) return false;
+      for (size_t i = 0; i < prefix.size(); i++)
+        if (exact ? w[i] != prefix[i] : tolower((unsigned char)w[i]) != tolower((unsigned char)prefix[i])) return false;
+      return true;
+    };
+    std::vector<const lang::service::Member*> list;
+    for (auto& m : members)
+      if (starts(m.name, false) && m.name.find_first_of(" ?\t") == string::npos) list.push_back(&m);
+    if (list.empty()) return;  // (nothing of it begins like that: the words would only mislead)
+    // those that begin exactly like what was typed first; else as the resolver ordered them
+    std::stable_sort(list.begin(), list.end(), [&](auto* a, auto* b) { return starts(a->name, true) > starts(b->name, true); });
+    if (list.size() > 300) list.resize(300);
+    string items;
+    for (auto* m : list) {
+      if (!items.empty()) items += ' ';
+      items += m->name + "?" + std::to_string(ImageFor(lang::index::SymKind(m->kind, m->flags)));
+    }
+    RegisterSuggestImages(sci, dpi);
+    sci(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM);
+    lastSuggest_ = "members " + items;
+    sci.S(SCI_AUTOCSHOW, pos - ws, items.c_str());
+  });
+}
+
+void EditorGroup::SuggestWords(bool manual) {
+  Doc* d = attached_;
+  if (!d) return;
   sptr_t len = sci(SCI_GETLENGTH);
-  if (len > kSymsLimit) return;
   sptr_t pos = sci(SCI_GETCURRENTPOS);
   sptr_t ws = sci(SCI_WORDSTARTPOSITION, pos, 1), we = sci(SCI_WORDENDPOSITION, pos, 1);
   int minChars = std::max(1, settings::GetInt(L"editor", L"suggestMinChars", 2));
@@ -3412,14 +3605,8 @@ void EditorGroup::TriggerSuggest(bool manual) {
       s = e + 1;
     }
   }
-  if (prefix.size() >= 2 && sym::Supported(d->lang)) {  // workspace symbols
-    int taken = 0;
-    sym::ForEach([&](const wstring&, const sym::Symbol& s) {
-      if (s.local || !lowerPrefix(s.name, prefix)) return true;
-      add(s.name, ImageFor(s.kind), 15);
-      return ++taken < 400;
-    });
-  }
+  if (prefix.size() >= 2 && sym::Supported(d->lang))  // workspace symbols: the names that would be listed first
+    for (auto& h : lang::index::Current()->Prefix(prefix, 400)) add(h.name, ImageFor(h.Best()), 15);
   if (cands.empty()) {
     if (sci(SCI_AUTOCACTIVE)) sci(SCI_AUTOCCANCEL);
     return;
@@ -3446,7 +3633,13 @@ void EditorGroup::TriggerSuggest(bool manual) {
   }
   RegisterSuggestImages(sci, dpi);
   sci(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM);
+  lastSuggest_ = "words " + items;
   sci.S(SCI_AUTOCSHOW, pos - ws, items.c_str());
+}
+
+wstring EditorGroup::TestSuggest() {
+  string s = lastSuggest_.size() > 600 ? lastSuggest_.substr(0, 600) + "..." : lastSuggest_;
+  return Format(L"active=%d ", (int)sci(SCI_AUTOCACTIVE)) + Widen(s);
 }
 
 // ---------------------------------------------------------------- change markers (git quick diff)

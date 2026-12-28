@@ -45,12 +45,16 @@ struct DocSymbols {
   const Symbol* At(int pos) const;  // the symbol whose name starts exactly at pos
 };
 
-// ---- workspace index (built in the background from the file index) ----
+// ---- workspace index: kept on disk by lang::index (lang/core/index.h), which can also be asked more than this ----
+// Extract for the index: also every identifier of the text (as often as it occurs), pointing into it.
+std::vector<Symbol> ExtractForIndex(const Lang* lang, std::string_view text, std::vector<std::string_view>& idents);
 struct Location {
   wstring path;  // "" = the current document
   Symbol s;
+  wstring label;  // how it reads in a list, when that is more than container::name (from a language's resolver)
 };
-void Rebuild(const wstring& root);  // incremental; empty root clears
+void Open(const wstring& root);     // a folder was opened: what was indexed of it before is there at once
+void Rebuild(const wstring& root);  // brings it up to date with the file index; empty root clears
 bool Building();
 size_t SymbolCount();
 extern std::function<void()> onReady;  // UI thread, after (re)builds
@@ -58,7 +62,7 @@ extern std::function<void()> onReady;  // UI thread, after (re)builds
 std::vector<Location> Lookup(const string& name, int group);
 // Kind of the best known symbol with that name in the group: types first, then functions, constants, others.
 std::optional<Kind> KnownKind(const string& name, int group);
-// Walks every indexed symbol (workspace symbol picker); return false to stop.
+// Walks every indexed symbol; return false to stop.
 void ForEach(const std::function<bool(const wstring& path, const Symbol& s)>& fn);
 
 // Definition candidates for `word` used at byte offset `pos` of the current document (path may be ""),

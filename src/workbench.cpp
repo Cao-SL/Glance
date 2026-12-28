@@ -30,6 +30,9 @@
 #include "hugedoc.h"
 #include "hugeview.h"
 #include "imageview.h"
+#include "lang/core/index.h"
+#include "lang/frontend.h"
+#include "lang/service.h"
 #include "languages.h"
 #include "localhistory.h"
 #include "logview.h"
@@ -55,11 +58,16 @@
 #include "terminal.h"
 #include "texttools.h"
 #include "worktree.h"
+#include "version.h"
+
+#define GLANCE_WIDE2(s) L##s
+#define GLANCE_WIDE(s) GLANCE_WIDE2(s)
+#define GLANCE_VER_W GLANCE_WIDE(GLANCE_VER_STR)
 
 Workbench* g_wb = nullptr;
 void DrainUIQueue();
 
-enum { TIMER_GIT = 101, TIMER_INDEX = 102, TIMER_AUTOSAVE = 103, TIMER_REVIEW = 104, TIMER_BACKUP = 105, TIMER_COMPARE = 106, TIMER_ROOT = 107 };
+enum { TIMER_GIT = 101, TIMER_AUTOSAVE = 103, TIMER_REVIEW = 104, TIMER_BACKUP = 105, TIMER_COMPARE = 106, TIMER_ROOT = 107 };
 constexpr float kActW = 48, kStatusH = 22, kSashW = 4;
 
 // ---------------------------------------------------------------- dark mode (undocumented uxtheme ordinals)
@@ -609,6 +617,7 @@ void Workbench::ForgetDoc(Doc* d) {
     if (closed_.size() > 30) closed_.erase(closed_.begin());
   }
   cli::DocClosed(d);  // (a launcher waiting for this file: --wait)
+  lang::service::Sync(LangDocs());  // (the index drops the declarations of its unsaved text)
   ReleaseDoc(d);
 }
 
@@ -647,6 +656,7 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
     } else if (d->binary && d->kind == DocKind::Text) {
       hexview::InitDoc(d.get(), true);  // (became binary since it was sniffed)
     }
+    if (d->kind == DocKind::Text && lang::service::IsLibraryCopy(path)) d->readOnly = true;  // (a copy for viewing)
     docs_.push_back(d);
     if (d->kind == DocKind::Text) lhist::FileOpened(path);  // (local history: compared with at the next change)
     if (d->kind == DocKind::Huge) {
@@ -1975,13 +1985,88 @@ void Workbench::GoToLocation(const sym::Location& l, const DocPtr& cur) {
   ActiveGroup()->GotoLine(l.s.line + 1, l.s.col16 + 1, len, true);
 }
 
-void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur) {
+std::vector<lang::service::DocState> Workbench::LangDocs() {
+  std::vector<lang::service::DocState> out;
+  for (auto& d : docs_) {
+    if (d->kind != DocKind::Text || !d->sdoc || d->loading || !lang::service::Handles(d->lang, d->path)) continue;
+    std::weak_ptr<Doc> w = d;
+    out.push_back({d->path, d->lang, d->version, d->dirty, [w] {
+                     auto p = w.lock();
+                     return p ? DocText(p.get()) : string();
+                   }});
+  }
+  return out;
+}
+
+void Workbench::GoToLocs(const std::vector<lang::service::Loc>& locs, const wstring& word, const DocPtr& cur,
+                         const wchar_t* what) {
+  std::vector<sym::Location> out;
+  for (auto& l : locs) {
+    sym::Location o;
+    o.path = l.path;
+    o.s.name = l.name;
+    o.s.kind = lang::index::SymKind(l.kind, l.flags);
+    o.s.line = l.line, o.s.col16 = l.col16;
+    o.label = Widen(l.label);
+    out.push_back(std::move(o));
+  }
+  if (out.size() == 1) GoToLocation(out[0], cur);
+  else if (!out.empty()) PickLocation(out, word, cur, what);
+}
+
+// Shift+F12: the places that refer to what is under the caret, from the language's resolver; where there is none, or
+// it has no answer, every whole-word occurrence (the search view).
+void Workbench::FindReferences() {
+  EditorGroup* g = ActiveGroup();
+  Doc* d = g ? g->Current() : nullptr;
+  wstring word = g ? g->WordAtCaret() : wstring();
+  if (!d || word.empty()) return;
+  auto byWord = [this, word] {
+    ShowSideView(SideView::Search, false, false);
+    search->SearchWord(word);
+  };
+  if (!lang::service::Handles(d->lang, d->path)) return byWord();
+  std::weak_ptr<Doc> wcur = Share(d);
+  const uint64_t version = d->version;
+  auto told = std::make_shared<bool>(false);  // the "working on it" message is up
+  const bool pending = lang::service::References(
+      LangDocs(), d->path, (uint32_t)g->CaretPos(), 400, 5000,
+      [this, word, wcur, version, byWord, told](std::vector<lang::service::Loc> refs, bool more) {
+        if (*told) Notify(L"");
+        DocPtr cur = wcur.lock();
+        if (!cur || cur->version != version) return;
+        if (refs.empty()) return byWord();
+        std::vector<PickItem> items;
+        for (auto& l : refs) {
+          PickItem it;
+          it.label = Widen(l.preview);
+          wstring file = !root.empty() && PathUnder(l.path, root) ? PathRel(l.path, root) : l.path;
+          it.desc = Format(L"%s:%d", file.c_str(), l.line + 1);
+          it.detail = l.isDecl ? L"声明" : l.write ? L"写入" : L"";
+          sym::Location o;
+          o.path = l.path;
+          o.s.name = l.name;
+          o.s.line = l.line, o.s.col16 = l.col16;
+          it.accept = [this, o, wcur] { GoToLocation(o, wcur.lock()); };
+          items.push_back(std::move(it));
+        }
+        quick->OpenList(Format(L"\"%s\" 的引用 (%d%s)", word.c_str(), (int)refs.size(), more ? L"+" : L""), std::move(items));
+      });
+  if (pending) *told = true, Notify(L"正在查找引用…");
+}
+
+void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur,
+                             const wchar_t* what) {
   std::vector<PickItem> items;
   std::weak_ptr<Doc> wcur = cur;
   for (auto& l : locs) {
     PickItem it;
     wstring name = Widen(l.s.name);
-    it.label = l.s.container.empty() ? name : Widen(l.s.container) + L"::" + name;
+    // "Outer::name" in the languages that write it so, "Outer.name" in the others
+    const Lang* lg = l.path.empty() ? (cur ? cur->lang : nullptr) : LangForPath(l.path);
+    const bool colons = lg && (!wcscmp(lg->id, L"cpp") || !wcscmp(lg->id, L"c") || !wcscmp(lg->id, L"rust") || !wcscmp(lg->id, L"php") ||
+                               !wcscmp(lg->id, L"perl") || !wcscmp(lg->id, L"ruby"));
+    it.label = !l.label.empty() ? l.label : l.s.container.empty() ? name : Widen(l.s.container) + (colons ? L"::" : L".") + name;
     wstring file = l.path.empty() ? (cur ? cur->DisplayPath() : L"") : l.path;
     if (!root.empty() && PathUnder(file, root)) file = PathRel(file, root);
     it.desc = Format(L"%s:%d", file.c_str(), l.s.line + 1);
@@ -1990,7 +2075,7 @@ void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstri
     it.accept = [this, l, wcur] { GoToLocation(l, wcur.lock()); };
     items.push_back(std::move(it));
   }
-  quick->OpenList(Format(L"\"%s\" 的定义 (%d)", word.c_str(), (int)locs.size()), std::move(items));
+  quick->OpenList(Format(L"\"%s\" %s (%d)", word.c_str(), what, (int)locs.size()), std::move(items));
 }
 
 void Workbench::OnFsChanged(const std::vector<wstring>& paths) {
@@ -2036,11 +2121,11 @@ void Workbench::ProbeRoot(bool lost) {
 
 void Workbench::OnFsChangedNow(const std::vector<wstring>& paths) {
   explorer->OnFsChanged(paths);
-  bool work = false;
+  lang::index::Changed(paths);
+  fileindex::Update(root, paths);
   for (auto& p : paths) {
     DocPtr d = FindDoc(p);
     if (!git::IsInternalPath(p)) {
-      work = true;
       // a save of ours leaves the document's time stamp equal to the file's
       bool own = d && d->kind == DocKind::Text && d->mtime &&
                  (IsNetworkPath(p) ? netio::Saving(d.get()) || netio::WroteRecently(p)  // (not looked at: the share may not answer)
@@ -2058,7 +2143,6 @@ void Workbench::OnFsChangedNow(const std::vector<wstring>& paths) {
     if (IEq(PathName(p), L".git") || (paths.size() <= 64 && IsDir(p + L"\\.git"))) git::Rescan();
   }
   RefreshGit();
-  if (work) SetTimer(hwnd, TIMER_INDEX, 1500, nullptr);
 }
 
 void Workbench::RefreshGit() {
@@ -2184,6 +2268,7 @@ void Workbench::OpenFolderNow(const wstring& dir, bool restoreSession) {
   autosave::FlushHistory();  // (held versions belong to the previous folder's history)
   lhist::Open(root);
   OnReviewChanged();
+  sym::Open(root);
   fileindex::Rebuild(root);
   git::Refresh(root);
   RecordRecentFolder(root);
@@ -3568,12 +3653,9 @@ void Workbench::RegisterCommands() {
     return d && d->kind == DocKind::Text && d->sdoc && sym::Supported(d->lang);
   };
   cmds::Add(L"editor.goToDefinition", L"转到定义", L"F12", [G] { G()->GoToDefinition(); }, textDoc);
-  cmds::Add(L"editor.findReferences", L"查找所有引用", L"Shift+F12", [this, G] {
-    wstring w = G()->WordAtCaret();
-    if (w.empty()) return;
-    ShowSideView(SideView::Search, false, false);
-    search->SearchWord(w);
-  }, textDoc);
+  cmds::Add(L"editor.findReferences", L"查找所有引用", L"Shift+F12", [this] { FindReferences(); }, textDoc);
+  cmds::Add(L"editor.goToTypeDefinition", L"转到类型定义", L"", [G] { G()->GoToTypeDefinition(); }, textDoc);
+  cmds::Add(L"editor.goToImplementation", L"转到实现", L"Ctrl+F12", [G] { G()->GoToImplementation(); }, textDoc);
   cmds::Add(L"workbench.gotoSymbol", L"转到编辑器中的符号...", L"Ctrl+Shift+O", [this] { quick->Open(L"@"); }, codeDoc);
   cmds::Add(L"workbench.showAllSymbols", L"转到工作区中的符号...", L"Ctrl+T", [this] { quick->Open(L"#"); });
   cmds::Add(L"workbench.navigateBack", L"返回", L"Alt+Left", [this] { NavGo(-1); });
@@ -3966,7 +4048,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"help.about", L"关于 Glance", L"", [this] {
     PROCESS_MEMORY_COUNTERS_EX pm{sizeof pm};
     GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
-    Ask(L"Glance 0.5.0\n轻量级原生代码阅读器/编辑器\n\nWin32 + Direct2D + Scintilla/Lexilla + md4c + libvterm\n\n"
+    Ask(L"Glance " GLANCE_VER_W L"\n轻量级原生代码阅读器/编辑器\n\nWin32 + Direct2D + Scintilla/Lexilla + md4c + libvterm\n\n"
         L"当前内存 (私有): " + FormatSize(pm.PrivateUsage) + L"\n设置文件: " + settings::Path(),
         MB_OK | MB_ICONINFORMATION);
   });
@@ -4181,6 +4263,12 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     if (EditorGroup* g = ActiveGroup()) g->GotoLine(line, col);
   } else if (cmd == L"quick") {
     quick->Open(arg);
+  } else if (cmd == L"pick") {  // pick state|rows [n]|enter <text>: the open picker (quickpick.cpp)
+    out = quick->Remote(arg);
+  } else if (cmd == L"index") {  // index state|verify|dump <file>|load <file>|rebuild: the file index (files.cpp)
+    out = fileindex::Remote(arg);
+  } else if (cmd == L"lang") {  // lang frontends|check <file>|dump <file> > <out> [bodies]|bench <dir> [bodies]|benchresult|index <op>
+    out = arg.rfind(L"index", 0) == 0 ? lang::index::Remote(Trim(arg.substr(5))) : lang::Remote(arg);
   } else if (cmd == L"hover") {  // hover X Y | hover off: a mouse move at a client point of this window, kept until off
     static HWND last;
     if (last && IsWindow(last)) SendMessageW(last, WM_MOUSELEAVE, 0, 0);
@@ -4263,6 +4351,10 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     if (sp == wstring::npos) out = L"error: patchdiff 0|1|2 <file>";
     else if (!WriteAtomic(arg.substr(sp + 1), d)) out = L"error: cannot write";
     else out = Format(L"%d bytes %s", (int)d.size(), err.c_str());
+  } else if (cmd == L"suggest") {  // the completion list: whether it is up and what was shown last (EditorGroup::TestSuggest)
+    if (EditorGroup* g = ActiveGroup()) out = g->TestSuggest();
+  } else if (cmd == L"deftip") {  // deftip at | deftip: the editor's hover tip at the caret (EditorGroup::TestTip)
+    if (EditorGroup* g = ActiveGroup()) out = g->TestTip(arg);
   } else if (cmd == L"tip") {  // the tooltip that is up (empty if none)
     out = CurrentTip();
   } else if (cmd == L"drop") {  // drop <path> | text:<string>: as if dragged onto the active text editor
@@ -4438,11 +4530,9 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == TIMER_GIT) {
         KillTimer(hwnd, TIMER_GIT);
         git::Refresh(root);
-      } else if (wp == TIMER_INDEX) {
-        KillTimer(hwnd, TIMER_INDEX);
-        if (!root.empty()) fileindex::Rebuild(root);
       } else if (wp == TIMER_AUTOSAVE) {
         SaveSession();
+        lang::service::Idle();
       } else if (wp == TIMER_COMPARE) {
         RefreshBufferCompares();
       } else if (wp == TIMER_BACKUP) {

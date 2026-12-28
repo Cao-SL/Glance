@@ -1,6 +1,7 @@
 // The main window: layout of activity bar, side bar, editor groups, panel and status bar.
 #pragma once
 #include "doc.h"
+#include "lang/service.h"
 #include "pane.h"
 
 class EditorGroup;
@@ -121,7 +122,14 @@ class Workbench {
 
   // code navigation
   void GoToLocation(const sym::Location& l, const DocPtr& cur);  // l.path "" = cur
-  void PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur);
+  void PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur,
+                    const wchar_t* what = L"的定义");
+  // language intelligence (lang/service.h): the open documents a resolver may be asked about
+  std::vector<lang::service::DocState> LangDocs();
+  // an answer of a resolver: jumps to the one place, or lets the user pick
+  void GoToLocs(const std::vector<lang::service::Loc>& locs, const wstring& word, const DocPtr& cur,
+                const wchar_t* what = L"的定义");
+  void FindReferences();
   void PushNav();      // remember the current position (before a jump)
   void NavGo(int dir); // -1 back, +1 forward
 

@@ -60,10 +60,12 @@ class SearchView : public Pane {
   };
   std::vector<Row> rows_;
   int totalMatches_ = 0, filesSearched_ = 0;
+  int skippedLarge_ = 0;  // files over the size limit (kMaxFileSize)
   bool searching_ = false, capped_ = false;
   wstring error_;
   std::shared_ptr<std::atomic<bool>> cancel_;
   int hover_ = -1, sel_ = -1, hoverToggle_ = -1, hoverAction_ = -1, hoverRowAct_ = -1;
+  bool hoverSum_ = false;  // over the summary line
   float scroll_ = 0;
   ScrollBar vbar_;
   // what the current results were searched with: replace re-matches with exactly this
@@ -87,6 +89,9 @@ class SearchView : public Pane {
   float Off() const { return showReplace_ ? 34.f : 0.f; }  // extra height of the replace row
   float ListTop() const;
   void Flatten();
+  void AppendRows(size_t from);  // the rows of results_[from...], behind those there are
+  float SummaryTop() const;
+  wstring Summary(bool* bad) const;  // the line above the results
   int HitRow(float y) const;
   int HitToggle(float x, float y) const;
   int HitAction(float x, float y) const;

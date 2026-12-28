@@ -44,13 +44,31 @@ target_compile_options(vterm PRIVATE /W0 /std:c11)
 # ---- Glance ----
 file(GLOB_RECURSE APP_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 add_executable(glance WIN32 ${APP_SRC} ${CMAKE_SOURCE_DIR}/res/glance.rc)
-target_include_directories(glance PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(glance PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/res ${CMAKE_BINARY_DIR})
+# TypeScript's lib.*.d.ts (res/tslib) packed into one compressed resource; src/lang/tslib.cpp unpacks it on first use.
+add_executable(glance-packlib ${CMAKE_SOURCE_DIR}/tools/packlib.cpp)
+target_link_libraries(glance-packlib PRIVATE cabinet)
+file(GLOB TSLIB_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/res/tslib/*)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/tslib.bin
+  COMMAND glance-packlib ${CMAKE_SOURCE_DIR}/res/tslib ${CMAKE_BINARY_DIR}/tslib.bin
+  DEPENDS glance-packlib ${TSLIB_FILES} VERBATIM)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/res/glance.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/tslib.bin)
 target_compile_options(glance PRIVATE /W3 /wd4244 /wd4267 /wd4996)
 target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
-  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp)
+  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp cabinet)
 target_link_options(glance PRIVATE /MANIFEST:NO)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(glance PRIVATE /O2)
   # PDB is written next to the exe (not shipped); crash.log stacks are symbolized from it when present.
   target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
+
+# ---- Installer (installer/setup.cpp): the stub, then Glance-Setup.exe = stub + compressed glance.exe ----
+add_executable(glance-setup-stub WIN32 ${CMAKE_SOURCE_DIR}/installer/setup.cpp ${CMAKE_SOURCE_DIR}/installer/setup.rc)
+target_compile_options(glance-setup-stub PRIVATE /W3 $<$<CONFIG:Release>:/O1>)
+target_link_libraries(glance-setup-stub PRIVATE cabinet shell32 ole32 comctl32 user32 gdi32 advapi32)
+target_link_options(glance-setup-stub PRIVATE /MANIFEST:NO $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/Glance-Setup.exe
+  COMMAND glance-setup-stub --pack $<TARGET_FILE:glance> ${CMAKE_BINARY_DIR}/Glance-Setup.exe
+  DEPENDS glance glance-setup-stub VERBATIM)
+add_custom_target(setup ALL DEPENDS ${CMAKE_BINARY_DIR}/Glance-Setup.exe)

@@ -1,9 +1,8 @@
 #include "symbols.h"
 
-#include "files.h"
 #include "gfx.h"
+#include "lang/core/index.h"
 #include "languages.h"
-#include "textio.h"
 
 namespace sym {
 
@@ -189,6 +188,7 @@ class Parser {
  public:
   Parser(std::string_view s, Fam f) : s_(s), f_(f), nc_(NoCase(f)) {}
   std::vector<Symbol> Run();
+  void Idents(std::vector<std::string_view>& out) const;  // after Run(): see ExtractForIndex
 
  private:
   struct Frame {
@@ -2218,163 +2218,95 @@ const Symbol* DocSymbols::At(int pos) const {
   return it != syms.end() && it->pos == pos ? &*it : nullptr;
 }
 
-// ---------------------------------------------------------------- workspace index
-struct FileSyms {
-  wstring path;
-  uint64_t mtime = 0;
-  int group = 0;
-  std::vector<Symbol> syms;
-};
-struct Index {
-  std::vector<std::shared_ptr<const FileSyms>> files;
-  std::unordered_map<string, std::vector<std::pair<uint32_t, uint32_t>>> byName;
-  size_t count = 0;
-};
+// ---------------------------------------------------------------- workspace index (kept by lang::index)
+void Parser::Idents(std::vector<std::string_view>& out) const {
+  // Names inside strings count where a string can have code in it ($name, ${expr}, #{expr}, {expr}).
+  const bool holes = f_ != F_C && f_ != F_GO && f_ != F_JAVA && f_ != F_SQL && f_ != F_LUA && f_ != F_PASCAL && f_ != F_VB;
+  for (const Tok& t : toks_) {
+    std::string_view w = s_.substr(t.pos, t.len);
+    if (t.t == Tok::Id) {
+      while (w.size() > 1 && (w[0] == '$' || w[0] == '@')) out.push_back(w), w.remove_prefix(1);  // ($x: also as x)
+      out.push_back(w);
+    } else if (t.t == Tok::Str && holes && w.find_first_of("${") != w.npos) {
+      for (size_t i = 0; i < w.size();) {
+        size_t b = i;
+        while (i < w.size() && IdChar(w[i])) i++;
+        if (i > b && IdStart(w[b])) out.push_back(w.substr(b, i - b));
+        if (i == b) i++;
+      }
+    }
+  }
+}
 
-static std::mutex g_mu;
-static std::shared_ptr<const Index> g_index = std::make_shared<Index>();
-static bool g_busy = false, g_again = false;
-static wstring g_root;
+std::vector<Symbol> ExtractForIndex(const Lang* lang, std::string_view text, std::vector<std::string_view>& idents) {
+  Fam f = FamOf(lang);
+  if (f == F_NONE) return {};
+  if (f == F_MAKE || f == F_BAT) {
+    for (size_t i = 0; i < text.size();) {
+      size_t b = i;
+      while (i < text.size() && IdChar(text[i])) i++;
+      if (i > b && IdStart(text[b])) idents.push_back(text.substr(b, i - b));
+      if (i == b) i++;
+    }
+    return Extract(lang, text);
+  }
+  Parser p(text, f);
+  auto syms = p.Run();
+  p.Idents(idents);
+  return syms;
+}
+
 std::function<void()> onReady;
 
-static std::shared_ptr<const Index> Snap() {
-  std::lock_guard<std::mutex> l(g_mu);
-  return g_index;
+static Symbol FromHit(const lang::index::DeclHit& h) {
+  Symbol s;
+  s.name = h.name;
+  s.container = h.container;
+  s.kind = lang::index::SymKind(h.kind, h.flags);
+  s.decl = h.flags & lang::F_NoBody;
+  s.line = (int)h.at.line;
+  s.col16 = (int)h.at.col16;
+  s.pos = (int)h.pos;
+  return s;
 }
 
-static std::shared_ptr<Index> BuildIndex(const wstring& root, const std::shared_ptr<const Index>& old) {
-  auto idx = std::make_shared<Index>();
-  if (root.empty()) return idx;
-  auto list = fileindex::Get();
-  if (!list) return idx;
-  std::unordered_map<wstring, std::shared_ptr<const FileSyms>> prev;
-  for (auto& f : old->files) prev[Lower(f->path)] = f;
-  size_t files = 0;
-  for (auto& rel : *list) {
-    if (files >= 20000) break;
-    wstring path = PathJoin(root, rel);
-    const Lang* l = LangForPath(path);
-    if (!Supported(l)) continue;
-    files++;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) continue;
-    uint64_t mt = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
-    uint64_t sz = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-    auto it = prev.find(Lower(path));
-    if (it != prev.end() && it->second->mtime == mt) {
-      idx->files.push_back(it->second);
-      continue;
-    }
-    if (sz > (1u << 20)) continue;
-    string data;
-    if (!ReadAll(path, data) || LooksBinary(data.data(), data.size())) continue;
-    size_t bom = 0;
-    Enc e = DetectBom(data.data(), data.size(), &bom);
-    if (e == Enc::UTF16LE || e == Enc::UTF16BE) data = ToUtf8(data.data(), data.size(), DetectFormat(data.data(), data.size(), false));
-    else if (bom) data.erase(0, bom);
-    auto fs = std::make_shared<FileSyms>();
-    fs->path = path;
-    fs->mtime = mt;
-    fs->group = Group(l);
-    for (auto& s : Extract(l, data))
-      if (!s.local) fs->syms.push_back(std::move(s));
-    fs->syms.shrink_to_fit();
-    idx->files.push_back(std::move(fs));
-  }
-  for (uint32_t fi = 0; fi < idx->files.size(); fi++) {
-    auto& syms = idx->files[fi]->syms;
-    for (uint32_t si = 0; si < syms.size(); si++) idx->byName[syms[si].name].emplace_back(fi, si);
-    idx->count += syms.size();
-  }
-  return idx;
+static void Hook() {
+  lang::index::onReady = [] {
+    if (onReady) onReady();
+  };
 }
 
-static void Worker() {
-  for (;;) {
-    wstring root;
-    std::shared_ptr<const Index> old;
-    {
-      std::lock_guard<std::mutex> l(g_mu);
-      root = g_root;
-      old = g_index;
-      g_again = false;
-    }
-    std::shared_ptr<Index> idx;
-    try {
-      idx = BuildIndex(root, old);
-    } catch (...) {
-      idx = std::make_shared<Index>();
-    }
-    bool again;
-    {
-      std::lock_guard<std::mutex> l(g_mu);
-      if (root == g_root) g_index = idx;
-      again = g_again;
-      if (!again) g_busy = false;
-    }
-    RunOnUI([] {
-      if (onReady) onReady();
-    });
-    if (!again) return;
-  }
+void Open(const wstring& root) {
+  Hook();
+  lang::index::Open(root);
 }
 
 void Rebuild(const wstring& root) {
-  {
-    std::lock_guard<std::mutex> l(g_mu);
-    if (!IEq(root, g_root)) g_index = std::make_shared<Index>();
-    g_root = root;
-    if (g_busy) {
-      g_again = true;
-      return;
-    }
-    g_busy = true;
-  }
-  std::thread(Worker).detach();
+  Hook();
+  lang::index::Rebuild(root);
 }
 
-bool Building() {
-  std::lock_guard<std::mutex> l(g_mu);
-  return g_busy;
-}
+bool Building() { return lang::index::Building(); }
 
-size_t SymbolCount() { return Snap()->count; }
+size_t SymbolCount() { return (size_t)lang::index::Current()->DeclCount(); }
 
 std::vector<Location> Lookup(const string& name, int group) {
   std::vector<Location> out;
-  auto idx = Snap();
-  auto it = idx->byName.find(name);
-  if (it == idx->byName.end()) return out;
-  for (auto [fi, si] : it->second) {
-    auto& f = idx->files[fi];
-    if (group >= 0 && f->group != group) continue;
-    out.push_back({f->path, f->syms[si]});
-  }
+  auto snap = lang::index::Current();
+  for (auto& h : snap->Exact(name, group)) out.push_back({snap->PathOf(h.file), FromHit(h)});
   return out;
 }
 
-std::optional<Kind> KnownKind(const string& name, int group) {
-  auto idx = Snap();
-  auto it = idx->byName.find(name);
-  if (it == idx->byName.end()) return std::nullopt;
-  int bestRank = -1;
-  Kind best = Kind::Variable;
-  for (auto [fi, si] : it->second) {
-    auto& f = idx->files[fi];
-    if (group >= 0 && f->group != group) continue;
-    Kind k = f->syms[si].kind;
-    int r = IsTypeKind(k) ? 4 : (k == Kind::Function || k == Kind::Method) ? 3 : (k == Kind::Macro || k == Kind::Constant) ? 2 : 1;
-    if (r > bestRank) bestRank = r, best = k;
-  }
-  if (bestRank < 0) return std::nullopt;
-  return best;
-}
+std::optional<Kind> KnownKind(const string& name, int group) { return lang::index::Current()->KnownKind(name, group); }
 
 void ForEach(const std::function<bool(const wstring& path, const Symbol& s)>& fn) {
-  auto idx = Snap();
-  for (auto& f : idx->files)
-    for (auto& s : f->syms)
-      if (!fn(f->path, s)) return;
+  auto snap = lang::index::Current();
+  snap->EachFile([&](lang::index::FileRef f) {
+    const wstring path = snap->PathOf(f);
+    for (auto& h : snap->Declarations(f))
+      if (!fn(path, FromHit(h))) return false;
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------- go to definition

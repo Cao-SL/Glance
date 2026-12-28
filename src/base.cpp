@@ -1,5 +1,8 @@
 #include "base.h"
 
+#include <emmintrin.h>
+#include <intrin.h>
+
 #include <cstdarg>
 #include <shlwapi.h>
 
@@ -230,39 +233,125 @@ wstring ExeDir() {
 }
 
 // ---------------------------------------------------------------- fuzzy
-int FuzzyScore(std::wstring_view pat, std::wstring_view text, std::vector<int>* pos) {
+namespace {
+// CharLowerW of single characters as a table: a page of 256 characters it leaves alone (most of them, CJK included)
+// takes no memory.
+struct LowerTable {
+  std::unique_ptr<wchar_t[]> pages[256];
+  LowerTable() {
+    wchar_t buf[256];
+    for (int hi = 0; hi < 256; hi++) {
+      bool same = true;
+      for (int lo = 0; lo < 256; lo++) {
+        wchar_t c = (wchar_t)(hi << 8 | lo);
+        buf[lo] = c ? (wchar_t)(uintptr_t)CharLowerW((LPWSTR)(uintptr_t)c) : 0;
+        same = same && buf[lo] == c;
+      }
+      if (same) continue;
+      pages[hi] = std::make_unique<wchar_t[]>(256);
+      memcpy(pages[hi].get(), buf, sizeof buf);
+    }
+  }
+  wchar_t operator()(wchar_t c) const {
+    const wchar_t* p = pages[c >> 8].get();
+    return p ? p[c & 255] : c;
+  }
+};
+const LowerTable& Lowers() {
+  static const LowerTable t;
+  return t;
+}
+
+// The scoring shared by FuzzyScore and FuzzyPattern. next(i, ti): where the pattern's i-th character is first found
+// in `text` at or after ti (-1 = nowhere, -2 = a space, which matches nothing and is skipped).
+template <class Next>
+int FuzzyRun(std::wstring_view pat, std::wstring_view text, std::vector<int>* pos, Next next) {
   if (pat.empty()) return 0;
   if (pos) pos->clear();
   int score = 0, ti = 0, prev = -2, streak = 0;
   for (size_t pi = 0; pi < pat.size(); pi++) {
-    wchar_t pc = (wchar_t)(uintptr_t)CharLowerW((LPWSTR)(uintptr_t)pat[pi]);
-    if (pc == L' ') continue;
-    bool found = false;
-    for (; ti < (int)text.size(); ti++) {
-      wchar_t tc = (wchar_t)(uintptr_t)CharLowerW((LPWSTR)(uintptr_t)text[ti]);
-      if ((pc == L'/' || pc == L'\\') && (tc == L'/' || tc == L'\\')) tc = pc;
-      if (tc != pc) continue;
-      int s = 1;
-      if (ti == prev + 1) s += 4 + streak++;
-      else streak = 0;
-      wchar_t before = ti ? text[ti - 1] : L'\\';
-      if (before == L'\\' || before == L'/' || before == L'_' || before == L'-' || before == L'.' || before == L' ') s += 6;
-      else if (iswlower(before) && iswupper(text[ti])) s += 5;
-      if (text[ti] == pat[pi]) s += 1;  // exact case
-      score += s;
-      if (pos) pos->push_back(ti);
-      prev = ti++;
-      found = true;
-      break;
-    }
-    if (!found) return -1;
+    int at = next(pi, ti);
+    if (at == -2) continue;
+    if (at < 0) return -1;
+    ti = at;
+    wchar_t c = text[ti];
+    int s = 1;
+    if (ti == prev + 1) s += 4 + streak++;
+    else streak = 0;
+    wchar_t before = ti ? text[ti - 1] : L'\\';
+    if (before == L'\\' || before == L'/' || before == L'_' || before == L'-' || before == L'.' || before == L' ') s += 6;
+    else if (before < 128 && c < 128 ? before >= L'a' && before <= L'z' && c >= L'A' && c <= L'Z'
+                                     : iswlower(before) && iswupper(c)) s += 5;
+    if (c == pat[pi]) s += 1;  // exact case
+    score += s;
+    if (pos) pos->push_back(ti);
+    prev = ti++;
   }
   // Prefer matches in the file name part and shorter strings.
-  size_t slash = text.find_last_of(L"\\/");
-  size_t nameStart = slash == std::wstring_view::npos ? 0 : slash + 1;
-  if (pos && !pos->empty() && (size_t)pos->front() >= nameStart) score += 10;
+  if (pos && !pos->empty()) {
+    size_t slash = text.find_last_of(L"\\/");
+    if ((size_t)pos->front() >= (slash == std::wstring_view::npos ? 0 : slash + 1)) score += 10;
+  }
   score -= (int)text.size() / 8;
   return std::max(score, 1);
+}
+
+bool IsSlash(wchar_t c) { return c == L'/' || c == L'\\'; }
+}  // namespace
+
+int FuzzyScore(std::wstring_view pat, std::wstring_view text, std::vector<int>* pos) {
+  const LowerTable& low = Lowers();
+  return FuzzyRun(pat, text, pos, [&](size_t pi, int ti) {
+    wchar_t pc = low(pat[pi]);
+    if (pc == L' ') return -2;
+    int n = (int)text.size();
+    if (IsSlash(pc)) {
+      for (; ti < n; ti++)
+        if (IsSlash(text[ti])) return ti;
+    } else {
+      for (; ti < n; ti++)
+        if (low(text[ti]) == pc) return ti;
+    }
+    return -1;
+  });
+}
+
+FuzzyPattern::FuzzyPattern(std::wstring_view pattern) : pat_(pattern) {
+  const LowerTable& low = Lowers();
+  for (wchar_t raw : pat_) {
+    wchar_t pc = low(raw);
+    wstring m;
+    if (IsSlash(pc)) m = L"/\\";
+    else if (pc != L' ') {
+      if (low(pc) == pc) m += pc;
+      for (int hi = 0; hi < 256; hi++)
+        if (const wchar_t* p = low.pages[hi].get())
+          for (int lo = 0; lo < 256; lo++)
+            if (wchar_t c = (wchar_t)(hi << 8 | lo); p[lo] == pc && c != pc) m += c;
+    }
+    match_.push_back(std::move(m));
+  }
+}
+
+int FuzzyPattern::Score(std::wstring_view text, std::vector<int>* pos) const {
+  const wchar_t* t = text.data();
+  const int n = (int)text.size();
+  return FuzzyRun(pat_, text, pos, [&](size_t pi, int ti) {
+    const wstring& m = match_[pi];
+    if (m.empty()) return -2;
+    // eight characters at a time, compared with each of the (nearly always two) characters that match
+    const __m128i a = _mm_set1_epi16((short)m[0]), b = _mm_set1_epi16((short)m[m.size() > 1 ? 1 : 0]);
+    for (; ti + 8 <= n; ti += 8) {
+      __m128i v = _mm_loadu_si128((const __m128i*)(t + ti));
+      __m128i hit = _mm_or_si128(_mm_cmpeq_epi16(v, a), _mm_cmpeq_epi16(v, b));
+      for (size_t k = 2; k < m.size(); k++) hit = _mm_or_si128(hit, _mm_cmpeq_epi16(v, _mm_set1_epi16((short)m[k])));
+      unsigned long bit;
+      if (_BitScanForward(&bit, (unsigned long)_mm_movemask_epi8(hit))) return ti + (int)(bit / 2);
+    }
+    for (; ti < n; ti++)
+      if (m.find(t[ti]) != wstring::npos) return ti;
+    return -1;
+  });
 }
 
 // ---------------------------------------------------------------- shell helpers

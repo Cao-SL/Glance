@@ -25,6 +25,7 @@ class QuickPick : public Pane {
   void Reposition();
   void AddRecentFile(const wstring& path);
   void AddRecentCommand(const wstring& id);
+  wstring Remote(const wstring& arg);  // test hooks: state | rows [n] | enter <text>
 
  protected:
   void Paint(Canvas& c) override;
@@ -42,6 +43,19 @@ class QuickPick : public Pane {
   std::vector<PickItem> source_, items_;
   int sel_ = 0, top_ = 0, hover_ = -1;
   std::vector<wstring> recentFiles_, recentCmds_;
+  // File names are matched on a worker when the workspace is large. pending_ is the query under way (its results
+  // replace the list when they arrive; ListKey keeps keys pressed meanwhile), done_ the one that is listed.
+  struct FileQuery;
+  std::shared_ptr<FileQuery> pending_, done_;
+  std::vector<UINT> pendingKeys_;
+  void FilterFiles(const wstring& text, int gotoLine);
+  void FilterSymbols(const wstring& text);  // workspace symbols: likewise on a worker when there are many
+  void StartQuery(std::shared_ptr<FileQuery> q);
+  void ShowSymbols(const FileQuery& q);
+  void ShowFiles(std::shared_ptr<FileQuery> q);
+  void CancelQuery();
+  PickItem FileItem(const wstring& rel, const wstring& full, int gotoLine) const;
+  void ListKey(UINT vk);
   void Filter();
   void Accept(int i);
   int VisibleRows() const;

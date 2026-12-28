@@ -398,7 +398,7 @@ std::shared_ptr<Core> Current() {
 bool Excluded(const Core& c, const wstring& path, bool anyPath = false) {
   if (!anyPath && (!PathUnder(path, c.root) || IEq(path, c.root))) return true;
   wstring sdir = PathParent(settings::Path());
-  for (const wchar_t* sub : {L"history", L"backups", L"bookmarks"})
+  for (const wchar_t* sub : {L"history", L"backups", L"bookmarks", L"index"})
     if (PathUnder(path, PathJoin(sdir, sub))) return true;
   if (IEq(path, settings::Path())) return true;
   if (!anyPath)
