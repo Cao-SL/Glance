@@ -8,7 +8,7 @@
 namespace lang {
 namespace {
 
-constexpr int kResource = 201;  // IDR_TSLIB in res/glance.rc
+constexpr int kTsLib = 201, kTypeshed = 202;  // IDR_TSLIB and IDR_TYPESHED in res/glance.rc
 constexpr uint64_t kUnusedTicks = 30ull * 24 * 3600 * 10'000'000;  // an older version's folder goes after 30 days
 constexpr uint64_t kStaleTicks = 3600ull * 10'000'000;            // a folder left half-written, after an hour
 
@@ -25,8 +25,11 @@ void RemoveTree(const wstring& dir) {
   HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
   if (h != INVALID_HANDLE_VALUE) {
     do {
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;  // (it holds files only)
       const wstring p = PathJoin(dir, fd.cFileName);
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..") && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) RemoveTree(p);
+        continue;
+      }
       if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
       DeleteFileW(p.c_str());
     } while (FindNextFileW(h, &fd));
@@ -71,9 +74,9 @@ struct Blob {
   uint32_t rawSize = 0, hash = 0;
 };
 
-bool Find(Blob& b) {
+bool Find(int resource, Blob& b) {
   HMODULE mod = GetModuleHandleW(nullptr);
-  HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(kResource), RT_RCDATA);
+  HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(resource), RT_RCDATA);
   if (!res) return false;
   const uint8_t* p = (const uint8_t*)LockResource(LoadResource(mod, res));
   const DWORD size = SizeofResource(mod, res);
@@ -91,6 +94,18 @@ bool WriteFileAt(const wstring& path, const uint8_t* data, size_t size) {
   const bool ok = WriteFile(f, data, (DWORD)size, &wrote, nullptr) && wrote == size;
   CloseHandle(f);
   return ok;
+}
+
+// A path from the folder: parts with '/' between them, none of which leads out of it.
+bool SafeName(const string& name) {
+  if (name.empty() || name.find_first_of("\\:") != string::npos) return false;
+  for (size_t at = 0; at <= name.size();) {
+    const size_t end = std::min(name.find('/', at), name.size());
+    const std::string_view part(name.data() + at, end - at);
+    if (part.empty() || part == "." || part == "..") return false;
+    at = end + 1;
+  }
+  return true;
 }
 
 // Unpacks into `dir`, which does not exist: into a folder of this process beside it, renamed when it is complete, so
@@ -125,8 +140,13 @@ bool Unpack(const Blob& b, const wstring& dir) {
     const string name((const char*)raw.data() + at + 2, len);
     memcpy(&size, raw.data() + at + 2 + len, 4);
     at += 2 + (size_t)len + 4;
-    ok = !name.empty() && name.find_first_of("\\/:") == string::npos && name != "." && name != ".." &&
-         size <= raw.size() - data && WriteFileAt(PathJoin(tmp, Widen(name)), raw.data() + data, size);
+    ok = SafeName(name) && size <= raw.size() - data;
+    if (ok) {
+      wstring rel = Widen(name);
+      for (size_t i = 0; i < rel.size(); i++)
+        if (rel[i] == L'/') rel[i] = L'\\', CreateDirectoryW(PathJoin(tmp, rel.substr(0, i)).c_str(), nullptr);
+      ok = WriteFileAt(PathJoin(tmp, rel), raw.data() + data, size);
+    }
     data += size;
   }
   if (ok && !MoveFileExW(tmp.c_str(), dir.c_str(), 0)) ok = IsDir(dir);  // (another window was first)
@@ -134,11 +154,11 @@ bool Unpack(const Blob& b, const wstring& dir) {
   return ok;
 }
 
-wstring Prepare() {
+wstring Prepare(int resource, const wchar_t* cache) {
   Blob b;
-  if (!Find(b)) return {};
+  if (!Find(resource, b)) return {};
   const wstring name = Format(L"%08x", b.hash);
-  const wstring base = CacheFolder(L"tslib");
+  const wstring base = CacheFolder(cache);
   if (base.empty()) return {};
   const wstring dir = PathJoin(base, name);
   if (!IsDir(dir) && !Unpack(b, dir)) return {};
@@ -152,7 +172,14 @@ wstring Prepare() {
 wstring BuiltinTsLib() {
   static std::once_flag once;
   static wstring dir;
-  std::call_once(once, [] { dir = Prepare(); });
+  std::call_once(once, [] { dir = Prepare(kTsLib, L"tslib"); });
+  return dir;
+}
+
+wstring BuiltinTypeshed() {
+  static std::once_flag once;
+  static wstring dir;
+  std::call_once(once, [] { dir = Prepare(kTypeshed, L"typeshed"); });
   return dir;
 }
 

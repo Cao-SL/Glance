@@ -3493,9 +3493,11 @@ bool EditorGroup::MemberAccessBefore(sptr_t pos) {
   if (!d || pos < 1) return false;
   const int c = (int)sci(SCI_GETCHARAT, pos - 1);
   if (c == '.') return true;
-  if (pos < 2 || !d->lang || (wcscmp(d->lang->id, L"cpp") && wcscmp(d->lang->id, L"c"))) return false;
+  if (pos < 2 || !d->lang) return false;
+  const bool cpp = !wcscmp(d->lang->id, L"cpp") || !wcscmp(d->lang->id, L"c");
+  const bool colons = cpp || !wcscmp(d->lang->id, L"java") || !wcscmp(d->lang->id, L"rust");  // Type::member
   const int b = (int)sci(SCI_GETCHARAT, pos - 2);
-  return (c == '>' && b == '-') || (c == ':' && b == ':');
+  return (cpp && c == '>' && b == '-') || (colons && c == ':' && b == ':');
 }
 
 void EditorGroup::SuggestMembers(sptr_t ws, bool manual) {

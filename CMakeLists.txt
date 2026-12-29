@@ -52,7 +52,13 @@ file(GLOB TSLIB_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/res/tslib/*)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/tslib.bin
   COMMAND glance-packlib ${CMAKE_SOURCE_DIR}/res/tslib ${CMAKE_BINARY_DIR}/tslib.bin
   DEPENDS glance-packlib ${TSLIB_FILES} VERBATIM)
-set_source_files_properties(${CMAKE_SOURCE_DIR}/res/glance.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/tslib.bin)
+# The same for Python: typeshed's declarations of the standard library (res/typeshed).
+file(GLOB_RECURSE TYPESHED_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/res/typeshed/*)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/typeshed.bin
+  COMMAND glance-packlib ${CMAKE_SOURCE_DIR}/res/typeshed ${CMAKE_BINARY_DIR}/typeshed.bin
+  DEPENDS glance-packlib ${TYPESHED_FILES} VERBATIM)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/res/glance.rc PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/tslib.bin;${CMAKE_BINARY_DIR}/typeshed.bin")
 target_compile_options(glance PRIVATE /W3 /wd4244 /wd4267 /wd4996)
 target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
   d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp cabinet)

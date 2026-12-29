@@ -4,11 +4,13 @@
 #define IDI_APP 1
 #define IDR_CODICON 200
 #define IDR_TSLIB 201
+#define IDR_TYPESHED 202
 
 IDI_APP ICON "glance.ico"
 1 RT_MANIFEST "glance.manifest"
 IDR_CODICON RCDATA "codicon.ttf"
 IDR_TSLIB RCDATA "tslib.bin"
+IDR_TYPESHED RCDATA "typeshed.bin"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION GLANCE_VER_NUM

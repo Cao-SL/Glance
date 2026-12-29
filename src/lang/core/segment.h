@@ -7,7 +7,7 @@
 namespace lang::core {
 using index::LineCol;
 
-constexpr uint32_t kFormat = 1;  // of segments and manifest; another one: the index is built anew. Raise it whenever the
+constexpr uint32_t kFormat = 2;  // of segments and manifest; another one: the index is built anew. Raise it whenever the
                                  // layout, or the meaning or numbering of any enum in model.h that is stored, changes.
 
 uint64_t Hash64(const void* p, size_t n, uint64_t seed = 0);

@@ -177,7 +177,7 @@ void Idle() {
   g_ws.reset(), g_snap.reset();
   for (auto& [key, k] : g_docs) k.text.reset();  // (read again, and the overlay set again, with the next question)
   index::DropLibraryStubs();
-  for (const Semantics* s : {CSharpSemantics(), TypeScriptSemantics(), CppSemantics()})
+  for (const Semantics* s : {CSharpSemantics(), TypeScriptSemantics(), CppSemantics(), PythonSemantics(), GoSemantics(), JavaSemantics(), RustSemantics()})
     if (s) s->DropCaches();
   // The heap keeps the many small pieces of what was just freed for later use; this gives them back to the system
   // (well under a millisecond, for the whole process).

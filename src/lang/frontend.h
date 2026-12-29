@@ -42,6 +42,10 @@ const Frontend* FrontendForPath(const wstring& path);
 const Frontend* CSharpFrontend();
 const Frontend* TypeScriptFrontend();
 const Frontend* CppFrontend();  // C and C++
+const Frontend* PythonFrontend();
+const Frontend* GoFrontend();
+const Frontend* JavaFrontend();
+const Frontend* RustFrontend();
 
 // Test hooks (remote command "lang ..."):
 //   frontends                      the front ends and their languages

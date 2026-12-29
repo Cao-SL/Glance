@@ -95,5 +95,9 @@ const Semantics* SemanticsFor(const Frontend* fe);
 const Semantics* CSharpSemantics();
 const Semantics* TypeScriptSemantics();
 const Semantics* CppSemantics();  // C and C++
+const Semantics* PythonSemantics();
+const Semantics* GoSemantics();
+const Semantics* JavaSemantics();
+const Semantics* RustSemantics();
 
 }  // namespace lang

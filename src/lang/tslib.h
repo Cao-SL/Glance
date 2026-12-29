@@ -10,4 +10,7 @@ namespace lang {
 // May write some megabytes: not for the UI thread. Safe to call from several threads and several windows at once.
 wstring BuiltinTsLib();
 
+// The same for Python: typeshed's declarations of the standard library (res/typeshed), the folder holding "stdlib".
+wstring BuiltinTypeshed();
+
 }  // namespace lang

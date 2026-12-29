@@ -290,7 +290,7 @@ class EditorGroup : public Pane {
   bool JumpAt(sptr_t pos, int what);                       // what: lang::service::Jump
   void SuggestWords(bool manual);                          // completion from the document's words and the index
   void SuggestMembers(sptr_t ws, bool manual);             // completion after "." from the language's resolver
-  bool MemberAccessBefore(sptr_t pos);  // "." ends there, or in C and C++ "->" or "::"
+  bool MemberAccessBefore(sptr_t pos);  // "." ends there, or "->" (C, C++) or "::" (C, C++, Java, Rust)
   void ShowNameTip(sptr_t pos);                            // its hover tip
   bool OpenImportAt(sptr_t pos);
   void SetLink(sptr_t a, sptr_t b);

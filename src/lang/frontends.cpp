@@ -2,6 +2,7 @@
 #include "frontend.h"
 
 #include "cpp/project.h"
+#include "py/modules.h"
 #include "sema.h"
 #include "ts/modules.h"
 #include "tslib.h"
@@ -13,7 +14,7 @@
 namespace lang {
 
 static const std::vector<const Frontend*>& All() {
-  static const std::vector<const Frontend*> all{CSharpFrontend(), TypeScriptFrontend(), CppFrontend()};
+  static const std::vector<const Frontend*> all{CSharpFrontend(), TypeScriptFrontend(), CppFrontend(), PythonFrontend(), GoFrontend(), JavaFrontend(), RustFrontend()};
   return all;
 }
 
@@ -37,6 +38,16 @@ const Semantics* SemanticsFor(const Frontend* fe) {
   if (!fe) return nullptr;
   if (fe == CSharpFrontend()) return CSharpSemantics();
   if (fe == CppFrontend()) return CppSemantics();
+  if (fe == GoFrontend()) return GoSemantics();
+  if (fe == JavaFrontend()) return JavaSemantics();
+  if (fe == RustFrontend()) return RustSemantics();
+  if (fe == PythonFrontend()) {
+    // The declarations of the standard library (typeshed) for what has no Python source: Glance's copy, unless a
+    // tool in the project's environment brings its own.
+    static std::once_flag once;
+    std::call_once(once, [] { py::SetStubSource(&BuiltinTypeshed); });
+    return PythonSemantics();
+  }
   if (fe == TypeScriptFrontend()) {
     // The declarations of the language and the browser (lib.*.d.ts) for projects without a typescript package of
     // their own: the copy Glance carries (tslib.h), unpacked when a question first needs it.
