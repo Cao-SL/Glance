@@ -81,7 +81,7 @@ Ty Binder::MatchedType(ExprId e) {
     Member f;
     uint32_t n = 0;
     Children(r->sym, [&](Sym c) {
-      if (D(c).kind == DeclKind::Field && D(c).flags & F_Implicit && n++ == k) f = {c, r};
+      if (D(c).kind == DeclKind::Field && D(c).flags & F_Implicit && !(D(c).flags & F_Generator) && n++ == k) f = {c, r};
     });
     if (!f.sym) return unknown_;
     const auto& params = Params(r->sym);

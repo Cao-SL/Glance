@@ -19,7 +19,7 @@ struct UnitIndex {
   std::shared_ptr<const Unit> unit;
   std::vector<DeclId> first, next;  // by DeclId; first has one more entry, for the declarations without a parent
   std::vector<std::pair<uint32_t, DeclId>> names;  // hash of the name, sorted. (Parameters of a file with bodies only.)
-  std::vector<DeclId> order;          // by position in the text; empty when they are in that order anyway
+  std::vector<DeclId> order;          // by position in the text, without the generated ones; empty when they are in that order anyway
   explicit UnitIndex(std::shared_ptr<const Unit> u);
   size_t Bytes() const;
   template <class F>

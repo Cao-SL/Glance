@@ -177,6 +177,9 @@ class Binder {
   bool ClassKnown(Ty t);
   Ty AsSuper(Ty t, Sym cls);           // nullptr: it is not one
   Ty BoundOf(Sym param);
+  Ty Generated(const Src& s, sv name, uint32_t pos);  // a type Lombok makes, named where it is made (lombok.h)
+  Ty Renew(Sym of, Ty t);              // in a generated declaration: the type parameters it has itself
+  Sym SourceOf(Sym s) const;           // of a generated accessor: the field, or none
   Ty Subst(Ty t, const std::vector<Ty>& params, const std::vector<Ty>& args);
   Ty SubstSite(Ty t, Ty site);         // the type of a member as seen through `site`
   Ty Upper(Ty t);                      // what a value of it can be used as: the bound of a wildcard
@@ -234,6 +237,7 @@ class Binder {
   string Describe(const Member& m);    // for a hover
   string TypeName(Sym s);              // "Map.Entry"
   string DocOf(Sym s);
+  string MadeBy(Sym s);                // of a generated declaration: "@Getter"
 
  private:
   friend class Inference;
@@ -330,6 +334,7 @@ struct Key {
   uint64_t file = 0;  // of the workspace, or of a library type (its jar and path)
   uint32_t pos = 0;
   DeclKind kind = DeclKind::Class;
+  uint32_t made = 0;  // of a generated one: which of those with this place
   bool operator==(const Key&) const = default;
 };
 Key KeyOf(Binder& b, Sym s);

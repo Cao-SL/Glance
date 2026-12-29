@@ -9,6 +9,7 @@
 #include "binder.h"
 
 #include "../frontend.h"
+#include "lombok.h"
 
 namespace lang {
 const Frontend* JavaFrontend();
@@ -20,6 +21,7 @@ namespace {
 struct Found : Meaning {
   bool viaNew = false;  // the name of the type in new T(...): `syms` holds the constructors, `cls` the type
   Sym cls;
+  string made;  // "values" or "valueOf" of the enum in `syms`: it is written nowhere
   explicit operator bool() const { return kind == Package || !syms.empty(); }
 };
 
@@ -150,17 +152,23 @@ Found At(Binder& b, const Ref& ref, uint32_t pos) {
   for (auto& m : f.syms)
     if (!m.sym && m.site && b.Cur()->text->compare(ref.span.pos, 5, "clone") != 0) {
       const Ty t = m.site->kind == TyKind::Array ? m.site->args[0] : m.site;
-      if (t->kind == TyKind::Class && b.D(t->sym).kind == DeclKind::Enum && f.type) m.sym = t->sym, m.site = nullptr;
+      if (t->kind == TyKind::Class && b.D(t->sym).kind == DeclKind::Enum && f.type) {
+        m.sym = t->sym, m.site = nullptr;
+        if (f.syms.size() == 1) f.made = f.type->kind == TyKind::Array ? "values" : "valueOf";
+      }
     }
   std::erase_if(f.syms, [](const Member& m) { return !m.sym; });
   if (f.syms.empty() && f.kind == Meaning::Method) f.kind = Meaning::None;
   return f;
 }
 
+string Generated(Binder& b, Sym s) { return "\xE7\x94\xB1 Lombok " + b.MadeBy(s) + " \xE7\x94\x9F\xE6\x88\x90"; }  // 由 Lombok @Getter 生成
+
 Target TargetOf(Binder& b, const Member& m) {
   const Decl& d = b.D(m.sym);
   Target t;
   t.file = b.FileOf(m.sym), t.name = d.nameSpan, t.whole = d.span, t.kind = d.kind, t.flags = d.flags, t.label = b.Label(m);
+  if (d.flags & F_Generator) t.label += "  (" + Generated(b, m.sym) + ")";
   return t;
 }
 
@@ -184,7 +192,7 @@ void AddTargets(Binder& b, const std::vector<Member>& syms, std::vector<Target>&
 
 // ---------------------------------------------------------------- overriding
 struct KeyHash {
-  size_t operator()(const Key& k) const { return (k.file * 0x9E3779B97F4A7C15ull ^ k.pos) * 31 + (size_t)k.kind; }
+  size_t operator()(const Key& k) const { return (k.file * 0x9E3779B97F4A7C15ull ^ k.pos) * 31 + (size_t)k.kind + k.made; }
 };
 using Keys = std::unordered_set<Key, KeyHash>;
 
@@ -193,6 +201,7 @@ Key NormalKey(Binder& b, Sym s) {
   Key k = KeyOf(b, s);
   const Decl& d = b.D(s);
   const Sym p = b.Parent(s);
+  if (d.flags & F_Generator || (p && b.D(p).flags & F_Generator)) return k;
   if ((d.flags & F_Implicit && (d.kind == DeclKind::Field || d.kind == DeclKind::Method)) ||
       (d.kind == DeclKind::Param && p && b.D(p).kind == DeclKind::Constructor && b.D(p).flags & F_Implicit))
     k.kind = DeclKind::Field;
@@ -382,10 +391,14 @@ class Java final : public Semantics {
       }
       out.text += (n > 1 ? "\n" : "") + b.Describe(m);
     }
-    if (f.syms.size() == 1) {
+    if (!f.made.empty()) {
+      const string e = b.TypeName(f.syms[0].sym);
+      out.text = "public static " + (f.made == "values" ? e + "[] " + e + ".values()" : e + " " + e + ".valueOf(String name)");
+    } else if (f.syms.size() == 1) {
       Sym s = f.syms[0].sym;
       out.doc = b.DocOf(s);
       if (out.doc.empty() && f.viaNew && f.cls) out.doc = b.DocOf(f.cls);
+      if (b.D(s).flags & F_Generator) out.doc = Generated(b, s) + (out.doc.empty() ? "" : "\n" + out.doc);
     }
     return !Cancelled(q);
   }
@@ -428,6 +441,7 @@ class Java final : public Semantics {
           auto one = [&](DeclId d) {
             const Decl& x = s->u->decls[d];
             const Sym o{s->id, d}, in = b.Parent(o);
+            if (b.NameOf(o) != b.NameOf(m.sym)) return;  // (what is generated can be another one than the index has: lombok.h)
             if (x.kind != DeclKind::Method || o == m.sym || !in || !b.IsType(in)) return;
             const Ty self = b.Self(in), site = in == cls ? nullptr : b.AsSuper(self, cls);
             if (site && b.Overrides(o, self, m.sym, site)) v.push_back({o, self});
@@ -469,6 +483,30 @@ class Java final : public Semantics {
     for (auto& s : m.syms) {
       want(s.sym);
       if (b->D(s.sym).kind == DeclKind::Method) Roots(*b, s, keys);
+    }
+    if (!m.made.empty()) {  // of an enum: only this method
+      names = {m.made};
+      type = false;
+    }
+    // what Lombok makes from a field goes with it; asked about one of these, only that one counts
+    std::vector<std::pair<FileId, Span>> sources;
+    if (m.made.empty())
+      for (auto& s : m.syms) {
+        const Decl d = b->D(s.sym);
+        const Src& x = b->SrcOf(s.sym);
+        if (d.flags & F_Generator) {
+          if (x.file != kNone && std::find_if(sources.begin(), sources.end(), [&](auto& o) { return o.first == x.file && o.second.pos == d.nameSpan.pos; }) == sources.end()) sources.push_back({x.file, d.nameSpan});
+          continue;
+        }
+        const Sym p = b->Parent(s.sym);
+        if (d.kind != DeclKind::Field && !(d.kind == DeclKind::Method && d.flags & F_Implicit) && !(d.kind == DeclKind::Param && p && b->D(p).kind == DeclKind::Constructor && b->D(p).flags & F_Implicit)) continue;
+        for (DeclId g = (DeclId)x.u->decls.size(); g-- && x.u->decls[g].flags & F_Generator;)
+          if (x.u->decls[g].kind == DeclKind::Method && x.u->decls[g].nameSpan.pos == d.nameSpan.pos) want({s.sym.src, g});
+      }
+    for (auto& [f, span] : sources) {
+      Occurrence o;
+      o.file = f, o.span = span, o.isDecl = true;
+      if (!found(o)) return;
     }
     if (type)  // the same type in other source roots
       for (auto& s : m.syms)
@@ -537,7 +575,8 @@ class Java final : public Semantics {
           }
           return it->second;
         };
-        for (auto& y : x.syms) hit |= one(y);
+        if (!m.made.empty() || !x.made.empty()) hit = x.made == m.made && keys.count(NormalKey(*b, x.syms[0].sym));
+        else for (auto& y : x.syms) hit |= one(y);
         if (type && x.viaNew && x.cls && !ctorCall) hit |= one({x.cls, nullptr});
         if (type && ref.kind == RefKind::Decl && u.decls[ref.id].kind == DeclKind::Constructor) hit |= one({{b->Cur()->id, u.decls[ref.id].parent}, nullptr});
         if (!hit) continue;
@@ -556,6 +595,7 @@ class Java final : public Semantics {
     DropLibraries();
     DropModules();
     DropIndexes();
+    DropLombok();
   }
 
  private:
@@ -674,7 +714,9 @@ void Java::Members(const Query& q, std::vector<Target>& out, size_t limit) const
       if (ref && type) made("new", "new " + b.Show(t), DeclKind::Constructor);
     }
     const std::vector<Ty> all = b.Closure(t);
-    for (size_t i = 0; i < all.size(); i++) {
+    const bool value = !type && !ref;  // the static members come last then, and those of an interface not at all
+    for (size_t k = 0; k < all.size() * (value ? 2 : 1); k++) {
+      const size_t i = k % all.size();
       const Ty c = all[i];
       if (c->kind != TyKind::Class || Cancelled(q)) continue;
       b.Children(c->sym, [&](Sym s) {
@@ -682,9 +724,10 @@ void Java::Members(const Query& q, std::vector<Target>& out, size_t limit) const
         const Member m{s, c};
         const bool isType = b.IsType(s) && d.kind != DeclKind::EnumMember, isStatic = d.flags & F_Static || d.kind == DeclKind::EnumMember || isType;
         if (d.kind != DeclKind::Method && d.kind != DeclKind::Field && d.kind != DeclKind::EnumMember && !isType) return;
-        if (d.kind == DeclKind::Field && d.flags & F_Implicit && !self) return;  // the field of a record: the accessor is there
+        if (d.kind == DeclKind::Field && d.flags & F_Implicit && !(d.flags & F_Generator) && !self) return;  // the field of a record: the accessor is there
         if (ref ? d.kind != DeclKind::Method || (!type && isStatic) : type ? !isStatic : isType) return;
-        if (i && isStatic && d.kind == DeclKind::Method && b.IsInterface(c->sym)) return;
+        if (value && isStatic != (k >= all.size())) return;
+        if ((i || value) && isStatic && d.kind == DeclKind::Method && b.IsInterface(c->sym)) return;
         if (i && d.flags & F_Private && !self) return;
         if (!b.Accessible(m)) return;
         add(m);
@@ -847,6 +890,10 @@ void Java::Members(const Query& q, std::vector<Target>& out, size_t limit) const
           if (i && (x.flags & F_Private || (x.flags & F_Static && x.kind == DeclKind::Method && b.IsInterface(all[i]->sym)))) return;
           if (b.Accessible({s, all[i]})) add({s, all[i]});
         });
+        if (b.D(all[i]->sym).kind == DeclKind::Enum) {
+          made("values", b.Show(all[i]) + "[] values()", DeclKind::Method);
+          made("valueOf", b.Show(all[i]) + " valueOf(String name)", DeclKind::Method);
+        }
       }
     }
   }

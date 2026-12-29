@@ -1,0 +1,15 @@
+sequenceDiagram
+  participant U as User
+  participant S as Server
+  U->>S: request
+  activate S
+  alt known
+    S-->>U: answer
+  else unknown
+    S--xU: error
+  end
+  deactivate S
+  Note over U,S: a note over both
+  loop every minute
+    S->>S: clean up
+  end

@@ -153,8 +153,9 @@ class Parser {
   void ItemMacro(const Attrs& a, In in);
   bool CfgIf(uint32_t bang, In in, bool items);
   bool Statics(uint32_t bang, In in);
-  void Wrapped(In in);
-  void Include(const Attrs& a, uint32_t start, uint32_t tok);  // name! { items }
+  bool Wrapped(In in);  // name! { items }
+  uint32_t Called(uint32_t start, uint32_t bang, uint32_t end);
+  void Include(const Attrs& a, uint32_t start, uint32_t tok);
   void ParseGenerics(DeclId owner, Bounds& b);
   void ParseWhere(Bounds& b);
   void EndBounds(DeclId owner, Bounds& b, std::vector<TypeId> first = {});

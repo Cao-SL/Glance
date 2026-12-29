@@ -1,0 +1,503 @@
+## TypeScript: function, property, default export
+  m.ts 2:load -> fetchItem: ready files=6/6 picked=9/9 | 函数 load | load -> fetchItem
+  done: 已将 9 处 'load' 重命名为 'fetchItem'（6 个文件，其中 1 个已打开，尚未保存）
+  a.ts:1: import { fetchItem, Item, Circle, Drawable } from './m';
+  a.ts:3: const one = fetchItem(1);
+  b.ts:1: import { fetchItem as ld, Sub } from './m';
+  c.ts:1: export { fetchItem } from './m';
+  c.ts:2: export { fetchItem as fetchIt } from './m';
+  d.ts:1: import { fetchItem, fetchIt } from './c';
+  d.ts:2: fetchItem(3);
+  e.ts:3: all.fetchItem(other);
+  m.ts:2: export function fetchItem(id: number): Item {
+  m.ts 1:name -> title: ready files=2/3 picked=6/8 | 字段 Item.name | name -> title
+    [ ] a.ts:15:5 unsure name => title ; 无法解析
+    [ ] e.ts:7:3 unsure name => title ; 也可能是 name
+  done: 已将 6 处 'name' 重命名为 'title'（2 个文件，其中 1 个已打开，尚未保存）
+  a.ts:4: const { title: name } = one;
+  a.ts:6: console.log(name, one.title, big);
+  a.ts:7: function f({ title: name, size }: Item) { return name + size; }
+  a.ts:8: f({ title: name, size: 3 });
+  m.ts:1: export interface Item { title: string; size: number }
+  m.ts:4: return { title: name, size: id };
+  m.ts 7:Widget -> Panel: ready files=2/2 picked=4/4 | 类 Widget | Widget -> Panel
+  done: 已将 4 处 'Widget' 重命名为 'Panel'（2 个文件，其中 1 个已打开，尚未保存）
+  a.ts:2: import Panel from './m';
+  a.ts:9: const w = new Panel("a");
+  m.ts:7: export default class Panel {
+  m.ts:11: export class Sub extends Panel {
+## TypeScript: at once: local, bound, alias
+  m.ts 3:name -> label: done: 已将 2 处 'name' 重命名为 'label'
+  m.ts:3: const label = "n" + id;
+  m.ts:4: return { name: label, size: id };
+  a.ts 4:name -> nm: done: 已将 3 处 'name' 重命名为 'nm'
+  a.ts:4: const { name: nm } = one;
+  a.ts:6: console.log(nm, one.name, big);
+  a.ts:8: f({ name: nm, size: 3 });
+  b.ts 1:ld -> getItem: done: 已将 2 处 'ld' 重命名为 'getItem'
+  b.ts:1: import { load as getItem, Sub } from './m';
+  b.ts:3: getItem(2);
+## TypeScript: overrides, names that are refused, a clash
+  m.ts 12:show -> display: ready files=3/3 picked=6/6 | 方法 Sub.show | show -> display
+  done: 已将 6 处 'show' 重命名为 'display'（3 个文件，其中 1 个已打开，尚未保存）
+  a.ts:10: w.display();
+  b.ts:5: g.display();
+  b.ts:6: new Sub("y").display();
+  m.ts:9: display() { return this.title + this.size; }
+  m.ts:12: display() { return super.display() + "!"; }
+  m.ts 2:load -> class: invalid: 'class' 是关键字，不能用作名称
+  m.ts 6:rate -> load: ready files=2/2 picked=2/2 | 变量 rate | rate -> load
+    warn: m.ts 第 2 行已有同名的函数 'load'
+  a.ts 1:a -> n: ready files=1/1 picked=3/4 | 字段 T.a | a -> n
+    [ ] a.ts:4:4 unsure a => n: a ; 解构赋值取出的成员，不能确定
+  done: 已将 4 处 'a' 重命名为 'n'
+  a.ts:1: interface T { n: number; b?: string }
+  a.ts:4: ({ n: a, b = "x" } = t);
+  a.ts:7: const f = ({ n: a = 1 }: T) => a;
+  a.ts:8: type K = T["n"];
+## JavaScript: module.exports
+  lib.js 1:load -> fetchIt: ready files=2/2 picked=5/5 | 函数 load | load -> fetchIt
+  done: 已将 5 处 'load' 重命名为 'fetchIt'（2 个文件，其中 1 个已打开，尚未保存）
+  lib.js:1: function fetchIt(id) { return id; }
+  lib.js:3: module.exports = { fetchIt, rate };
+  main.js:1: const { fetchIt, rate } = require('./lib');
+  main.js:3: fetchIt(1);
+  main.js:4: lib.fetchIt(rate);
+## C#: class, attribute, interface member
+  Use.cs 5:Order#2 -> Purchase: ready files=3/3 picked=11/11 | 类 Order | Order -> Purchase
+  done: 已将 11 处 'Order' 重命名为 'Purchase'（3 个文件，其中 1 个已打开，尚未保存）
+  Order.Part.cs:2: public partial class Purchase {
+  Order.Part.cs:5: public static Purchase Make() => new Purchase(3);
+  Shop.cs:5: public partial class Purchase : Base, IStore {
+  Shop.cs:6: public Purchase(int id) { Id = id; }
+  Shop.cs:7: ~Purchase() { }
+  Shop.cs:9: public string Title => nameof(Purchase) + nameof(Id);
+  Use.cs:2: using Ord = Shop.Purchase;
+  Use.cs:5: Purchase o = new Purchase(1) { Note = "Order" };
+  Use.cs:11: System.Console.WriteLine($"{o.Id} {nameof(Purchase)} {nameof(o.Id)}");
+  Order.Part.cs 3:Column -> FieldAttribute: ready files=2/2 picked=4/4 | 类 ColumnAttribute | ColumnAttribute -> FieldAttribute
+  done: 已将 4 处 'ColumnAttribute' 重命名为 'FieldAttribute'（2 个文件，其中 1 个已打开，尚未保存）
+  Order.Part.cs:3: [Field("note")] public string Note { get; set; }
+  Order.Part.cs:4: [FieldAttribute("n2")] public string Note2 { get; set; }
+  Shop.cs:15: public class FieldAttribute : Attribute { public FieldAttribute(string n) { } }
+  Use.cs 7:Save -> Store: ready files=2/2 picked=4/4 | 方法 Order.Save | Save -> Store
+  done: 已将 4 处 'Save' 重命名为 'Store'（2 个文件，其中 1 个已打开，尚未保存）
+  Shop.cs:3: public interface IStore { void Store(int id); string Title { get; } }
+  Shop.cs:10: public void Store(int id) { Save(id, false); }
+  Use.cs:7: o.Store(id: 5);
+  Use.cs:9: s.Store(1);
+## C#: parameter given by name, record, anonymous member, library
+  Shop.cs 10:id -> key: ready files=2/2 picked=3/3 | 参数 id | id -> key
+  done: 已将 3 处 'id' 重命名为 'key'（2 个文件，其中 1 个已打开，尚未保存）
+  Shop.cs:10: public void Save(int key) { Save(key, false); }
+  Use.cs:7: o.Save(key: 5);
+  Use.cs 16:X -> Y: done: 已将 3 处 'X' 重命名为 'Y'
+  Use.cs:12: var r = new Rec(Y: 1);
+  Use.cs:13: int q = r.Y;
+  Use.cs:16: record Rec(int Y);
+  A.cs 1:Id -> Key: done: 已将 5 处 'Id' 重命名为 'Key'
+  A.cs:1: class P { public int Key; }
+  A.cs:4: var x = new { Id = p.Key };
+  A.cs:6: var z = new { Id = p.Key };
+  A.cs:8: if (p is { Key: 3 }) a = 1;
+  A.cs:9: var q = new P { Key = 2 };
+  Shop.cs 13:ToString -> Text: refused: 'ToString' 重写或实现了库中的 object.ToString()，不能重命名
+## C++: class with constructors, virtual function, local
+  widget.cpp 6:Widget#2 -> Panel: ready files=3/3 picked=22/24 | 类 Widget | Widget -> Panel
+    [ ] inc\widget.h:20:32 unsure Widget => Panel ; 无法解析
+    [ ] main.cpp:9:7 unsure Widget => Panel ; 无法解析
+  done: 已将 22 处 'Widget' 重命名为 'Panel'（3 个文件，其中 1 个已打开，尚未保存）
+  inc\widget.h:9: class Panel : public Shape {
+  inc\widget.h:11: Panel();
+  inc\widget.h:12: explicit Panel(int n);
+  inc\widget.h:13: ~Panel() override;
+  inc\widget.h:16: static Panel* make();
+  inc\widget.h:21: int total(const Panel& w);
+  main.cpp:2: using ui::Panel;
+  main.cpp:4: Panel w;
+  main.cpp:10: Panel* q = Panel::make();
+  widget.cpp:4: Panel::Panel() : count_(1) {}
+  widget.cpp:5: Panel::Panel(int n) : count_(n) {}
+  widget.cpp:6: Panel::~Panel() { count_ = 0; }
+  widget.cpp:7: void Panel::draw(int x) const { (void)x; }
+  widget.cpp:8: Panel* Panel::make() { return new Panel(2); }
+  widget.cpp:9: int total(const Panel& w) { return w.count(); }
+  widget.cpp:12: ui::Panel* old();
+  widget.cpp 7:draw -> render: ready files=3/3 picked=5/5 | 方法 Widget.draw | draw -> render
+  done: 已将 5 处 'draw' 重命名为 'render'（3 个文件，其中 1 个已打开，尚未保存）
+  inc\widget.h:7: virtual void render(int x) const = 0;
+  inc\widget.h:14: void render(int x) const override;
+  main.cpp:6: s.render(1);
+  main.cpp:7: w.render(2);
+  widget.cpp:7: void Widget::render(int x) const { (void)x; }
+  main.cpp 5:s -> shp: done: 已将 2 处 's' 重命名为 'shp'
+  main.cpp:5: ui::Shape& shp = w;
+  main.cpp:6: shp.draw(1);
+## Python: class, keyword argument, attribute
+  main.py 2:Shape -> Figure: ready files=3/3 picked=6/6 | 类 Shape | Shape -> Figure
+  done: 已将 6 处 'Shape' 重命名为 'Figure'（3 个文件，其中 1 个已打开，尚未保存）
+  main.py:2: from pkg.shapes import Figure as Sh, Box, Point, twice
+  pkg\__init__.py:1: from .shapes import Figure, area
+  pkg\__init__.py:2: __all__ = ["Figure", "area"]
+  pkg\shapes.py:4: class Figure:
+  pkg\shapes.py:13: class Box(Figure):
+  pkg\shapes.py:29: def twice(shape: "Figure"):
+  pkg\shapes.py 24:width -> w: ready files=2/2 picked=5/5 | 参数 width | width -> w
+  done: 已将 5 处 'width' 重命名为 'w'（2 个文件，其中 1 个已打开，尚未保存）
+  main.py:6: print(area(w=2), area(3, height=4), shapes.area(w=1))
+  pkg\shapes.py:24: def area(w, height=1):
+  pkg\shapes.py:26: return w * height
+  pkg\shapes.py:30: return area(w=shape.width, height=2)
+  pkg\shapes.py 6:width -> breadth: ready files=2/2 picked=5/6 | 字段 Shape.width | width -> breadth
+    [ ] main.py:14:14 unsure width => breadth ; 无法解析
+  done: 已将 5 处 'width' 重命名为 'breadth'（2 个文件，其中 1 个已打开，尚未保存）
+  main.py:8: print(b.scale(factor=2), s.scale(1), s.breadth)
+  main.py:10: print(p.left, f"{s.breadth}")
+  pkg\shapes.py:6: self.breadth = width
+  pkg\shapes.py:10: return self.breadth * factor
+  pkg\shapes.py:30: return area(width=shape.breadth, height=2)
+## Go: embedded type, interface method, export
+  shape\shape.go 12:Base -> Core: ready files=2/2 picked=7/7 | 结构 Base | Base -> Core
+  done: 已将 7 处 'Base' 重命名为 'Core'（2 个文件，其中 1 个已打开，尚未保存）
+  main.go:14: fmt.Println(run(b), b.Scale(1), b.Depth(), b.Core.Width)
+  shape\shape.go:7: type Core struct{ Width int }
+  shape\shape.go:9: func (b *Core) Scale(f int) int { return b.Width * f }
+  shape\shape.go:12: Core
+  shape\shape.go:16: func New(w int) *Box { return &Box{Core: Core{Width: w}, depth: 1} }
+  shape\shape.go:20: func helper(b *Box) { fmt.Println(b.Core.Width, b.Depth()) }
+  main.go 14:Scale -> Grow: ready files=2/2 picked=4/4 | 方法 Base.Scale | Scale -> Grow
+  done: 已将 4 处 'Scale' 重命名为 'Grow'（2 个文件，其中 1 个已打开，尚未保存）
+  main.go:9: func run(s shape.Scaler) int { return s.Grow(2) }
+  main.go:14: fmt.Println(run(b), b.Grow(1), b.Depth(), b.Base.Width)
+  shape\shape.go:5: type Scaler interface{ Grow(f int) int }
+  shape\shape.go:9: func (b *Base) Grow(f int) int { return b.Width * f }
+  shape\shape.go 7:Width -> width: ready files=2/2 picked=6/6 | 字段 Base.Width | Width -> width
+    warn: 首字母变为小写后不再导出：其他包中的 2 处引用将无法访问它
+  done: 已将 6 处 'Width' 重命名为 'width'（2 个文件，其中 1 个已打开，尚未保存）
+  main.go:13: b.width = 4
+  main.go:14: fmt.Println(run(b), b.Scale(1), b.Depth(), b.Base.width)
+  shape\shape.go:7: type Base struct{ width int }
+  shape\shape.go:9: func (b *Base) Scale(f int) int { return b.width * f }
+  shape\shape.go:16: func New(w int) *Box { return &Box{Base: Base{width: w}, depth: 1} }
+  shape\shape.go:20: func helper(b *Box) { fmt.Println(b.Base.width, b.Depth()) }
+## Go and C: names of C are left alone
+  main.go 12:add -> plus: done: 已将 2 处 'add' 重命名为 'plus'
+  main.go:12: func plus(a int) int { return a + 1 }
+  main.go:18: n := C.add(1, C.int(plus(2)))
+  main.go 15:scale -> grow: ready files=1/1 picked=3/3 | 函数 scale | scale -> grow
+    warn: 它用 //export 提供给 C：C 代码中的调用不会修改
+  done: 已将 3 处 'scale' 重命名为 'grow'
+  main.go:14: //export grow
+  main.go:15: func grow(v C.int) C.int { return v * 2 }
+  main.go:21: fmt.Println(n, it.count, C.lib_sum(1), grow(3), C.CString("x"))
+  main.go 18:add#1 -> plus: refused: 'C.add' 是 C 代码中的名称，请在 C 代码中修改
+  main.go 20:count -> total: refused: 'count' 在 C 代码中声明（lib.h），请在 C 代码中修改
+  main.go 21:CString -> total: refused: 'C.CString' 是 C 代码中的名称，请在 C 代码中修改
+  lib.h 3:lib_sum -> lib_total: ready files=2/2 picked=2/2 | 函数 lib_sum | lib_sum -> lib_total
+    warn: Go 代码通过 cgo 用到它，1 处 C.lib_sum 不会修改（main.go 第 21 行）
+  done: 已将 2 处 'lib_sum' 重命名为 'lib_total'（2 个文件，其中 1 个已打开，尚未保存）
+  lib.c:3: int lib_total(int n) { return scale(n); }
+  lib.h:3: int lib_total(int n);
+## Java: class with its file, interface method
+  src\other\Main.java 9:Circle#2 -> Disc: ready files=2/2 picked=6/6 | 类 Circle | Circle -> Disc
+    move[x] src\demo\Circle.java -> src\demo\Disc.java
+  done: 已将 6 处 'Circle' 重命名为 'Disc'（2 个文件，其中 1 个已打开，尚未保存），文件已改名为 Disc.java
+  gone: src\demo\Circle.java
+  new: src\demo\Disc.java
+  src\demo\Disc.java:3: public class Disc implements Shape {
+  src\demo\Disc.java:6: public Disc(double radius) {
+  src\other\Main.java:3: import demo.Disc;
+  src\other\Main.java:9: Disc c = new Disc(2);
+  src\other\Main.java:11: Disc.Inner i = null;
+  src\demo\Circle.java 11:area -> surface: ready files=3/3 picked=5/5 | 方法 Circle.area | area -> surface
+  done: 已将 5 处 'area' 重命名为 'surface'（3 个文件，其中 1 个已打开，尚未保存）
+  src\demo\Circle.java:11: public double surface() {
+  src\demo\Shape.java:4: double surface();
+  src\other\Main.java:12: return c.surface() + s.surface() + t.surface();
+## Lombok: the field and what is made from it
+  src\app\User.java 14:label -> title: ready files=2/2 picked=11/12 | 字段 User.label | label -> title
+    [ ] src\app\Use.java:26:17 unsure getLabel => getTitle ; 无法解析
+  done: 已将 11 处 'label' 重命名为 'title'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:8: String s = u.getTitle();
+  src\app\Use.java:9: u.setTitle(s + o.getLabel());
+  src\app\Use.java:10: Function<User, String> f = User::getTitle;
+  src\app\Use.java:11: a.getTitle();
+  src\app\Use.java:12: boolean q0 = b0.isAdmin(); User b = User.builder().title("x").id(3).isAdmin(q0).tag("t").tags(null).clearTags().build();
+  src\app\User.java:8: @ToString(exclude = {"secret", "title"})
+  src\app\User.java:14: private String title;
+  src\app\User.java:24: this.title = getTitle() + "label";
+  src\app\User.java:25: setTitle(title);
+  src\app\User.java 15:isAdmin -> boss: ready files=2/2 picked=5/5 | 字段 User.isAdmin | isAdmin -> boss
+  done: 已将 5 处 'isAdmin' 重命名为 'boss'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:12: boolean q0 = b0.isBoss(); User b = User.builder().label("x").id(3).boss(q0).tag("t").tags(null).clearTags().build();
+  src\app\Use.java:14: boolean q = u.isBoss() && u.isOpen();
+  src\app\Use.java:15: u.setBoss(q);
+  src\app\User.java:15: private boolean boss;
+  src\app\User.java 16:open -> isReady: ready files=2/2 picked=3/3 | 字段 User.open | open -> isReady
+  done: 已将 3 处 'open' 重命名为 'isReady'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:14: boolean q = u.isAdmin() && u.isReady();
+  src\app\Use.java:16: u.setReady(q);
+  src\app\User.java:16: private boolean isReady;
+  src\app\Use.java 16:setOpen -> ready: ready files=2/2 picked=3/3 | 字段 User.open（setOpen() 由 Lombok 从它生成） | open -> ready
+  done: 已将 3 处 'open' 重命名为 'ready'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:14: boolean q = u.isAdmin() && u.isReady();
+  src\app\Use.java:16: u.setReady(q);
+  src\app\User.java:16: private boolean ready;
+  src\app\User.java 17:tags -> words: ready files=2/2 picked=5/5 | 字段 User.tags | tags -> words
+  done: 已将 5 处 'tags' 重命名为 'words'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:12: boolean q0 = b0.isAdmin(); User b = User.builder().label("x").id(3).isAdmin(q0).word("t").words(null).clearWords().build();
+  src\app\Use.java:13: u.getWords();
+  src\app\User.java:17: @Singular private List<String> words;
+  src\app\User.java 11:id -> key: ready files=2/2 picked=3/3 | 字段 User.id | id -> key
+  done: 已将 3 处 'id' 重命名为 'key'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:12: boolean q0 = b0.isAdmin(); User b = User.builder().label("x").key(3).isAdmin(q0).tag("t").tags(null).clearTags().build();
+  src\app\User.java:9: @EqualsAndHashCode(of = "key")
+  src\app\User.java:11: private int key;
+## Lombok: prefix, fluent, builder of a constructor
+  src\cfg\Conf.java 7:mTitle -> mName: ready files=2/2 picked=3/3 | 字段 Conf.mTitle | mTitle -> mName
+  done: 已将 3 处 'mTitle' 重命名为 'mName'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:23: Conf c = new Conf().setName("a").setPlain(3);
+  src\app\Use.java:24: c.getName();
+  src\cfg\Conf.java:7: private String mName;
+  src\cfg\Conf.java 8:mPlain -> plain: ready files=1/1 picked=1/1 | 字段 Conf.mPlain | mPlain -> plain
+    warn: 字段改名后 Lombok 不再生成 getPlain()：2 处用到它的地方不会修改（src\app\Use.java 第 25 行 等）
+    warn: 字段改名后 Lombok 不再生成 setPlain(…)：2 处用到它的地方不会修改（src\app\Use.java 第 23 行 等）
+  done: 已将 1 处 'mPlain' 重命名为 'plain'
+  src\cfg\Conf.java:8: private int plain;
+  src\app\Fluent.java 9:bark -> yap: ready files=2/2 picked=3/3 | 字段 Fluent.bark | bark -> yap
+  done: 已将 3 处 'bark' 重命名为 'yap'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Fluent.java:9: private int yap;
+  src\app\Use.java:33: f.yap(f.yap() + 1);
+  src\app\Shop.java 9:sku -> article: ready files=2/2 picked=3/3 | 参数 sku | sku -> article
+  done: 已将 3 处 'sku' 重命名为 'article'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Shop.java:9: Shop(String article, int price) {
+  src\app\Shop.java:10: this.code = article + price;
+  src\app\Use.java:34: Shop.make().article("a").price(3).build();
+## Lombok: what overrides, implements or is in the way
+  src\app\User.java 13:secret -> hush: ready files=3/3 picked=6/6 | 字段 User.secret | secret -> hush
+  done: 已将 6 处 'secret' 重命名为 'hush'（3 个文件，其中 1 个已打开，尚未保存）
+  src\app\Admin.java:5: public String getHush() { return super.getHush() + "!"; }
+  src\app\Use.java:17: a.getHush();
+  src\app\Use.java:18: u.getHush();
+  src\app\User.java:8: @ToString(exclude = {"hush", "label"})
+  src\app\User.java:13: private String hush;
+  src\app\User.java 12:name -> call: ready files=2/2 picked=2/2 | 字段 User.name | name -> call
+    warn: Lombok 生成的 getName() 实现或重写了 Named.getName()：字段改名后不再是这样
+  done: 已将 2 处 'name' 重命名为 'call'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:20: u.getCall();
+  src\app\User.java:12: private String call;
+  src\app\User.java 18:size -> width: ready files=2/2 picked=3/3 | 字段 User.size | size -> width
+    warn: 字段改名后 Lombok 不再生成 getSize()：2 处用到它的地方不会修改（src\app\Use.java 第 19 行 等）
+  done: 已将 3 处 'size' 重命名为 'width'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:19: u.setWidth(u.getSize());
+  src\app\User.java:18: private int width;
+  src\app\User.java:21: public int getWidth() { return width; }
+  src\app\Named.java 4:getName -> getCall: ready files=2/2 picked=2/3 | 方法 Named.getName | getName -> getCall
+    warn: User.getName() 由 Lombok 从字段 'name' 生成，不会跟着改名：请先重命名这个字段
+    [ ] src\app\Use.java:20:11 unsure getName => getCall ; 由 Lombok 从字段 'name' 生成
+  done: 已将 2 处 'getName' 重命名为 'getCall'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Named.java:4: String getCall();
+  src\app\Use.java:21: n.getCall();
+## Lombok: asked at a call
+  src\app\Use.java 11:getLabel -> title: ready files=2/2 picked=11/12 | 字段 User.label（getLabel() 由 Lombok 从它生成） | label -> title
+    [ ] src\app\Use.java:26:17 unsure getLabel => getTitle ; 无法解析
+  done: 已将 11 处 'label' 重命名为 'title'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Use.java:8: String s = u.getTitle();
+  src\app\Use.java:9: u.setTitle(s + o.getLabel());
+  src\app\Use.java:10: Function<User, String> f = User::getTitle;
+  src\app\Use.java:11: a.getTitle();
+  src\app\Use.java:12: boolean q0 = b0.isAdmin(); User b = User.builder().title("x").id(3).isAdmin(q0).tag("t").tags(null).clearTags().build();
+  src\app\User.java:8: @ToString(exclude = {"secret", "title"})
+  src\app\User.java:14: private String title;
+  src\app\User.java:24: this.title = getTitle() + "label";
+  src\app\User.java:25: setTitle(title);
+  src\app\Use.java 22:toString -> text: refused: 'toString' 由 Lombok 生成，代码中没有写出它，不能重命名
+## Java: records
+  src\app\Rec.java 7:count -> amount: ready files=2/2 picked=7/7 | 记录组件 Rec.count | count -> amount
+  done: 已将 7 处 'count' 重命名为 'amount'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Rec.java:7: public record Rec(int amount, String text) {
+  src\app\Rec.java:8: int twice() { return amount() + amount; }
+  src\app\Use.java:29: int k = r.amount() + new Rec(1, "b").amount();
+  src\app\Use.java:30: Rec w = r.withAmount(3);
+  src\app\Use.java:31: Rec v = Rec.builder().amount(1).text("x").build();
+  src\app\Use.java 29:count#1 -> amount: ready files=2/2 picked=7/7 | 记录组件 Rec.count | count -> amount
+  done: 已将 7 处 'count' 重命名为 'amount'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Rec.java:7: public record Rec(int amount, String text) {
+  src\app\Rec.java:8: int twice() { return amount() + amount; }
+  src\app\Use.java:29: int k = r.amount() + new Rec(1, "b").amount();
+  src\app\Use.java:30: Rec w = r.withAmount(3);
+  src\app\Use.java:31: Rec v = Rec.builder().amount(1).text("x").build();
+  src\app\Pt.java 3:left -> west: ready files=2/2 picked=5/5 | 记录组件 Pt.left | left -> west
+  done: 已将 5 处 'left' 重命名为 'west'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Pt.java:3: public record Pt(int west, int right) {
+  src\app\Pt.java:5: if (west < 0) throw new IllegalArgumentException("left");
+  src\app\Pt.java:7: public int west() { return west; }
+  src\app\Use.java:32: int x = p.west() + p.right();
+  src\app\Pt.java 7:left#1 -> west: ready files=2/2 picked=5/5 | 记录组件 Pt.left | left -> west
+  done: 已将 5 处 'left' 重命名为 'west'（2 个文件，其中 1 个已打开，尚未保存）
+  src\app\Pt.java:3: public record Pt(int west, int right) {
+  src\app\Pt.java:5: if (west < 0) throw new IllegalArgumentException("left");
+  src\app\Pt.java:7: public int west() { return west; }
+  src\app\Use.java:32: int x = p.west() + p.right();
+  src\app\Range.java 3:from -> low: done: 已将 8 处 'from' 重命名为 'low'
+  src\app\Range.java:3: public record Range(int low, int to) implements Starts {
+  src\app\Range.java:4: public Range(int low, int to) {
+  src\app\Range.java:5: this.low = low;
+  src\app\Range.java:6: this.to = Math.max(low, to);
+  src\app\Range.java:9: return s.low() + r.low() + r.to;
+  src\app\Range.java:16: int low();
+  src\app\Range.java 4:from -> low: done: 已将 8 处 'from' 重命名为 'low'
+  src\app\Range.java:3: public record Range(int low, int to) implements Starts {
+  src\app\Range.java:4: public Range(int low, int to) {
+  src\app\Range.java:5: this.low = low;
+  src\app\Range.java:6: this.to = Math.max(low, to);
+  src\app\Range.java:9: return s.low() + r.low() + r.to;
+  src\app\Range.java:16: int low();
+  src\app\Range.java 9:from -> low: done: 已将 8 处 'from' 重命名为 'low'
+  src\app\Range.java:3: public record Range(int low, int to) implements Starts {
+  src\app\Range.java:4: public Range(int low, int to) {
+  src\app\Range.java:5: this.low = low;
+  src\app\Range.java:6: this.to = Math.max(low, to);
+  src\app\Range.java:9: return s.low() + r.low() + r.to;
+  src\app\Range.java:16: int low();
+  src\app\Range.java 16:from -> low: done: 已将 8 处 'from' 重命名为 'low'
+  src\app\Range.java:3: public record Range(int low, int to) implements Starts {
+  src\app\Range.java:4: public Range(int low, int to) {
+  src\app\Range.java:5: this.low = low;
+  src\app\Range.java:6: this.to = Math.max(low, to);
+  src\app\Range.java:9: return s.low() + r.low() + r.to;
+  src\app\Range.java:16: int low();
+  src\app\Range.java 3:to -> high: done: 已将 5 处 'to' 重命名为 'high'
+  src\app\Range.java:3: public record Range(int from, int high) implements Starts {
+  src\app\Range.java:4: public Range(int from, int high) {
+  src\app\Range.java:6: this.high = Math.max(from, high);
+  src\app\Range.java:9: return s.from() + r.from() + r.high;
+  src\app\Range.java 13:end -> last: done: 已将 2 处 'end' 重命名为 'last'
+  src\app\Range.java:13: record Tail(int last) implements Ends {}
+  src\app\Range.java:18: interface Ends { int last(); }
+  src\app\Range.java 20:length -> size: refused: 'length' 重写或实现了库中的 CharSequence.length()，不能重命名
+## Rust: field, bound name, trait method
+  src\shape.rs 5:width -> w2: ready files=2/2 picked=6/6 | 字段 Rect.width | width -> w2
+  done: 已将 6 处 'width' 重命名为 'w2'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:6: let r = R { w2: width, height: 2 };
+  src\main.rs:7: let R { w2: w, height } = r;
+  src\main.rs:9: if let shape::Rect { w2: ref width, .. } = q {
+  src\shape.rs:5: pub w2: i32,
+  src\shape.rs:10: self.w2 * self.height
+  src\shape.rs:14: Rect { w2: width, height }
+  src\main.rs 7:height -> h: done: 已将 2 处 'height' 重命名为 'h'
+  src\main.rs:7: let R { width: w, height: h } = r;
+  src\main.rs:8: let q = make(w, h);
+  src\shape.rs 9:area -> size: ready files=2/2 picked=4/4 | 方法 area | area -> size
+  done: 已将 4 处 'area' 重命名为 'size'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:12: println!("{}", q.size() + Area::size(&q));
+  src\shape.rs:2: fn size(&self) -> i32;
+  src\shape.rs:9: fn size(&self) -> i32 {
+## Rust: names from macros
+  src\main.rs 25:side -> edge: ready files=2/2 picked=4/4 | 字段 side | side -> edge
+  done: 已将 4 处 'side' 重命名为 'edge'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:20: shape!(Square, edge);
+  src\main.rs:25: s.area(2) + s.edge + c.area(3) + c.radius
+  src\main.rs:29: let s = Square { edge: 3 };
+  src\other.rs:4: s.area(1) + s.edge
+  src\main.rs 24:Square -> Quad: ready files=2/2 picked=5/5 | 结构 Square | Square -> Quad
+  done: 已将 5 处 'Square' 重命名为 'Quad'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:20: shape!(Quad, side);
+  src\main.rs:24: fn total(s: &Quad, c: &Circle) -> u32 {
+  src\main.rs:29: let s = Quad { side: 3 };
+  src\other.rs:1: use crate::Quad;
+  src\other.rs:3: pub fn run(s: Quad) -> u32 {
+  src\main.rs 25:area#1 -> surface: ready files=2/2 picked=4/4 | 方法 area | area -> surface
+  done: 已将 4 处 'area' 重命名为 'surface'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:8: pub fn surface(&self, scale: u32) -> u32 { self.$field * scale }
+  src\main.rs:25: s.surface(2) + s.side + c.surface(3) + c.radius
+  src\other.rs:4: s.surface(1) + s.side
+  src\main.rs 31:first_len -> len: refused: 'first_len' 这个名称由宏拼成，代码中没有写出它，不能重命名。请修改宏的定义或调用
+  src\main.rs 31:first -> one: ready files=1/1 picked=2/2 | 函数 first | first -> one
+    warn: 宏还用它拼出了 'first_len'：改名后不再有这个名称，1 处用到它的地方不会修改（src\main.rs 第 31 行）
+  done: 已将 2 处 'first' 重命名为 'one'
+  src\main.rs:22: numbered!(one);
+  src\main.rs:31: println!("{} {}", total(&c, &Circle { radius: 1 }), one() + first_len());
+  in the macro itself:
+  src\main.rs 8:area -> surface: ready files=2/2 picked=4/4 | 方法 area | area -> surface
+  done: 已将 4 处 'area' 重命名为 'surface'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:8: pub fn surface(&self, scale: u32) -> u32 { self.$field * scale }
+  src\main.rs:25: s.surface(2) + s.side + c.surface(3) + c.radius
+  src\other.rs:4: s.surface(1) + s.side
+  src\main.rs 8:scale -> by: done: 已将 2 处 'scale' 重命名为 'by'
+  src\main.rs:8: pub fn area(&self, by: u32) -> u32 { self.$field * by }
+  src\main.rs 6:name -> title: refused: '$name' 是宏的参数，代表调用时写的名称。请在宏的调用处重命名
+  src\main.rs 20:Square -> Quad: ready files=2/2 picked=5/5 | 结构 Square | Square -> Quad
+  done: 已将 5 处 'Square' 重命名为 'Quad'（2 个文件，其中 1 个已打开，尚未保存）
+  src\main.rs:20: shape!(Quad, side);
+  src\main.rs:24: fn total(s: &Quad, c: &Circle) -> u32 {
+  src\main.rs:29: let s = Quad { side: 3 };
+  src\other.rs:1: use crate::Quad;
+  src\other.rs:3: pub fn run(s: Quad) -> u32 {
+## Rust: one word of a macro is a method and a field
+  src\pair.rs 9:x -> left: ready files=1/1 picked=4/4 | 字段 Point.x | x -> left
+    warn: 宏里的同一个 'x' 既是 Point::x: i32，也是 Point::x(&self) -> i32：它们会一起改名
+  done: 已将 4 处 'x' 重命名为 'left'
+  src\pair.rs:9: pub struct Point { pub left: i32, pub y: i32 }
+  src\pair.rs:13: getters!(Point { left: i32, y: i32 });
+  src\pair.rs:16: p.left() + p.left + p.y() + o.x
+  src\pair.rs 13:x#1 -> left: ready files=1/1 picked=4/4 | 方法 x | x -> left
+    warn: 宏里的同一个 'x' 既是 Point::x(&self) -> i32，也是 Point::x：它们会一起改名
+  done: 已将 4 处 'x' 重命名为 'left'
+  src\pair.rs:9: pub struct Point { pub left: i32, pub y: i32 }
+  src\pair.rs:13: getters!(Point { left: i32, y: i32 });
+  src\pair.rs:16: p.left() + p.left + p.y() + o.x
+  src\pair.rs 16:x#1 -> left: ready files=1/1 picked=4/4 | 方法 x | x -> left
+    warn: 宏里的同一个 'x' 既是 Point::x(&self) -> i32，也是 Point::x：它们会一起改名
+  done: 已将 4 处 'x' 重命名为 'left'
+  src\pair.rs:9: pub struct Point { pub left: i32, pub y: i32 }
+  src\pair.rs:13: getters!(Point { left: i32, y: i32 });
+  src\pair.rs:16: p.left() + p.left + p.y() + o.x
+  src\pair.rs 16:x#2 -> left: ready files=1/1 picked=4/4 | 字段 Point.x | x -> left
+    warn: 宏里的同一个 'x' 既是 Point::x: i32，也是 Point::x(&self) -> i32：它们会一起改名
+  done: 已将 4 处 'x' 重命名为 'left'
+  src\pair.rs:9: pub struct Point { pub left: i32, pub y: i32 }
+  src\pair.rs:13: getters!(Point { left: i32, y: i32 });
+  src\pair.rs:16: p.left() + p.left + p.y() + o.x
+## Rust: made by a derive or a macro of the library
+  src\main.rs 30:clone -> copy: refused: 'Clone::clone' 在库或工作区之外声明，不能重命名
+  src\main.rs 33:with -> use_it: refused: 'LocalKey<T>::with<F, R>' 在库或工作区之外声明，不能重命名
+## the references view comes back, and knows the new name
+  sidebar=6
+  word=load lost=0 stale=0
+  preview
+  sidebar=1
+  F4: m.ts:2:21 | export function load(id: number): Item {
+  F4: a.ts:1:14 | import { load, Item, Circle, Drawable } from './m';
+  Shift+F4: m.ts:2:21 | export function load(id: number): Item {
+  sidebar=6
+  cancelled, the references are as before
+  preview
+  done: 已将 9 处 'load' 重命名为 'fetchItem'（6 个文件，其中 2 个已打开，尚未保存）
+  sidebar=6
+  word=fetchItem lost=0 stale=0
+  0	0	file	m.ts	1
+  1*	0	ref	2:17	D	export function [fetchItem](id: number): Item {
+  2	0	file	a.ts	2
+  3	0	ref	1:10		import { [fetchItem], Item, Circle, Drawable } from './m';
+  4	0	ref	3:13		const one = [fetchItem](1);
+  5	0	file	b.ts	3
+  6	0	ref	1:10		import { [fetchItem] as ld, Sub } from './m';
+  7	0	ref	1:23		import { fetchItem as [ld], Sub } from './m';
+  8	0	ref	3:1		[ld](2);
+  9	0	file	c.ts	3
+  10	0	ref	1:10		export { [fetchItem] } from './m';
+  11	0	ref	2:10		export { [fetchItem] as fetchIt } from './m';
+  12	0	ref	2:23		export { fetchItem as [fetchIt] } from './m';
+  13	0	file	d.ts	4
+  14	0	ref	1:10		import { [fetchItem], fetchIt } from './c';
+  15	0	ref	1:21		import { fetchItem, [fetchIt] } from './c';
+  16	0	ref	2:1		[fetchItem](3);
+  17	0	ref	3:1		[fetchIt](4);
+  18	0	file	e.ts	1
+  19	0	ref	3:5		all.[fetchItem](other);
+## not in a comparison
+  not here
+  status=对比视图中不能重命名，请打开文件后再按 F2
+## ends
+  ended: 0

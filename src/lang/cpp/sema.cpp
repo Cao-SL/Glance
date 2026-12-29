@@ -261,23 +261,37 @@ struct Answer {
     t.label = Narrow(p.substr(p.find_last_of(L'\\') + 1));
     out.push_back(std::move(t));
   }
-  // The places that open a namespace: the files around first.
-  void Space(uint32_t space) {
-    auto from = [&](uint32_t f) {
+  // The places that open the namespace called `name`: the files around first, then a few of the libraries. An inline
+  // namespace has the path of the one around it (std::literals that of std) and is meant by its own name only; what is
+  // called otherwise here (a macro) is the one around.
+  void Space(uint32_t space, sv name) {
+    std::vector<DH> named, others;
+    auto from = [&](uint32_t f, bool own) {
       const Info* i = b.Stub(f);
       if (!i) return;
-      for (auto& [h, d] : i->spaces)
-        if (h == space && d != Info::kFile && i->u->decls[d].name && i->u->decls[d].nameSpan.len) Add({{f, d}});
+      bool any = false, other = false;  // of a library's file the first place says enough
+      for (auto& [h, d] : i->spaces) {
+        if (h != space || d == Info::kFile || (any && !own)) continue;
+        const Decl& x = i->u->decls[d];
+        if (!x.name || !x.nameSpan.len) continue;
+        if (i->u->atoms[x.name] == name) named.push_back({f, d}), any = true;
+        else if (!(x.flags & F_Partial) && (!other || own)) others.push_back({f, d}), other = true;
+      }
     };
-    from(b.home);
+    from(b.home, true);
     const Binder::Reach* more = nullptr;
     for (const Binder::Reach* r = &b.ReachOf(b.home); r; r = more) {
+      const uint32_t inner = Inside(space, name);  // (how a Table has an inline one)
+      const bool isInline = std::any_of(r->files.begin(), r->files.end(), [&](auto& e) { return e.second->Has(inner); });
+      int looked = 0;  // files of the libraries: they are read for this, and nearly all of them open std
       for (auto& [path, t] : r->files) {
-        if (out.size() >= 50 || b.Stop()) return;
-        if (t->Opens(space) && (t->own || out.size() < 8)) from(b.FileOf(path));
+        if (std::max(named.size(), others.size()) >= 50 || b.Stop()) break;
+        if (!t->own && (std::max(named.size(), others.size()) >= 3 || looked >= (named.empty() && others.empty() ? 64 : 24))) continue;
+        if (isInline ? t->Has(inner) : t->Opens(space)) looked += !t->own, from(b.FileOf(path), t->own);
       }
-      more = more || !out.empty() ? nullptr : b.Through();
+      more = more || !named.empty() || !others.empty() ? nullptr : b.Through();
     }
+    for (DH d : named.empty() ? others : named) Add({d});
   }
 };
 
@@ -694,7 +708,7 @@ class CppSema : public Semantics {
         if (t.file != kNone) out.push_back(std::move(t));
         return;
       }
-      return a.Space(m.space);
+      return a.Space(m.space, b.Slice(b.home, m.token.pos, m.token.end()));
     }
     std::vector<Mem> v;
     for (auto& x : m.v) Places(b, x, m.own, v);
@@ -745,7 +759,7 @@ class CppSema : public Semantics {
       const Unit& u = *b.files[b.home].body->u;
       std::vector<Target> t;
       Answer a{b, t};
-      a.Space(m.space);
+      a.Space(m.space, b.Slice(b.home, m.token.pos, m.token.end()));
       out.text = "namespace " + (t.empty() ? string(b.Text(b.home).substr(m.token.pos, m.token.len)) : t[0].label);
       if (m.alias && m.alias.f == b.home) {
         const Import& i = u.imports[m.alias.id & ~kBody];

@@ -77,6 +77,7 @@ Info::Info(std::shared_ptr<const Unit> unit, std::shared_ptr<const string> t) : 
       continue;
     }
     if (!x.name) continue;
+    if (x.kind == DeclKind::Macro && !(x.flags & (F_ByPath | F_Off | F_Local))) macros.push_back(d);
     if (x.kind == DeclKind::Local || x.kind == DeclKind::Param || x.kind == DeclKind::Label) {
       if (u->bodies) locals.push_back({hash(x.name), d});
     } else if (x.kind != DeclKind::TypeParam) {
@@ -86,12 +87,12 @@ Info::Info(std::shared_ptr<const Unit> unit, std::shared_ptr<const string> t) : 
   for (uint32_t k = 0; k < u->imports.size(); k++) {
     const Import& m = u->imports[k];
     if (m.flags & I_Off) continue;
-    if (m.kind == ImportKind::Side) includes.push_back(k);
+    if (m.kind == ImportKind::Side) (m.type ? calls : includes).push_back(k);
     else if (m.kind == ImportKind::Namespace || (m.kind == ImportKind::Reexport && !m.name && !m.alias)) globs.push_back(k);
     else uses.push_back({hash(m.alias), k});
   }
   std::sort(names.begin(), names.end()), std::sort(locals.begin(), locals.end()), std::sort(uses.begin(), uses.end());
-  names.shrink_to_fit(), locals.shrink_to_fit(), uses.shrink_to_fit(), globs.shrink_to_fit(), includes.shrink_to_fit(), impls.shrink_to_fit();
+  names.shrink_to_fit(), locals.shrink_to_fit(), uses.shrink_to_fit(), globs.shrink_to_fit(), includes.shrink_to_fit(), calls.shrink_to_fit(), macros.shrink_to_fit(), impls.shrink_to_fit();
   if (u->bodies) {
     parent.assign(u->exprs.size(), 0);
     for (ExprId e = 1; e < u->exprs.size(); e++) {
@@ -108,7 +109,7 @@ Info::Info(std::shared_ptr<const Unit> unit, std::shared_ptr<const string> t) : 
 }
 
 size_t Info::Bytes() const {
-  size_t n = 400 + start.capacity() * 4 + kids.capacity() * 4 + (names.capacity() + locals.capacity() + uses.capacity()) * 8 + (globs.capacity() + includes.capacity()) * 4 + impls.capacity() * 12 +
+  size_t n = 400 + start.capacity() * 4 + kids.capacity() * 4 + (names.capacity() + locals.capacity() + uses.capacity()) * 8 + (globs.capacity() + includes.capacity() + calls.capacity() + macros.capacity()) * 4 + impls.capacity() * 12 +
              parent.capacity() * 4;
   n += u->decls.capacity() * sizeof(Decl) + u->types.capacity() * sizeof(Type) + u->imports.capacity() * sizeof(Import) + u->lists.capacity() * 4 + u->idents.capacity() * 4 +
        u->exprs.capacity() * sizeof(Expr) + u->refs.capacity() * sizeof(Ref) + u->atoms.capacity() * sizeof(string);
@@ -127,7 +128,7 @@ size_t CrateIndex::Bytes() const {
 namespace {
 std::mutex g_mu;
 std::shared_ptr<Store> g_store;
-constexpr size_t kInfoBytes = 9u << 20, kIndexBytes = 5u << 20;
+constexpr size_t kInfoBytes = 9u << 20, kIndexBytes = 5u << 20, kMacroBytes = 5u << 20;
 }  // namespace
 
 std::shared_ptr<Store> Store::Get() {
@@ -160,6 +161,47 @@ std::shared_ptr<const Info> Store::InfoOf(const wstring& path, const std::shared
   at_[key] = lru_.begin(), bytes_ += bytes;
   while (bytes_ > kInfoBytes && lru_.size() > 1) bytes_ -= lru_.back().bytes, at_.erase(lru_.back().key), lru_.pop_back();
   return v;
+}
+
+void Store::Keep(MacroEntry e) {
+  e.bytes = 200 + e.key.capacity() * 2 + e.more.capacity() * sizeof(e.more[0]) + (e.def ? e.def->Bytes() : 0) + (e.made.x ? e.made.x->Bytes() : 0) + (e.made.in ? e.made.in->Bytes() : 0);
+  std::lock_guard l(mu_);
+  if (auto it = macroAt_.find(e.key); it != macroAt_.end()) macroBytes_ -= it->second->bytes, macros_.erase(it->second), macroAt_.erase(it);
+  if (e.bytes > kMacroBytes / 2) return;
+  macroBytes_ += e.bytes;
+  macros_.push_front(std::move(e));
+  macroAt_[macros_.front().key] = macros_.begin();
+  while (macroBytes_ > kMacroBytes && macros_.size() > 1) macroBytes_ -= macros_.back().bytes, macroAt_.erase(macros_.back().key), macros_.pop_back();
+}
+
+bool Store::FindDef(const wstring& key, const std::shared_ptr<const Unit>& u, std::shared_ptr<const MacroDef>& out) {
+  std::lock_guard l(mu_);
+  auto it = macroAt_.find(key);
+  if (it == macroAt_.end() || (!it->second->stays && it->second->u.lock() != u)) return false;
+  macros_.splice(macros_.begin(), macros_, it->second);
+  out = it->second->def;
+  return true;
+}
+void Store::KeepDef(const wstring& key, const std::shared_ptr<const Unit>& u, const std::shared_ptr<const MacroDef>& d) {
+  Keep({key, u, !u, {}, d, {}, 0});
+}
+bool Store::FindMade(const wstring& key, const std::shared_ptr<const Unit>& u, const std::function<const Unit*(const wstring&)>& now, MadeFile& out) {
+  std::vector<std::pair<wstring, std::weak_ptr<const Unit>>> more;
+  {
+    std::lock_guard l(mu_);
+    auto it = macroAt_.find(key);
+    if (it == macroAt_.end() || (!it->second->stays && it->second->u.lock() != u)) return false;
+    macros_.splice(macros_.begin(), macros_, it->second);
+    out = it->second->made, more = it->second->more;
+  }
+  for (auto& [path, was] : more)
+    if (auto k = was.lock(); !k || k.get() != now(path)) return false;
+  return true;
+}
+void Store::KeepMade(const wstring& key, const std::shared_ptr<const Unit>& u, const Units& more, const MadeFile& m) {
+  MacroEntry e{key, u, !u, {}, nullptr, m, 0};
+  for (auto& [p, k] : more) e.more.emplace_back(p, k);
+  Keep(std::move(e));
 }
 
 bool Store::Parent(const wstring& file, wstring& parent) {
@@ -203,6 +245,19 @@ std::shared_ptr<const CrateIndex> Store::IndexOf(const Crate& c, const std::atom
   std::mutex mu;
   std::condition_variable more;
   size_t next = 0, busy = 0;
+  // the calls of macros in modules, and the macros that may give impls
+  struct Call {
+    uint32_t file, pos;
+    string name;
+    MacroCall c;
+    bool wrapped;
+  };
+  struct Macro {
+    uint32_t file, pos;
+    std::shared_ptr<const MacroDef> d;
+  };
+  std::vector<Call> calls;
+  std::unordered_map<string, std::vector<Macro>> macroDefs;
   auto work = [&] {
     std::unique_lock l(mu);
     for (;;) {
@@ -220,11 +275,26 @@ std::shared_ptr<const CrateIndex> Store::IndexOf(const Crate& c, const std::atom
       std::vector<CrateIndex::Impl> impls, macros;
       std::vector<CrateIndex::File> mods;
       std::vector<uint8_t> modDirs;
+      std::vector<Call> myCalls;
+      std::vector<Macro> myMacros;
       try {
       if (ReadAll(path, raw, 32u << 20) && DecodeText(raw, text) && RustFrontend()->Parse(text, o, u)) {
         raw = string();
         const Info in(std::make_shared<const Unit>(std::move(u)), nullptr);
         for (auto& i : in.impls) impls.push_back({i.trait, i.head, id, i.d});
+        for (uint32_t k : in.calls) {
+          const Import& m = in.u->imports[k];
+          if (m.scope != kNone && IsImpl(in.u->decls[m.scope])) continue;
+          MacroCall y;
+          y.src.base = m.moduleSpan.end(), y.src.path = path, y.src.text = std::make_shared<const string>(Cut(text, y.src.base, m.span.end() - y.src.base));
+          myCalls.push_back({id, m.span.pos, in.S(in.u->types[m.type].name), std::move(y), (m.flags & I_Restricted) != 0});
+        }
+        for (DeclId d : in.macros) {
+          const Decl& m = in.u->decls[d];
+          MacroSrc y;
+          y.text = std::make_shared<const string>(Cut(text, m.body.pos, m.body.len)), y.base = m.body.pos, y.path = path;
+          if (auto r = ReadMacro(std::move(y), in.S(m.name)); r && (r->gives & (MacroDef::Impl | MacroDef::MakesNames) || !r->calls.empty())) myMacros.push_back({id, m.nameSpan.pos, r});
+        }
         for (uint32_t k : in.includes)
           if (const wstring f = IncludePath(in, k, path); IsFile(f)) mods.push_back({f, id, kNone}), modDirs.push_back(1);
         for (DeclId d = 0; d < in.u->decls.size(); d++) {
@@ -249,6 +319,8 @@ std::shared_ptr<const CrateIndex> Store::IndexOf(const Crate& c, const std::atom
       l.lock();
       x->impls.insert(x->impls.end(), impls.begin(), impls.end());
       x->macros.insert(x->macros.end(), macros.begin(), macros.end());
+      calls.insert(calls.end(), std::make_move_iterator(myCalls.begin()), std::make_move_iterator(myCalls.end()));
+      for (auto& m : myMacros) macroDefs[m.d->name].push_back(m);
       for (size_t k = 0; k < mods.size() && x->files.size() < 20000; k++) {
         if (std::any_of(x->files.begin(), x->files.end(), [&](auto& f) { return f.path == mods[k].path; })) continue;
         x->files.push_back(mods[k]), dirMod.push_back(modDirs[k]);
@@ -263,11 +335,57 @@ std::shared_ptr<const CrateIndex> Store::IndexOf(const Crate& c, const std::atom
   for (unsigned k = 1; k < n; k++) threads.emplace_back(work);
   work();
   for (auto& t : threads) t.join();
+  threads.clear();
+  if (cancel && *cancel) return nullptr;
+  // What the macros make. It only says where to look: the names are followed again then (Check::ImplsFor).
+  auto macroOf = [&](const string& name, uint32_t file, uint32_t pos) -> const Macro* {
+    auto it = macroDefs.find(name);
+    if (it == macroDefs.end()) return nullptr;
+    const Macro* best = nullptr;
+    for (auto& m : it->second)
+      if (!best || (m.file == file && m.pos < pos && (best->file != file || m.pos > best->pos))) best = &m;
+    return best;
+  };
+  std::atomic<size_t> turn{0};
+  auto expand = [&] {
+    std::vector<CrateIndex::Impl> impls;
+    for (size_t k; (k = turn++) < calls.size() && !(cancel && *cancel);) try {
+        const Call& y = calls[k];
+        const Macro* m = macroOf(y.name, y.file, y.pos);
+        if (!m) continue;
+        const FindMacroFn find = [&](const std::vector<string>& p, const wstring*, const MacroDef& in) -> std::shared_ptr<const MacroDef> {
+          const Macro* n = macroOf(p.back(), y.file, y.pos);
+          if (n && n->file != y.file && in.src.path != y.c.src.path)  // (the one beside the macro that calls it)
+            for (auto& o : macroDefs[p.back()])
+              if (o.d->src.path == in.src.path) n = &o;
+          return n ? n->d : nullptr;
+        };
+        auto made = Expand(y.c, m->d, find, cancel);
+        if (!made) continue;
+        Unit u;
+        ParseOptions o;
+        o.cancel = cancel;
+        if (!RustFrontend()->Parse(*made->text, o, u)) continue;
+        const Info in(std::make_shared<const Unit>(std::move(u)), nullptr);
+        for (auto& i : in.impls) {
+          if (y.wrapped)
+            if (const auto* r = made->At(in.u->decls[i.d].span.pos); !r || r->src == 1) continue;
+          impls.push_back({i.trait, i.head, y.file, kNone, y.pos});
+        }
+      } catch (const std::bad_alloc&) {
+      }
+    std::lock_guard l(mu);
+    x->impls.insert(x->impls.end(), impls.begin(), impls.end());
+  };
+  for (unsigned k = 1; k < n && calls.size() > 40; k++) threads.emplace_back(expand);
+  expand();
+  for (auto& t : threads) t.join();
   if (cancel && *cancel) return nullptr;
   auto less = [](const CrateIndex::Impl& a, const CrateIndex::Impl& b) {
-    return std::tie(a.trait, a.head, a.file, a.d) < std::tie(b.trait, b.head, b.file, b.d);
+    return std::tie(a.trait, a.head, a.file, a.d, a.call) < std::tie(b.trait, b.head, b.file, b.d, b.call);
   };
   std::sort(x->impls.begin(), x->impls.end(), less), std::sort(x->macros.begin(), x->macros.end(), less);
+  x->impls.erase(std::unique(x->impls.begin(), x->impls.end(), [&](auto& a, auto& b) { return !less(a, b) && !less(b, a); }), x->impls.end());
   x->impls.shrink_to_fit(), x->macros.shrink_to_fit(), x->files.shrink_to_fit();
   std::lock_guard l(mu_);
   crateBytes_ += x->Bytes();
@@ -278,7 +396,7 @@ std::shared_ptr<const CrateIndex> Store::IndexOf(const Crate& c, const std::atom
 
 string Store::Report() {
   std::lock_guard l(mu_);
-  return "files " + std::to_string(lru_.size()) + ": " + std::to_string(bytes_) + " bytes; crates " + std::to_string(crates_.size()) + ": " + std::to_string(crateBytes_) + " bytes";
+  return "files " + std::to_string(lru_.size()) + ": " + std::to_string(bytes_) + " bytes; macros " + std::to_string(macros_.size()) + ": " + std::to_string(macroBytes_) + " bytes; crates " + std::to_string(crates_.size()) + ": " + std::to_string(crateBytes_) + " bytes";
 }
 
 }  // namespace lang::rust

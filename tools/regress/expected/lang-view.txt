@@ -1,0 +1,110 @@
+## colours by meaning
+  2: all:variable* Item:type* id:property* label:property*
+  3: one:variable* pick:function* all:variable*
+  4: up:variable* one:variable* label:property* toUpperCase:function*
+  5: document:variable* addEventListener:function* console:variable* log:function* up:variable*
+  6: names:variable* all:variable* map:function* i:variable* i:variable* label:property*
+  13: Item:type* Item:type* Make:function* id:variable*
+  24: it:variable* id:property* id:variable* it:variable*
+  36: app:type* Item:type* found:variable* repo:variable* Find:function*
+  52: d:variable* Twice:function* s:variable* Area:function*
+  9: it:variable* area:function* best:variable* area:function*
+  14: c:variable* Circle:type*
+  15: c:variable* describe:function*
+  20: b:variable* biggest:function* c:variable*
+## parameter hint
+  3:18 -> open 1/1 pick(items: Item[], id: number): Item | undefined | active=items: Item[]
+  3:23 -> open 1/1 pick(items: Item[], id: number): Item | undefined | active=id: number
+  5:27 -> open 1/2 addEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void | active=type: K
+  1:3 -> closed
+  35:12 -> open 1/1 void Add(const Item& it) | active=const Item& it
+  35:28 -> open 1/1 Item Make(int id) | active=int id
+  36:38 -> open 1/1 const Item* Find(int id) | active=int id
+  5:21 -> open 1/1 void User.setActive(boolean active) | active=boolean active | doc=由 Lombok @Data 生成
+## references view: kinds, one entry taken out, changed code
+  0 | 0 | file | a.cpp | 4
+  1* | 0 | ref | 7:7 | D | int [id] = 0;
+  2 | 0 | ref | 9:30 |  | int Total() const { return [id] * 2; }
+  3 | 0 | ref | 15:6 | W | it.[id] = id;
+  4 | 0 | ref | 24:14 |  | if (it.[id] == id) return &it;
+  - writes
+  0 | 0 | file | a.cpp | 4
+  1* | 0 | ref | 15:6 | W | it.[id] = id;
+  - without row 2
+  0 | 0 | file | a.cpp | 3
+  1 | 0 | ref | 7:7 | D | int [id] = 0;
+  2* | 0 | ref | 15:6 | W | it.[id] = id;
+  3 | 0 | ref | 24:14 |  | if (it.[id] == id) return &it;
+  - a line further down
+  0 | 0 | file | a.cpp | 3
+  1 | 0 | ref | 8:7 | D | int [id] = 0;
+  2* | 0 | ref | 16:6 | W | it.[id] = id;
+  3 | 0 | ref | 25:14 |  | if (it.[id] == id) return &it;
+## calls and types
+  10:Make
+  0* | 0 | - | Make | a.cpp:13 |  | Item |  | app::Item::Make(int id)
+  1 | 1 | + | main | a.cpp:33 |  |  | 35
+  41:Shape
+  0* | 0 | - | Shape | a.cpp:41 |  |  |  | Shape
+  1 | 1 | + | Circle | a.cpp:45 |  |  |  | Circle
+  11:area
+  0* | 0 | - | area | pkg\shapes.py:11 |  | Shape |  | def Shape.area(self)
+  1 | 1 | + | describe | pkg\shapes.py:14 |  | Shape | 15  |
+  2 | 1 | + | biggest | main.py:6 |  |  | 9 9
+  5:Shape
+  0* | 0 | - | Shape | pkg\shapes.py:5 |  |  |  | class Shape
+  1 | 1 | + | Circle | pkg\shapes.py:18 |  |  |  | class Circle
+  5:area
+  0* | 0 | - | area | src\demo\Shape.java:5 |  | Shape |  | Shape.area()
+  1 | 1 | + | describe | src\demo\Shape.java:7 |  | Shape | 8  |
+  2 | 1 | + | biggest | src\demo\Main.java:7 |  | Main | 10 10
+  2:pick
+  0* | 0 | - | pick | m.ts:2 |  |  |  | function pick(items: Item[], id: number)
+  1 | 1 | . | one | main.ts:3 | F |  | 3
+## inside a comparison
+
+  L 4 23 -> (method) String.toUpperCase(): string
+  0 | 0 | file | main.ts | 1
+  1* | 0 | ref | 4:23 |  | const up = one!.label.[toUpperCase]();
+  R 4 27 -> (property) Item.label: string
+  0 | 0 | file | main.ts | 3
+  1 | 0 | ref | 2:31 |  | const all: Item[] = [{ id: 1, [label]: "a" }];
+  2 | 0 | ref | 4:25 |  | const up = "up " + one!.[label];
+  3 | 0 | ref | 6:30 |  | const names = all.map(i => i.[label]);
+  4 | 0 | file | m.ts | 1
+  5* | 0 | ref | 1:37 | D | export interface Item { id: number; [label]: string }
+  R 3 14 -> function pick(items: Item[], id: number): Item | undefined
+  0 | 0 | file | main.ts | 2
+  1 | 0 | ref | 1:10 |  | import { [pick], Item } from "./m";
+  2 | 0 | ref | 3:13 |  | const one = [pick](all, 1);
+  3 | 0 | file | m.ts | 1
+  4* | 0 | ref | 2:17 | D | export function [pick](items: Item[], id: number): Item | undefined {
+  0.1 *m.ts kind=text lang=typescript enc=UTF-8 eol=LF
+  cursor=0: line=2 col=21 sel=4
+## Lombok
+  5:setActive -> User.java:9:27 | private boolean active;
+  6:builder -> User.java:6:9 | @Builder
+  6:name -> User.java:8:24 | private String name;
+  6:withId -> User.java:10:31 | @With private final int id;
+  7:getName -> User.java:8:24 | private String name;
+  7:isActive -> User.java:9:27 | private boolean active;
+  8:name -> 3 in a list: private String [name]; | demo\User.java:8 D ; User v = User.builder().[name]("a").id(1).build().withId(2); | demo\Use.java:6 ; return u.[getName]() + v.isActive(); | demo\Use.java:7
+  9:active -> 3 in a list: private boolean [active]; | demo\User.java:9 D ; u.[setActive](true); | demo\Use.java:5 ; return u.getName() + v.[isActive](); | demo\Use.java:7
+  10:id -> 3 in a list: @With private final int [id]; | demo\User.java:10 D ; User v = User.builder().name("a").[id](1).build().withId(2); | demo\Use.java:6 ; User v = User.builder().name("a").id(1).build().[withId](2); | demo\Use.java:6
+  7:getName -> public String User.getName() /  / 由 Lombok @Data 生成
+  6:v -> (local) User v
+## an annotation of the package goes before import lombok.*
+  7:Plain -> Plain.java:6:12 | class Plain { private int size; }
+  7:getSize -> STAYED; status=未找到 "getSize" 的定义
+## cgo
+  11:point -> point.h:1:35 | typedef struct { int x, y; } point;
+  12:x -> point.h:1:23 | typedef struct { int x, y; } point;
+  13:norm -> point.h:2:9 | int norm(point p);
+  13:twice -> native.go:5:17 | static int twice(int v) { return 2 * v; }
+  13:LIMIT -> native.go:6:14 | #define LIMIT 10
+  13:norm -> func C.norm(p C.point) C.int
+  13:twice -> func C.twice(v C.int) C.int
+  13:y -> field y C.int
+  13:LIMIT -> const C.LIMIT = 10
+## ends
+  ended: 0

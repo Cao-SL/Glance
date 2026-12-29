@@ -19,8 +19,10 @@
 //  - A block that has items or use declarations is a Namespace with F_Implicit | F_Local, their parent.
 //  - use: an import for each name. `type` is the path as a type expression, `alias` the name it gets; Namespace is a::*,
 //    Named a::b, Reexport either of them with pub, Default is extern crate. In a block: I_Dynamic.
-//  - cfg_if! { if #[cfg(..)] { items } } and cfg_select! are read as what they hold, and so are the statics in thread_local! and lazy_static!, and name! { .. } when all of it can be read as items. Other macros that stand for
-//    items are passed over.
+//  - cfg_if! { if #[cfg(..)] { items } } and cfg_select! are read as what they hold, and so are the statics in thread_local! and lazy_static!, and name! { .. } when all of it can be read as items. Any other
+//    macro that is called where items stand (not in a trait or a block) is an import of the kind Side whose `type` is the
+//    path of the macro; moduleSpan is its name, span the whole call. I_Restricted: what it holds was read as items. The
+//    resolver works out what such a call makes (expand.h). include!("a.rs") is Side without a type.
 //  - Types: a::b<C, Item = D> is Qualified (Named for Item = D); ::a is Qualified over the Prim "::"; <T as Tr>::X is
 //    Qualified over Index(T, Tr); Fn(A) -> B is Fn<(A), Output = B>; dyn A + B and impl A + B are Intersections with
 //    that name; ?Sized is Nullable; [T; N] is an Array with the length as name, [T] one without; &mut T a Ref named
@@ -403,9 +405,9 @@ void Parser::ItemMacro(const Attrs& a, In in) {
   if (NameAt(i_) && Opens(Kind(i_ + 1))) i_++;  // name! ident { }
   if (Opens(Kind(i_))) {
     const bool brace = Is(T_LBrace);
-    const uint32_t z = Behind(i_);
+    const uint32_t z = Behind(i_), call = in == In::Trait || in == In::Block ? kNone : Called(start, bang, z);
     if (in == In::Mod && Text(toks_[bang - 1]) == "include" && Is(T_LParen) && IsAt(i_ + 1, T_String) && Close(i_) <= i_ + 3) Include(a, start, i_ + 1);
-    else if (!CfgIf(bang, in, true) && !Statics(bang, in) && brace) Wrapped(in);
+    else if (!CfgIf(bang, in, true) && !Statics(bang, in) && brace && Wrapped(in) && call != kNone) u_.imports[call].flags |= I_Restricted;
     i_ = z;
     if (!brace && !Accept(T_Semi) && i_ < limit_) Error();
   } else {
@@ -417,6 +419,25 @@ void Parser::ItemMacro(const Attrs& a, In in) {
     E(c).a = e, E(c).op = kMacro;
     EndExpr(c);
   }
+}
+
+// The call of a macro where items stand: what it makes is worked out when somebody asks (expand.h).
+uint32_t Parser::Called(uint32_t start, uint32_t bang, uint32_t end) {
+  const std::string_view n = Text(toks_[bang - 1]);
+  if (local_ || n == "include" || n == "cfg_if" || n == "cfg_select" || n.ends_with("thread_local") || n == "lazy_static" || n == "compile_error" || n == "global_asm") return kNone;
+  const uint32_t keep = i_, limit = limit_, id = (uint32_t)u_.imports.size();
+  const bool bodies = bodies_;
+  for (i_ = bang; i_ && toks_[i_ - 1].pos >= start;) i_--;
+  bodies_ = false, limit_ = bang;
+  Import m;
+  m.type = ParsePath(true);
+  bodies_ = bodies, limit_ = limit, i_ = keep;
+  if (!m.type) return kNone;
+  m.kind = ImportKind::Side;
+  m.moduleSpan = SpanOf(toks_[bang - 1]);
+  m.span = {start, toks_[end - 1].end() - start};
+  AddImport({}, {}, m);
+  return id;
 }
 
 // cfg_if! { if #[cfg(a)] { .. } else { .. } } and cfg_select! { a => { .. } _ => { .. } }: as what they hold.
@@ -502,14 +523,14 @@ void Parser::Include(const Attrs& a, uint32_t start, uint32_t tok) {
 }
 
 // cfg_net! { mod a; }, pin_project! { struct S { .. } }: when all of it are items, they are taken for what comes out.
-void Parser::Wrapped(In in) {
+bool Parser::Wrapped(In in) {
   const uint32_t open = i_, close = Close(open);
-  if (close <= open + 1) return;
+  if (close <= open + 1) return false;
   const Sizes was = Now();
   const Tri region = region_;
   const DeclId parent = parent_;
   Deeper deeper(depth_, 3);
-  if (depth_ > kDeep) return;
+  if (depth_ > kDeep) return false;
   i_ = open + 1;
   Attrs a;
   const uint32_t limit = limit_;
@@ -518,7 +539,7 @@ void Parser::Wrapped(In in) {
   const bool ok = ItemAhead() || (NameAt(i_) && (IsAt(i_ + 1, T_Bang) || IsAt(i_ + 1, T_ColonColon))) || Kw(K_pub);
   limit_ = limit;
   Back(was);
-  if (!ok) return;
+  if (!ok) return false;
   // Whether it is so is decided without the bodies: both modes must have the same declarations.
   const bool bodies = bodies_;
   auto read = [&] {
@@ -529,15 +550,16 @@ void Parser::Wrapped(In in) {
   bodies_ = false;
   read();
   bodies_ = bodies;
-  if (cancelled_) return;
-  if (u_.errors != was.errors) return Back(was);
-  if (!bodies) return;
+  if (cancelled_) return false;
+  if (u_.errors != was.errors) return Back(was), false;
+  if (!bodies) return true;
   Back(was);
   read();
   u_.errors = was.errors, lastError_ = was.last;
 #ifdef GL_RUST_STATS
   g_nerr = std::min(g_nerr, was.errors);
 #endif
+  return true;
 }
 
 // ---- use

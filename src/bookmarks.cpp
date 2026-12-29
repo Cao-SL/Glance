@@ -277,6 +277,7 @@ std::vector<wstring> LineTexts(const std::vector<Mark>& marks) {
         if (ReadAll(m.path, data, 8u << 20)) {
           TextFormat f = DetectFormat(data.data(), data.size(), false);
           string u = ToUtf8(data.data(), data.size(), f);
+          LoneCrToLf(u);  // (the bookmark's line is the editor's)
           size_t a = 0;
           while (a <= u.size()) {
             size_t e = u.find('\n', a);

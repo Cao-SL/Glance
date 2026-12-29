@@ -9,9 +9,17 @@ static bool OneOf(sv n, std::initializer_list<sv> l) { return std::find(l.begin(
 
 // ---------------------------------------------------------------- impls
 // The impls of a trait (its name's hash; 0: of none) for types with this head, the likely places first.
-void Check::ImplsFor(uint32_t trait, uint32_t head, const Item& def, T self, const std::function<bool(const Item&)>& each, const Bound* b) {
+void Check::ImplsFor(uint32_t trait, uint32_t head, const Item& def, T self, const std::function<bool(const Item&)>& each0, const Bound* b) {
   std::vector<FileId> done;
   bool own = false;
+  std::vector<Item> seen;  // (what macros make can be come to in two ways)
+  const std::function<bool(const Item&)> each = [&](const Item& i) {
+    if (IsMade(i.f)) {
+      if (std::find(seen.begin(), seen.end(), i) != seen.end()) return true;
+      seen.push_back(i);
+    }
+    return each0(i);
+  };
   auto file = [&](FileId f) {
     if (f == kNone || std::find(done.begin(), done.end(), f) != done.end()) return true;
     done.push_back(f);
@@ -22,8 +30,14 @@ void Check::ImplsFor(uint32_t trait, uint32_t head, const Item& def, T self, con
       auto u = std::lower_bound(in->uses.begin(), in->uses.end(), std::make_pair(h, 0u));
       return u != in->uses.end() && u->first == h;
     };
+    auto byPath = [&](DeclId d) {  // impl Trait for atomic::AtomicUsize: it may be an alias as well
+      const TypeId t = in->u->decls[d].type;
+      return own && t && in->u->types[t].kind == TypeKind::Qualified;
+    };
     for (auto& i : in->impls)
-      if (i.trait == trait && (i.head == head || (trait && (i.head == H_Any || i.head == H_Other || head == H_Other || (head != H_Blanket && imported(i.head))))) && !each({Item::Decl, f, i.d})) return false;
+      if (i.trait == trait && (i.head == head || (trait && (i.head == H_Any || i.head == H_Other || head == H_Other || (head != H_Blanket && (imported(i.head) || byPath(i.d)))))) && !each({Item::Decl, f, i.d})) return false;
+    // (of a library: its CrateIndex knows them, but for calls of macros of other crates)
+    if (!in->calls.empty() && ((self && self->k == TK::Adt && self->def.f == f) || (def && def.f == f) || PathUnder(PathOf(f), ws.Root()))) return MadeImpls(f, trait, head, each);
     return true;
   };
   const bool adt = self && self->k == TK::Adt;
@@ -110,6 +124,22 @@ void Check::ImplsFor(uint32_t trait, uint32_t head, const Item& def, T self, con
         if (!file(i.f)) return;
       }
     }
+    // the files that call a macro of the workspace which says impl Trait for $t
+    if (ownTrait || ownSelf) {
+      std::vector<string> names;
+      const Items* from = trait ? a : named;
+      const uint32_t hash = trait ? trait : head;
+      if (from && hash > H_Blanket)
+        for (auto& i : *from) {
+          const Info* in = File(i.f);
+          if (!in || in->macros.empty() || Stop() || names.size() > 60) continue;
+          for (DeclId d : in->macros)
+            if (const auto m = DefOf({Item::Decl, i.f, d}); m && m->gives & MacroDef::Impl && m->Has(hash) && std::find(names.begin(), names.end(), m->name) == names.end()) names.push_back(m->name);
+        }
+      for (auto& m : names)
+        for (auto& i : mentioning(m))
+          if (n++ > 3000 || Stop() || !file(i.f)) return;
+    }
   }
   if (std)
     for (const char* n : {"core", "alloc", "std"})
@@ -129,13 +159,24 @@ void Check::ImplsFor(uint32_t trait, uint32_t head, const Item& def, T self, con
       auto k = std::lower_bound(x->impls.begin(), x->impls.end(), std::make_pair(trait, h), [](auto& i, auto& v) { return std::make_pair(i.trait, i.head) < v; });
       for (; k != x->impls.end() && k->trait == trait && k->head == h; ++k) {
         const FileId f = ws.FileAt(x->files[k->file].path);
-        if (f == kNone || std::find(done.begin(), done.end(), f) != done.end()) continue;
-        if (f == body_) {
+        if (f == kNone || (k->call == kNone && std::find(done.begin(), done.end(), f) != done.end())) continue;
+        if (f == body_ && k->call == kNone) {
           if (!file(f)) return false;
           continue;
         }
         const Info* in = File(f);
-        if (!in || k->d >= in->u->decls.size() || !IsImpl(in->u->decls[k->d])) continue;
+        if (!in) continue;
+        if (k->call != kNone) {  // a macro makes it
+          for (uint32_t c : in->calls) {
+            if (in->u->imports[c].span.pos != k->call) continue;
+            const FileId v = Made(f, c);
+            const Info* o = v == kNone ? nullptr : File(v);
+            for (size_t j = 0; o && j < o->impls.size(); j++)
+              if (o->impls[j].trait == trait && o->impls[j].head == h && !each({Item::Decl, v, o->impls[j].d})) return false;
+          }
+          continue;
+        }
+        if (k->d >= in->u->decls.size() || !IsImpl(in->u->decls[k->d])) continue;
         if (!each({Item::Decl, f, k->d})) return false;
       }
       return true;
@@ -190,6 +231,7 @@ bool Check::FitImpl(const Item& impl, T self, const Bound* b, Subst& sub, Tri& s
   if (b)
     for (auto& [n, t] : b->assoc) {
       const Item m = Child(impl, n, N_Type);
+      if (m) Also(m, impl, sub);
       if (m && !Unify(Apply(TypeOfItem(m, nullptr), sub), t)) return false;
     }
   return true;
@@ -299,9 +341,66 @@ Tri Check::HasDerive(const Item& adt, const Item& trait) {
   const sv name = NameOf(trait);
   for (uint32_t k = 0; k < x.bases.count; k++) {
     const Type& t = in->u->types[in->u->lists[x.bases.first + k]];
-    if ((t.kind == TypeKind::Name || t.kind == TypeKind::Qualified) && in->S(t.name) == name) return Tri::Yes;
+    if ((t.kind != TypeKind::Name && t.kind != TypeKind::Qualified) || in->S(t.name) != name) continue;
+    auto c = project->Get(CrateOf(trait.f));
+    if (c && c->std) return Tri::Yes;
+    // Whose derive is it? serde::Serialize is the trait and the macro: the same path leads to both.
+    const Path p = PathOfType(*in->u, in->u->lists[x.bases.first + k]);
+    const Item scope{Item::Decl, adt.f, x.parent};
+    auto known = [&](uint8_t ns) {
+      Found f;
+      Item r;
+      if (Resolve(p, scope, ns, t.span.pos, f))
+        for (auto& i : f.items)
+          if (!r && i.k == Item::Decl && i.d != kNone) r = i;
+      return r;
+    };
+    const Item macro = known(N_Macro);
+    auto from = macro ? project->Get(CrateOf(macro.f)) : nullptr;
+    if (from && from->std) continue;  // derive(Hash), and a trait Hash of somebody else
+    if (from && c && from->name.starts_with(c->name)) return Tri::Yes;  // serde_derive
+    if (const Item same = known(N_Type); Is(same, DeclKind::Interface)) {
+      if (same == trait) return Tri::Yes;
+      continue;
+    }
+    if (!macro && OneOf(name, {"Clone", "Copy", "Debug", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"})) continue;
+    return Tri::Maybe;
   }
   return Tri::No;
+}
+
+// derive(Clone) on S<T> is impl<T: Clone> Clone for S<T>.
+Tri Check::Derived(T t, const Bound& b, int depth) {
+  Tri r = HasDerive(t->def, b.trait);
+  if (r == Tri::No || t->args.empty()) return r;
+  auto c = project->Get(CrateOf(b.trait.f));
+  if (!c || !c->std) return r;
+  for (T a : t->args) {
+    a = Shallow(a);
+    if (!a || a->k == TK::Var || a->k == TK::Const) continue;
+    Bound q;
+    q.trait = b.trait;
+    if (!b.args.empty()) q.args.push_back(a);
+    r = std::min(r, Implements(a, q, nullptr, depth + 1));
+    if (r == Tri::No) break;
+  }
+  return r;
+}
+
+Item Check::Operator(const char* trait, sv method, T self, T rhs, sv instead) {
+  const Item tr = Known(trait);
+  const Item m = tr ? Child(tr, method, N_Value) : Item();
+  self = Shallow(self);
+  if (!m || !self || self->k == TK::Var) return m && self && self->lit ? m : Item();
+  Subst s;
+  if (rhs) {
+    std::vector<DeclId> ps;
+    if (TypeChildren(tr, ps)) s.v.push_back({{Item::Decl, tr.f, ps[0]}, rhs});
+  }
+  const Item r = InImpl(m, self, &s);
+  if (r != m || instead.empty()) return r;
+  const Item o = Child(tr, instead, N_Value), q = o ? InImpl(o, self, &s) : Item();  // != where only eq is written
+  return q && q != o ? q : m;
 }
 
 // The iterators core makes with macros: what they give.
@@ -398,11 +497,12 @@ Tri Check::Implements(T t, const Bound& b0, ImplFit* fit, int depth) {
     }
   }
   if (std && name == "FnPtr") return t->k == TK::Fn ? Tri::Yes : Tri::No;
-  if (t->k == TK::Adt && HasDerive(t->def, b.trait) == Tri::Yes)
-    if (b.args.empty() || !b.args[0] || Open(b.args[0]) || Trial([&] { return Unify(b.args[0], t); }, true)) return Tri::Yes;  // (or an impl for another type)
+  if (t->k == TK::Adt)
+    if (const Tri d = Derived(t, b, depth); d != Tri::No)
+      if (b.args.empty() || !b.args[0] || Open(b.args[0]) || Trial([&] { return Unify(b.args[0], t); }, true)) return d;  // (or an impl for another type)
   auto builtIn = [&] {  // what core does with macros
     if (std && t->k == TK::Prim) {
-      if (OneOf(name, {"PartialEq", "PartialOrd", "Eq", "Ord", "Debug", "Display", "Hash", "Default", "ToString"}) && !(name == "Default" && t->n == P_str)) {
+      if (OneOf(name, {"PartialEq", "PartialOrd", "Eq", "Ord", "Debug", "Display", "Hash", "Default", "ToString"}) && !(name == "Default" && t->n == P_str) && !(t->n >= P_f16 && OneOf(name, {"Eq", "Ord", "Hash"}))) {
         if (!b.args.empty() && t->n != P_str) Trial([&] { return Unify(b.args[0], t); }, true);  // (str is also compared with other strings)
         if (name != "ToString") return true;
       }
@@ -460,10 +560,8 @@ Tri Check::Implements(T t, const Bound& b0, ImplFit* fit, int depth) {
         if (n == "Item") Unify(o, Assoc(t, b.trait, "Item"));
       return Tri::Yes;
     }
-  if (std && name == "ExactSizeIterator" && t->k == TK::Adt && NameOf(t->def).starts_with("Range")) return Tri::Maybe;  // (of ranges: by a macro)
-  // (what macros make for the simple types is not seen)
   if (std && OneOf(name, {"Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Deref", "DerefMut", "Future", "Error"})) return Tri::No;
-  if ((t->k == TK::Prim || t->k == TK::Tuple || t->k == TK::Array || t->k == TK::Ref || t->k == TK::Fn || t->k == TK::FnDef)) return Tri::Maybe;
+  if (t->k == TK::Fn || t->k == TK::FnDef) return Tri::Maybe;
   return Tri::No;
 }
 
@@ -520,6 +618,7 @@ T Check::Projected(T t, int) {
       const Info& in = *File(m.f);
       const Decl& d = in.u->decls[m.d];
       if (!d.type) return t;
+      Also(m, fit.impl, fit.sub);
       return done(Apply(Lower(m.f, d.type, m), fit.sub));
     }
     if (const Item m = Child(t->def, t->s, N_Type)) {
@@ -535,7 +634,7 @@ T Check::Projected(T t, int) {
   if (tn == "Iterator" && t->s == "Item" && s->k == TK::Adt) {
     const int k = MacroIterator(NameOf(s->def));
     if (k == 1 && !s->args.empty()) return done(MakeRef(s->args[0], NameOf(s->def) == "IterMut"));
-    const bool slice = k == 2 && s->args.size() > 1 && Shallow(s->args[0]) && PathName(PathParent(ws.PathOf(s->def.f))) == L"slice";
+    const bool slice = k == 2 && s->args.size() > 1 && Shallow(s->args[0]) && PathName(PathParent(PathOf(s->def.f))) == L"slice";
     if (slice) {
       Ty x{TK::Slice};
       x.a = s->args[0];
@@ -651,7 +750,7 @@ void Check::InScope(const Item& scope, sv method, Items& out) {
         };
         const Item m{Item::Decl, scope.f, d};
         if (mod) {
-          Everything(m, m, each);
+          Everything(m, m, each, 0, MacroDef::Trait);
         } else {
           const auto [b, e] = in->Kids(d);
           for (auto k = b; k != e; ++k)
@@ -695,10 +794,7 @@ void Check::InScope(const Item& scope, sv method, Items& out) {
     if (method.empty() || method == p.method) put(Known(p.trait));
 }
 
-namespace {
-enum SelfKind : uint8_t { S_None, S_Value, S_Ref, S_Mut, S_Other };
-}
-static SelfKind KindOfSelf(const Info& in, DeclId d) {
+SelfKind KindOfSelf(const Info& in, DeclId d) {
   const Decl& x = in.u->decls[d];
   if (x.flags & F_SelfRef) return S_Ref;
   if (x.flags & F_SelfMut) return S_Mut;
@@ -939,7 +1035,7 @@ void Check::AssocItem(T self, sv name, uint8_t ns, const Item& scope, Found& out
     Tri sure = Tri::Yes;
     if (!Trial([&] { return FitImpl(i, self, nullptr, s, sure, 1); })) return !Stop();
     sure = std::min(sure, On(i));
-    if (sure > best) out.items.clear(), best = sure, first = i;
+    if (sure > best) out.items.clear(), best = sure, first = IsMade(m.f) ? Item{Item::Decl, m.f, D(m).parent} : i;
     if (sure == best) out.items.push_back(m);
     return !Stop() && !(best == Tri::Yes && !Open(self));
   });

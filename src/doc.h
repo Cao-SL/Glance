@@ -55,6 +55,7 @@ struct Doc {
   std::shared_ptr<hexview::Edits> hexEdits;  // Hex: the bytes typed over, not saved yet, and their undo (hexview.cpp)
   std::weak_ptr<Doc> source;  // Preview: the markdown document
   wstring diffPath;           // Diff: file path
+  wstring diffFrom;           // a git change that renamed the file: its old path, which the left side is read from
   bool diffStaged = false;
   bool diffReview = false;    // Diff: changes since the review checkpoint (not a git diff)
   // Diff shown side by side (DiffView) instead of as unified text: both versions as UTF-8
@@ -77,6 +78,9 @@ struct Doc {
   // each reading is numbered when it starts; only one newer than what the texts came from replaces them (a
   // replacement right here — opening the comparison again, a reload of a local side — counts as the newest)
   uint64_t diffReadSeq = 0, diffShownSeq = 0;
+  // the version (0 old, 1 new) definitions / references were last asked about in: their places in this file are
+  // places in that text (DiffView::GoToLoc)
+  int diffDefSide = 1, diffRefSide = 1;
   // a side is another document's unsaved buffer: reloaded shortly after that document changes
   std::weak_ptr<Doc> diffSource;
   uint64_t diffSourceStamp = 0;
@@ -88,6 +92,7 @@ struct Doc {
   uint64_t version = 0, symsVersion = UINT64_MAX;
   int64_t symsLen = -1;
   const Lang* symsLang = nullptr;
+  const Lang* semLang = nullptr;  // the language its identifiers are coloured for
   std::shared_ptr<sym::DocSymbols> syms;
   // the outline's tree of the text at outlineVersion (outline.h): shared by the outline view and the breadcrumbs
   std::shared_ptr<const OutlineTree> outline;
@@ -101,6 +106,7 @@ struct Doc {
   // change markers: the file's text in the git index (UTF-8); gitBaseState 0 unknown, 1 loading, 2 ready, 3 none
   string gitBase;
   int gitBaseState = 0;
+  bool gitBaseAgain = false;  // the repository changed while it was being read: read once more
   // full-file blame margin (git.toggleBlame); null until first switched on
   std::shared_ptr<blame::State> blame;
   // problems from the tasks' output shown in the text (editor.cpp, diag::); null until some were applied

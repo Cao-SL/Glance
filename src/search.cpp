@@ -11,6 +11,7 @@
 #include "editor.h"
 #include "files.h"
 #include "localhistory.h"
+#include "rename.h"
 #include "settings.h"
 #include "textio.h"
 #include "chrome.h"
@@ -24,6 +25,25 @@ SearchView::SearchView() = default;
 SearchView::~SearchView() {
   if (cancel_) *cancel_ = true;
   if (replaceCancel_) *replaceCancel_ = true;
+}
+
+bool SearchView::Replacing() const { return replacing_ || (rename_ && rename_->Writing()); }
+
+renaming::View* SearchView::RenamePreview(bool make) {
+  if (!rename_ && make) {
+    rename_ = std::make_unique<renaming::View>();
+    rename_->Create(hwnd);
+    rename_->Move(0, 0, wpx_, hpx_);
+    SetWindowPos(rename_->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  }
+  return rename_.get();
+}
+
+void SearchView::CloseRename() {
+  if (!rename_ || rename_->Writing()) return;
+  rename_->Closing();
+  rename_.reset();
+  Invalidate();
 }
 
 bool SearchView::CreateView(HWND parent) {
@@ -112,9 +132,15 @@ void SearchView::Layout() {
   exclude_->Move(Px(kBoxX + 6), Px(129 + off), Px(W() - kBoxX - 6 - 16), Px(22));
 }
 
-void SearchView::Resized() { Layout(); }
+void SearchView::Resized() {
+  Layout();
+  if (rename_) rename_->Move(0, 0, wpx_, hpx_);
+}
 
 void SearchView::FocusInput(const wstring& seed) {
+  if (rename_ && !rename_->HasFocus() && seed.empty()) return rename_->Focus();  // (again, or with a word: a search)
+  CloseRename();
+  if (rename_) return rename_->Focus();  // (it is writing)
   if (!seed.empty() && seed.find(L'\n') == wstring::npos) query_->SetText(seed);
   query_->Focus();
   query_->SelectAll();
@@ -153,6 +179,7 @@ void SearchView::TabFrom(TextInput* in, bool back) {
 
 void SearchView::SearchWord(const wstring& word) {
   if (word.empty()) return;
+  CloseRename();
   query_->SetText(word);
   opts_.matchCase = true;
   opts_.word = true;
@@ -163,6 +190,7 @@ void SearchView::SearchWord(const wstring& word) {
 }
 
 void SearchView::Clear() {
+  CloseRename();
   if (cancel_) *cancel_ = true;
   // another folder (or a new search): a running replace stops after its current file and must not report into this
   // list; it still resets replacing_ when it reports back
@@ -607,6 +635,7 @@ class SearchRun {
     if (!filter_.MayMatch(raw) || Stopped()) return false;
     wstring text = DecodeText(raw, DetectFormat(raw.data(), raw.size(), false));
     if (raw.capacity() > FileGate::kFree) string().swap(raw);
+    LoneCrToLf(text);  // (lines as the editor counts them)
     if (!re && job.opts.matchCase && text.find(needle_) == wstring::npos) return false;
     const bool lower = !re && !job.opts.matchCase;
     wstring lowered;
@@ -734,6 +763,9 @@ struct ReplTarget {
   wstring path;
   std::vector<SearchView::Match> matches;  // all matches of the file (positions of the kept ones are updated)
   std::vector<char> pick;                  // 1 = replace this one
+  // the places are given (filereplace::Write): what each becomes, and whether the text is the one they are from
+  const std::vector<wstring>* with = nullptr;
+  const std::function<bool(const string&)>* same = nullptr;
   wstring skip;                            // set on the UI thread: not touched, with this reason
 };
 struct ReplaceJob {
@@ -750,17 +782,28 @@ struct ReplaceOut {
   std::vector<SearchView::Match> remaining;
 };
 
-// Lines of a text: start offsets; a line ends before '\n' (and before a '\r' preceding it), as in the search.
+// Lines of a text: start offsets; a line ends before '\n' (and before a '\r' preceding it) and before a lone '\r', as in
+// the search and in the editor.
 std::vector<size_t> LineStarts(const wstring& t) {
   std::vector<size_t> s{0};
   for (size_t i = 0; i < t.size(); i++)
-    if (t[i] == L'\n') s.push_back(i + 1);
+    if (t[i] == L'\n' || (t[i] == L'\r' && (i + 1 == t.size() || t[i + 1] != L'\n'))) s.push_back(i + 1);
   return s;
 }
 std::wstring_view LineAt(const wstring& t, const std::vector<size_t>& starts, size_t idx) {
   size_t b = starts[idx], e = idx + 1 < starts.size() ? starts[idx + 1] - 1 : t.size();
   if (e > b && t[e - 1] == L'\r') e--;
   return std::wstring_view(t.data() + b, e - b);
+}
+
+// The first character of s the encoding has no code for ("" when it has them all).
+wstring NotInEncoding(const wstring& s, const TextFormat& f) {
+  for (size_t i = 0, n; i < s.size(); i += n) {
+    n = i + 1 < s.size() && IS_SURROGATE_PAIR(s[i], s[i + 1]) ? 2 : 1;
+    wstring ch = s.substr(i, n);
+    if (DecodeText(FromUtf8(Narrow(ch), f), f) != ch) return ch;
+  }
+  return {};
 }
 
 ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
@@ -796,11 +839,16 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
     out.error = L"文件编码 (" + EncName(f) + L") 无法无损转换，未修改";
     return out;
   }
+  if (rf.same && !(*rf.same)(Narrow(text))) {
+    out.error = L"文件已更改，未修改";
+    return out;
+  }
   // (raw is kept: local history records it right before the file is rewritten)
   std::vector<size_t> starts = LineStarts(text);
   // The file's line ending, for line breaks inside the replacement text.
   size_t firstNl = text.find(L'\n');
   bool crlf = firstNl != wstring::npos && firstNl > 0 && text[firstNl - 1] == L'\r';
+  bool cr = firstNl == wstring::npos && text.find(L'\r') != wstring::npos;  // (only lone ones)
 
   struct Hit {
     size_t col, len;
@@ -829,6 +877,10 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
     if (m.line < 1 || m.line > (int)starts.size()) return nullptr;
     std::wstring_view l = LineAt(text, starts, m.line - 1);
     if ((size_t)m.col + m.len > l.size() || l.substr(m.col, m.len) != m.text) return nullptr;
+    if (rf.with) {
+      static const Hit kGiven{};
+      return &kGiven;
+    }
     for (const Hit& h : hitsOf(m.line))
       if (h.col == (size_t)m.col && h.len == (size_t)m.len) return &h;
     return nullptr;
@@ -852,7 +904,7 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
       out.stale++;
       continue;
     }
-    wstring with = ExpandReplacement(job.repl, job.opts.regex, m.text, h->groups);
+    wstring with = rf.with ? (*rf.with)[i] : ExpandReplacement(job.repl, job.opts.regex, m.text, h->groups);
     if (crlf && with.find(L'\n') != wstring::npos) {
       wstring w;
       for (size_t k = 0; k < with.size(); k++) {
@@ -860,8 +912,12 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
         w += with[k];
       }
       with.swap(w);
-    }
+    } else if (cr) std::replace(with.begin(), with.end(), L'\n', L'\r');
     edits.push_back({at, (size_t)m.len, std::move(with)});
+  }
+  if (rf.with && out.stale) {
+    out.error = L"文件已更改，未修改";
+    return out;
   }
   std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.at < b.at; });
   for (size_t i = 1; i < edits.size(); i++)
@@ -883,7 +939,9 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
     result.append(text, pos, wstring::npos);
     string bytes = FromUtf8(Narrow(result), f);
     if (DecodeText(bytes, f) != result) {
-      out.error = L"替换文本中有无法用 " + EncName(f) + L" 表示的字符，未修改";
+      wstring ch;
+      for (size_t i = 0; i < edits.size() && ch.empty(); i++) ch = NotInEncoding(edits[i].with, f);
+      out.error = L"文件编码 " + EncName(f) + (ch.empty() ? L" 无法表示替换后的内容" : L" 无法表示字符“" + ch + L"”");
       return out;
     }
     if (FileTime(rf.path) != mtime) {
@@ -919,6 +977,23 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
   return out;
 }
 }  // namespace
+
+filereplace::Result filereplace::Write(const wstring& path, const std::vector<Edit>& edits,
+                                       const std::function<bool(const string&)>& same) {
+  ReplTarget t;
+  std::vector<wstring> with;
+  t.path = path;
+  for (const Edit& e : edits) {
+    SearchView::Match m;
+    m.line = e.line, m.col = e.col, m.len = e.len, m.text = e.text;
+    t.matches.push_back(std::move(m));
+    with.push_back(e.with);
+  }
+  t.pick.assign(edits.size(), 1);
+  t.with = &with, t.same = &same;
+  ReplaceOut o = ReplaceInFile(ReplaceJob(), t);
+  return {std::move(o.error), o.replaced};
+}
 
 wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confirm) {
   if (replacing_) return L"正在替换";
@@ -1037,7 +1112,16 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
     wstring st = replaced ? Format(L"已在 %d 个文件中替换 %d 处。", filesChanged, replaced) : wstring(L"未替换任何内容。");
     if (cancelled) st = L"替换已停止。" + st;
     if (stale) st += Format(L" %d 处因文件已更改而跳过。", stale);
-    if (!failed.empty()) st += Format(L" %d 个文件未修改。", (int)failed.size());
+    // why, on one line (the status bar and the line above the results have no more): the first files; all in the tip
+    wstring why, whyAll;
+    if (!failed.empty()) {
+      why = failed.size() == 1 ? L"1 个文件未修改: " : Format(L"%d 个文件未修改: ", (int)failed.size());
+      for (size_t i = 0; i < failed.size() && i < 3; i++) why += (i ? L"；" : L"") + failed[i];
+      why += failed.size() > 3 ? L"；…" : L"。";
+      for (size_t i = 0; i < failed.size() && i < 20; i++) whyAll += L"\n" + failed[i];
+      if (failed.size() > 20) whyAll += Format(L"\n... 以及另外 %d 个", (int)(failed.size() - 20));
+      st += L" " + why;
+    }
     if (same) {
       std::erase_if(results_, [](const FileResult& f) { return f.matches.empty(); });
       totalMatches_ = 0;
@@ -1047,13 +1131,11 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
       float maxS = std::max(0.f, rows_.size() * RowH() - (H() - ListTop()));
       scroll_ = std::clamp(scroll_, 0.f, maxS);
       status_ = st;
+      statusTip_ = st.substr(0, st.size() - why.size()) + (failed.empty() ? L"" : L"以下文件未修改:" + whyAll);
       statusBad_ = cancelled || stale || !failed.empty();
     }
     if (!failed.empty()) {
-      wstring msg = Format(L"替换时有 %d 个文件未修改:", (int)failed.size());
-      for (size_t i = 0; i < failed.size() && i < 8; i++) msg += L"\n" + failed[i];
-      if (failed.size() > 8) msg += Format(L"\n... 以及另外 %d 个", (int)(failed.size() - 8));
-      g_wb->Notify(msg, 2);
+      g_wb->Notify(replaced ? st : why, 2);
     } else if (stale) {
       g_wb->Notify(Format(L"%d 处匹配项在搜索后已在磁盘上更改，已跳过。请重新搜索。", stale), 1);
     } else if (cancelled) {
@@ -1062,10 +1144,10 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
     Invalidate();
     if (pendingSearch_) {  // a search was requested meanwhile; keep showing what the replace did
       pendingSearch_ = false;
-      wstring keep = status_;
+      wstring keep = status_, tip = statusTip_;
       bool bad = statusBad_;
       Start();
-      if (same) status_ = keep, statusBad_ = bad;
+      if (same) status_ = keep, statusTip_ = tip, statusBad_ = bad;
     }
   };
   if (job.files.size() <= 1) {
@@ -1153,6 +1235,10 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
       if (IEq(PathRel(results_[i].path, g_wb->root), r)) return i;
     return -1;
   };
+  if (op == L"rename") {  // rename <op> [arg]: the preview of a rename (rename.cpp)
+    const size_t sp = arg.find(L' ');
+    return renaming::Remote(arg.substr(0, sp), sp == wstring::npos ? L"" : Trim(arg.substr(sp + 1)));
+  }
   if (op == L"query") {
     query_->SetText(arg);
     KillTimer(hwnd, TIMER_DEBOUNCE);
@@ -1236,6 +1322,11 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
       }
     }
     return s;
+  }
+  if (op == L"openrow") {  // openrow <row>: opens that match, as a click does
+    int r = _wtoi(arg.c_str());
+    if (r < 0 || r >= (int)rows_.size() || rows_[r].match < 0) return L"error: no such match";
+    return Open(r, true), L"ok";
   }
   if (op == L"digest") {  // everything in the list as one number (state shows only the first lines)
     uint64_t h = 14695981039346656037ull;
@@ -1529,13 +1620,15 @@ void SearchView::MouseMove(float x, float y, unsigned) {
     return;
   }
   int h = HitRow(y), tg = HitToggle(x, y), a = HitAction(x, y);
-  bool bad, sum = y >= SummaryTop() && y < SummaryTop() + 18 && x >= 20;
+  bool bad, two = !status_.empty() && !results_.empty();  // the outcome of a replace on a line of its own
+  bool sum = y >= SummaryTop() && y < SummaryTop() + (two ? 36 : 18) && x >= 20;
+  const bool onStatus = sum && !status_.empty() && (two ? y >= SummaryTop() + 18 : results_.empty() && !searching_ && !replacing_);
   int old = hover_;
   hover_ = h;  // the row actions shown depend on the hovered row
   int ra = h >= 0 ? HitRowAct(x, y) : -1;
   hover_ = old;
-  if (h != hover_ || tg != hoverToggle_ || a != hoverAction_ || ra != hoverRowAct_ || sum != hoverSum_) {
-    hover_ = h, hoverToggle_ = tg, hoverAction_ = a, hoverRowAct_ = ra, hoverSum_ = sum;
+  if (h != hover_ || tg != hoverToggle_ || a != hoverAction_ || ra != hoverRowAct_ || (sum ? onStatus ? 2 : 1 : 0) != hoverSum_) {
+    hover_ = h, hoverToggle_ = tg, hoverAction_ = a, hoverRowAct_ = ra, hoverSum_ = sum ? onStatus ? 2 : 1 : 0;
     Invalidate();
     static const wchar_t* tt[6] = {L"区分大小写 (Alt+C)", L"全字匹配 (Alt+W)", L"使用正则表达式 (Alt+R)",
                                    L"切换包含/排除的文件", L"切换替换", L"全部替换 (Ctrl+Alt+Enter)"};
@@ -1545,16 +1638,16 @@ void SearchView::MouseMove(float x, float y, unsigned) {
     else if (ra == ACT_REPLACE) ShowTip(hwnd, rows_[h].match < 0 ? L"全部替换 (此文件)" : L"替换");
     else if (ra == ACT_DISMISS) ShowTip(hwnd, L"移除 (Delete)");
     else if (h >= 0 && rows_[h].match < 0) ShowTip(hwnd, results_[rows_[h].file].path);
-    else if (wstring s = sum ? Summary(&bad) : wstring();
+    else if (wstring s = onStatus ? status_ : sum ? Summary(&bad) : wstring();
              !s.empty() && gfx::TextWidth(s, gfx::Fmt(gfx::Role::UISmall)) > W() - 30)
-      ShowTip(hwnd, s);  // cut off in a narrow side bar
+      ShowTip(hwnd, onStatus && !statusTip_.empty() ? statusTip_ : s);  // cut off in a narrow side bar
     else HideTip();
   }
 }
 
 void SearchView::MouseLeave() {
   hover_ = hoverToggle_ = hoverAction_ = hoverRowAct_ = -1;
-  hoverSum_ = false;
+  hoverSum_ = 0;
   HideTip();
   Invalidate();
 }

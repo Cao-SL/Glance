@@ -26,6 +26,7 @@
 #include "format.h"
 #include "fswatch.h"
 #include "hexview.h"
+#include "hovertip.h"
 #include "csvview.h"
 #include "hugedoc.h"
 #include "hugeview.h"
@@ -50,6 +51,8 @@
 #include "review.h"
 #include "reviewview.h"
 #include "outline.h"
+#include "refsview.h"
+#include "rename.h"
 #include "scm.h"
 #include "submodule.h"
 #include "search.h"
@@ -227,6 +230,8 @@ void Workbench::CreateChildren() {
   outline->CreateView(hwnd);
   folderCmp = new FolderCompareView();
   folderCmp->CreateView(hwnd);
+  refs = new RefsView();
+  refs->CreateView(hwnd);
   review::onChanged = [this] { OnReviewChanged(); };
 
   sideSash_ = std::make_unique<Sash>();
@@ -310,12 +315,12 @@ void Workbench::CreateChildren() {
     explorer->Invalidate();
     UpdateStatus();
     // index may have changed (commit, stage, checkout): refresh editor change markers
+    gitKnown_ = true;
     if (!groups_.empty())
       for (auto& d : docs_)
-        if (d->kind == DocKind::Text && !d->path.empty() && d->gitBaseState != 1) groups_[0]->RefreshGitBase(d.get());
+        if (d->kind == DocKind::Text && !d->path.empty()) groups_[0]->RefreshGitBase(d.get());
     blame::RepoChanged();  // a commit or checkout moves HEAD: blame margins are recomputed
     RefreshCompares(nullptr);
-    gitKnown_ = true;
     SeedReview();
     SetTimer(hwnd, TIMER_REVIEW, 3500, nullptr);
   };
@@ -357,8 +362,8 @@ void Workbench::Layout() {
 
   sidebarW = std::clamp(sidebarW, 170.f, std::max(200.f, W * 0.6f));
   float sx = kActW, sw = sidebarOn_ ? sidebarW : 0;
-  Pane* views[6] = {explorer, search, scm, reviewView, outline, folderCmp};
-  for (int i = 0; i < 6; i++) {
+  Pane* views[7] = {explorer, search, scm, reviewView, outline, folderCmp, refs};
+  for (int i = 0; i < 7; i++) {
     bool on = sidebarOn_ && (int)side_ == i;
     if (on) views[i]->Move(P(sx), 0, P(sx + sw) - P(sx), P(bodyH));
     views[i]->Show(on);
@@ -407,7 +412,7 @@ void Workbench::Layout() {
 void Workbench::ShowSideView(SideView v, bool toggle, bool focus) {
   if (toggle && sidebarOn_ && side_ == v) {
     bool hadFocus = false;
-    Pane* views[6] = {explorer, search, scm, reviewView, outline, folderCmp};
+    Pane* views[7] = {explorer, search, scm, reviewView, outline, folderCmp, refs};
     HWND f = GetFocus();
     hadFocus = f && (f == views[(int)v]->hwnd || IsChild(views[(int)v]->hwnd, f));
     if (!hadFocus && focus) {
@@ -421,6 +426,7 @@ void Workbench::ShowSideView(SideView v, bool toggle, bool focus) {
   }
   side_ = v;
   sidebarOn_ = true;
+  if (v == SideView::References) activity->references = true;
   Layout();
   if (!focus) return;
   switch (v) {
@@ -435,6 +441,7 @@ void Workbench::ShowSideView(SideView v, bool toggle, bool focus) {
     case SideView::Review: reviewView->Focus(); break;
     case SideView::Outline: outline->FocusTree(); break;
     case SideView::FolderCompare: folderCmp->FocusList(); break;
+    case SideView::References: refs->FocusList(); break;
   }
 }
 
@@ -868,6 +875,28 @@ struct SavedRead {
 bool g_comparesFromDisk = false;  // RefreshCompares is running (a change on disk: the disk sides are read again)
 }  // namespace
 
+// Set again with every reading: staging, a commit or git itself can make a rename of a change, or end one.
+void Workbench::NameGitDiff(Doc* d, const wstring& path, bool staged) {
+  auto st = git::RepoFor(path);
+  if (!st->repo) return;
+  wstring from = git::RenamedFrom(*st, path, staged), name = SlashPath(PathRel(path, st->top));
+  wstring old = from.empty() ? name : SlashPath(PathRel(from, st->top));
+  wstring title = git::RenameTitle(from, path) + (staged ? L" (已暂存)" : L" (工作区)");
+  d->diffFrom = from;
+  if (!d->sideBySide) return void(d->title = title);
+  wstring left = old + (staged ? L" (HEAD)" : L" (暂存区)"), right = name + (staged ? L" (暂存区)" : L" (工作区)");
+  if (d->title == title && d->diffLeftLabel == left && d->diffRightLabel == right) return;
+  d->title = title;
+  d->diffLeftLabel = left;
+  d->diffRightLabel = right;
+  d->tip = left + L" ↔ " + right;
+  for (auto& g : groups_) {
+    g->DiffRefresh(d);
+    g->Invalidate();
+  }
+  UpdateTitle();
+}
+
 void Workbench::OpenDiff(const wstring& path, bool staged) {
   auto st = git::RepoFor(path);
   if (!st->repo) return;
@@ -875,33 +904,43 @@ void Workbench::OpenDiff(const wstring& path, bool staged) {
   // a repository on a network path: git and the working tree are read on a worker (the share may be slow)
   bool net = IsNetworkPath(path) || IsNetworkPath(top);
   bool sbs = settings::GetBool(L"diff", L"sideBySide", true);
+  wstring from = git::RenamedFrom(*st, path, staged), old = from.empty() ? name : SlashPath(PathRel(from, top));
+  wstring title = git::RenameTitle(from, path) + (staged ? L" (已暂存)" : L" (工作区)");
   string left, right;
+  // (again: the names first, they can change with the state)
+  auto reload = [this, path, staged](const DocPtr& d) {
+    return [this, path, staged, w = std::weak_ptr<Doc>(d)](string& l, string& r) {
+      if (DocPtr d = w.lock()) NameGitDiff(d.get(), path, staged);
+      return GitSides(path, staged, l, r);
+    };
+  };
   if (sbs && !net && GitSides(path, staged, left, right)) {
-    DocPtr d = OpenCompare(PathName(path) + (staged ? L" (已暂存)" : L" (工作区)"), left, right,
-                           name + (staged ? L" (HEAD)" : L" (暂存区)"), name + (staged ? L" (暂存区)" : L" (工作区)"),
+    DocPtr d = OpenCompare(title, left, right, old + (staged ? L" (HEAD)" : L" (暂存区)"), name + (staged ? L" (暂存区)" : L" (工作区)"),
                            (staged ? L"git:s:" : L"git:w:") + Lower(path), path, false, true);
+    d->diffFrom = from;
     d->diffStaged = staged;
     d->diffGit = true;
-    d->diffReload = [this, path, staged](string& l, string& r) { return GitSides(path, staged, l, r); };
+    d->diffReload = reload(d);
     return;
   }
   bool untracked = false;
   for (auto& c : st->changes)
     if (IEq(c.path, path) && c.x == L'?') untracked = true;
   wstring args = untracked ? L"diff --no-index -- /dev/null " + QuoteArg(name)
-                           : (staged ? L"diff --cached -- " : L"diff -- ") + QuoteArg(name);
+                           : (staged ? L"diff --cached -M -- " : L"diff -M -- ") + QuoteArg(name);
+  if (!from.empty()) args += L" " + QuoteArg(old);  // (without it git shows the new name as an added file)
   // git's own diff text (binary content, a merge conflict, side by side switched off)
-  auto unified = [this, path, staged](const ProcResult& r) {
+  auto unified = [this, path, staged, title](const ProcResult& r) {
     if (r.out.empty()) {
       if (!r.ok() && !r.err.empty()) Notify(L"git diff 失败: " + Trim(Widen(r.err)), 2);
       else OpenFile(path, -1, -1, -1, false);
       return;
     }
-    wstring title = PathName(path) + (staged ? L" (已暂存)" : L" (工作区)");
     // reuse an existing diff document for the same file/state
     for (auto& d : docs_) {
       if (d->kind == DocKind::Diff && !d->sideBySide && IEq(d->diffPath, path) && d->diffStaged == staged) {
         ReplaceDocText(d.get(), r.out, true);
+        d->title = title;
         ActiveGroup()->ShowDoc(d, false, true);
         return;
       }
@@ -918,13 +957,15 @@ void Workbench::OpenDiff(const wstring& path, bool staged) {
   auto plain = [top, args, unified] { GitAsync(top, args, unified); };
   DiffRead read = sbs ? GitSidesReader(path, staged) : nullptr;
   if (!read) return plain();
-  OpenCompareSoon(PathName(path) + (staged ? L" (已暂存)" : L" (工作区)"), name + (staged ? L" (HEAD)" : L" (暂存区)"),
+  OpenCompareSoon(title, old + (staged ? L" (HEAD)" : L" (暂存区)"),
                   name + (staged ? L" (暂存区)" : L" (工作区)"), (staged ? L"git:s:" : L"git:w:") + Lower(path), path,
-                  false, true, read, [this, path, staged](const DocPtr& d) {
+                  false, true, read, [this, path, staged, from, reload](const DocPtr& d) {
+                    d->diffFrom = from;
                     d->diffStaged = staged;
                     d->diffGit = true;
-                    d->diffReload = [this, path, staged](string& l, string& r) { return GitSides(path, staged, l, r); };
-                    d->diffReloadOff = [this, path, staged]() -> DiffRead {
+                    d->diffReload = reload(d);
+                    d->diffReloadOff = [this, path, staged, w = std::weak_ptr<Doc>(d)]() -> DiffRead {
+                      if (DocPtr d = w.lock()) NameGitDiff(d.get(), path, staged);
                       DiffRead r = GitSidesReader(path, staged);  // (a conflict now: the texts are kept)
                       return r ? r : [](string&, string&) { return false; };
                     };
@@ -1098,18 +1139,19 @@ Workbench::DiffRead Workbench::GitSidesReader(const wstring& path, bool staged) 
     if (c.Conflict()) return nullptr;
     if (c.x == L'?') untracked = true;
   }
-  wstring top = st->top, rel = SlashPath(PathRel(path, top));
-  return [top, rel, path, staged, untracked](string& left, string& right) {
+  wstring top = st->top, rel = SlashPath(PathRel(path, top)), from = git::RenamedFrom(*st, path, staged);
+  wstring old = from.empty() ? rel : SlashPath(PathRel(from, top));
+  return [top, rel, old, path, staged, untracked](string& left, string& right) {
     left.clear();
     right.clear();
     netio::TestDelay(IsNetworkPath(path) ? path : top);
     // a path that does not exist in that tree (added / deleted file) reads as empty
-    auto blob = [&](const wchar_t* rev, string& out) {
-      ProcResult r = Git(top, L"show " + QuoteArg(rev + (L":" + rel)));
+    auto blob = [&](const wchar_t* rev, const wstring& name, string& out) {
+      ProcResult r = Git(top, L"show " + QuoteArg(rev + (L":" + name)));
       return !r.ok() || DecodeText(r.out, out);
     };
-    if (staged) return blob(L"HEAD", left) && blob(L"", right);
-    if (!untracked && !blob(L"", left)) return false;
+    if (staged) return blob(L"HEAD", old, left) && blob(L"", rel, right);
+    if (!untracked && !blob(L"", old, left)) return false;
     return ReadTextFile(path, right, true);
   };
 }
@@ -1185,6 +1227,7 @@ void Workbench::CompareWithClipboard() {
   DocPtr c = OpenCompare(d->title + L" ↔ 剪贴板", left, Narrow(clip), label, L"剪贴板",
                          L"clip:" + (d->path.empty() ? d->title : Lower(d->path)));
   if (lang) c->lang = lang;
+  c->diffLeftPath = sel.empty() ? d->path : wstring();  // (the whole file: names in it can be looked up)
 }
 
 void Workbench::CompareWithSaved(Doc* which, bool conflict) {
@@ -1318,7 +1361,7 @@ const wchar_t* kFileLogArgs =
 // What one commit did to the file: the version before it (first parent; the old name for a rename) against
 // the version in it, side by side — or git's unified diff when side-by-side comparison is switched off.
 static void OpenFileCommitDiff(const wstring& top, const FileRev& v, const wstring& file) {
-  wstring title = PathName(v.name) + L" @ " + v.abbrev;
+  wstring title = git::RenameTitle(v.orig, v.name) + L" @ " + v.abbrev;
   wstring tip = v.name + L" — " + v.abbrev + L" " + v.subject;
   wstring args = L"show --diff-merges=first-parent --format= -M " + v.hash + L" -- " + QuoteArg(v.name);
   if (!v.orig.empty()) args += L" " + QuoteArg(v.orig);
@@ -1386,7 +1429,7 @@ void Workbench::CompareWithRevisionOf(const wstring& path, const wstring& top, c
         };
       };
     wstring shown = root.empty() ? path : SlashPath(PathRel(path, root));
-    wstring title = PathName(path) + L" (" + label + L" ↔ 当前)", ll = name + L" (" + label + L")",
+    wstring title = git::RenameTitle(PathJoin(top, name), path) + L" (" + label + L" ↔ 当前)", ll = name + L" (" + label + L")",
             rl = shown + (d && d->dirty ? L" (编辑器中的内容)" : L" (当前)"), key = L"rev:" + rev + L":" + Lower(path);
     auto setUp = [this, d, load, off](const DocPtr& c) {
       c->diffReload = load;
@@ -1920,6 +1963,10 @@ void Workbench::CheckFilesOnDisk() {
 bool Workbench::CurrentNav(NavPos& p) const {
   EditorGroup* g = ActiveGroup();
   Doc* d = g ? g->Current() : nullptr;
+  if (d && g->DiffActive()) {
+    p.doc = Share(d);
+    return g->diff->CaretPlace(p.side, p.line, p.col);
+  }
   if (!d || (d->kind != DocKind::Text && d->kind != DocKind::Huge)) return false;
   auto c = g->GetCursor();
   if (!c.valid) return false;
@@ -1935,7 +1982,7 @@ void Workbench::PushNav() {
   if (!CurrentNav(p)) return;
   if (!navBack_.empty()) {
     auto& b = navBack_.back();
-    if (b.doc.lock() == p.doc.lock() && b.line == p.line) navBack_.pop_back();
+    if (b.doc.lock() == p.doc.lock() && b.line == p.line && b.side == p.side) navBack_.pop_back();
   }
   navBack_.push_back(std::move(p));
   if (navBack_.size() > 100) navBack_.erase(navBack_.begin());
@@ -1947,6 +1994,7 @@ void Workbench::OpenNav(const NavPos& p) {
   if (d && std::find(docs_.begin(), docs_.end(), d) != docs_.end()) {
     EditorGroup* g = ActiveGroup();
     g->ShowDoc(d, true);
+    if (p.side >= 0) return g->DiffActive() ? g->diff->GoToPlace(p.side, p.line, p.col, 0) : (void)0;
     g->GotoLine(p.line, -1, 0, true);
     if (d->kind == DocKind::Text && g->GetCursor().valid) {
       sptr_t pos = g->sci(SCI_FINDCOLUMN, p.line - 1, p.col - 1);
@@ -1976,6 +2024,14 @@ void Workbench::GoToLocation(const sym::Location& l, const DocPtr& cur) {
   int len = (int)Widen(l.s.name).size();
   if (!l.s.name.empty() && l.s.name[0] == '~') len--;
   EditorGroup* g = ActiveGroup();
+  if (cur && cur->kind == DocKind::Diff && cur->sideBySide) {  // asked in a comparison: a place in its own text?
+    const wstring p = NormPath(l.path);
+    if (p.empty() || IEq(p, NormPath(cur->diffPath)) || IEq(p, NormPath(cur->diffLeftPath))) {
+      if (g->Current() != cur.get()) g->ShowDoc(cur, true);
+      if (g->DiffActive() && g->diff->GoToLoc(l)) return g->FocusEditor();
+    }
+    if (l.path.empty()) return;
+  }
   if (l.path.empty() || (cur && !cur->path.empty() && IEq(l.path, cur->path))) {
     if (cur && g->Current() != cur.get()) g->ShowDoc(cur, true);
     g->GotoLine(l.s.line + 1, l.s.col16 + 1, len, true);
@@ -2018,6 +2074,7 @@ void Workbench::GoToLocs(const std::vector<lang::service::Loc>& locs, const wstr
 // it has no answer, every whole-word occurrence (the search view).
 void Workbench::FindReferences() {
   EditorGroup* g = ActiveGroup();
+  if (g && g->DiffActive()) return g->diff->FindReferences();
   Doc* d = g ? g->Current() : nullptr;
   wstring word = g ? g->WordAtCaret() : wstring();
   if (!d || word.empty()) return;
@@ -2026,33 +2083,38 @@ void Workbench::FindReferences() {
     search->SearchWord(word);
   };
   if (!lang::service::Handles(d->lang, d->path)) return byWord();
-  std::weak_ptr<Doc> wcur = Share(d);
-  const uint64_t version = d->version;
-  auto told = std::make_shared<bool>(false);  // the "working on it" message is up
+  std::weak_ptr<Doc> from = Share(d);
+  auto shown = std::make_shared<bool>(false);  // the view says that it is looking
   const bool pending = lang::service::References(
-      LangDocs(), d->path, (uint32_t)g->CaretPos(), 400, 5000,
-      [this, word, wcur, version, byWord, told](std::vector<lang::service::Loc> refs, bool more) {
-        if (*told) Notify(L"");
-        DocPtr cur = wcur.lock();
-        if (!cur || cur->version != version) return;
-        if (refs.empty()) return byWord();
-        std::vector<PickItem> items;
-        for (auto& l : refs) {
-          PickItem it;
-          it.label = Widen(l.preview);
-          wstring file = !root.empty() && PathUnder(l.path, root) ? PathRel(l.path, root) : l.path;
-          it.desc = Format(L"%s:%d", file.c_str(), l.line + 1);
-          it.detail = l.isDecl ? L"声明" : l.write ? L"写入" : L"";
-          sym::Location o;
-          o.path = l.path;
-          o.s.name = l.name;
-          o.s.line = l.line, o.s.col16 = l.col16;
-          it.accept = [this, o, wcur] { GoToLocation(o, wcur.lock()); };
-          items.push_back(std::move(it));
+      LangDocs(), d->path, (uint32_t)g->CaretPos(), 200, 5000,
+      [this, word, from, byWord, shown](std::vector<lang::service::Loc> found, bool more) {
+        if (found.empty()) {
+          if (*shown) refs->Asking(L"");
+          return byWord();
         }
-        quick->OpenList(Format(L"\"%s\" 的引用 (%d%s)", word.c_str(), (int)refs.size(), more ? L"+" : L""), std::move(items));
+        ShowReferences(word, std::move(found), more, from.lock());  // (edited meanwhile: the entries follow)
       });
-  if (pending) *told = true, Notify(L"正在查找引用…");
+  if (!pending) return;
+  *shown = true;
+  refs->Asking(word);
+  ShowSideView(SideView::References, false, false);
+}
+
+void Workbench::ShowReferences(const wstring& word, std::vector<lang::service::Loc> found, bool more, const DocPtr& from) {
+  if (found.empty()) {
+    ShowSideView(SideView::Search, false, false);
+    search->SearchWord(word);
+    return;
+  }
+  refs->ShowRefs(word, std::move(found), more, from);
+  ShowSideView(SideView::References, false, true);
+}
+
+// Another folder: what was looked up in the old one is gone, and its view with it.
+void Workbench::ForgetReferences() {
+  refs->Clear();
+  activity->references = false;
+  if (side_ == SideView::References) side_ = SideView::Explorer;
 }
 
 void Workbench::PickLocation(const std::vector<sym::Location>& locs, const wstring& word, const DocPtr& cur,
@@ -2121,6 +2183,7 @@ void Workbench::ProbeRoot(bool lost) {
 
 void Workbench::OnFsChangedNow(const std::vector<wstring>& paths) {
   explorer->OnFsChanged(paths);
+  refs->FilesChanged(paths);
   lang::index::Changed(paths);
   fileindex::Update(root, paths);
   for (auto& p : paths) {
@@ -2236,7 +2299,7 @@ void Workbench::ConnectFolder(const wstring& dir, bool restoreSession, std::func
 }
 
 void Workbench::OpenFolderNow(const wstring& dir, bool restoreSession) {
-  if (IEq(dir, root)) return;
+  if (closing_ || IEq(dir, root)) return;
   // another folder still being looked for: this newer request replaces it (what was to follow it, follows this)
   std::function<void(bool)> then = connecting_.empty() ? nullptr : StopConnecting();
   ScopeExit followUp{[&] {
@@ -2263,6 +2326,7 @@ void Workbench::OpenFolderNow(const wstring& dir, bool restoreSession) {
   watcher_ = std::make_unique<FsWatcher>(root, [this](std::vector<wstring> v) { OnFsChanged(v); });
   explorer->SetRoot(root);
   search->Clear();
+  ForgetReferences();
   reviewSeeded_ = gitKnown_ = false;
   review::Open(root);
   autosave::FlushHistory();  // (held versions belong to the previous folder's history)
@@ -2327,6 +2391,7 @@ void Workbench::CloseFolder() {
   watcher_.reset();
   explorer->SetRoot(L"");
   search->Clear();
+  ForgetReferences();
   review::Close();
   autosave::FlushHistory();
   lhist::Close();
@@ -2682,7 +2747,7 @@ void Workbench::SaveSession() {
   settings::SetInt(L"layout", L"sidebarW", (int)sidebarW);
   settings::SetInt(L"layout", L"panelH", (int)panelH);
   settings::SetBool(L"layout", L"sidebar", sidebarOn_);
-  settings::SetInt(L"layout", L"side", side_ == SideView::FolderCompare ? 0 : (int)side_);
+  settings::SetInt(L"layout", L"side", side_ == SideView::FolderCompare || side_ == SideView::References ? 0 : (int)side_);
   settings::SetInt(L"editor", L"zoom", editorZoom);
   if (root.empty()) return;
   wstring sec = SessionSection(root);
@@ -2837,6 +2902,7 @@ void Workbench::UpdateTitle() {
 
 void Workbench::UpdateStatus() {
   if (outline) outline->EditorChanged();  // caret / text / tab changes: the outline follows (debounced there)
+  if (refs) refs->EditorChanged();        // and the entries of the references view move with the text
   if (!status) return;
   status->noFolder = root.empty();
   auto& L = status->left;
@@ -3092,6 +3158,10 @@ void Workbench::SettingsMenu(int selected) {
          [](bool on) { StickyScroll::SetEnabled(on); });
   toggle(L"自动补全括号和引号", L"editor", L"autoClosingBrackets", true, L"输入左括号或引号时补上右半边");
   toggle(L"输入时显示建议", L"editor", L"quickSuggestions", true, L"关闭后仍可用 Ctrl+Space 手动触发");
+  toggle(L"参数提示", L"editor", L"parameterHints", true, L"输入函数调用的参数时显示它的签名；关闭后仍可用 Ctrl+Shift+Space 手动触发");
+  toggle(L"按含义着色", L"editor", L"semanticHighlighting", true, L"按名字指向的声明区分函数、类型、变量、属性和常量；关闭后只按名字判断", [this](bool) {
+    for (auto& g : groups_) g->RefreshSemantic();
+  });
   toggle(L"单击以预览方式打开", L"workbench", L"previewTabs", true, L"单击文件复用同一个预览标签，双击或编辑后固定");
   toggle(L"在编辑器中显示问题", L"problems", L"showInEditor", true, L"任务输出里的错误和警告: 波浪线、行号旁的图标、悬停说明",
          [](bool on) { diag::SetEnabled(on); });
@@ -3112,7 +3182,7 @@ void Workbench::SettingsMenu(int selected) {
   toggle(L"在编辑器边栏标出未提交的更改", L"scm", L"diffDecorations", true, L"", [this](bool) {
     if (groups_.empty()) return;
     for (auto& d : docs_)
-      if (d->kind == DocKind::Text && !d->path.empty() && d->gitBaseState != 1) groups_[0]->RefreshGitBase(d.get());
+      if (d->kind == DocKind::Text && !d->path.empty()) groups_[0]->RefreshGitBase(d.get());
   }, true);
   toggle(L"跟踪其他程序改动的文件（变更审阅）", L"review", L"enabled", true, L"终端里的工具或脚本改过的文件列在“变更审阅”视图",
          [this](bool on) {
@@ -3448,6 +3518,7 @@ void Workbench::ShowMainMenu(int x, int y) {
   add(view, L"view.search");
   add(view, L"view.scm");
   add(view, L"view.outline");
+  add(view, L"view.references");
   add(view, L"view.toggleSidebar");
   add(view, L"terminal.toggle");
   sep(view);
@@ -3656,6 +3727,17 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.findReferences", L"查找所有引用", L"Shift+F12", [this] { FindReferences(); }, textDoc);
   cmds::Add(L"editor.goToTypeDefinition", L"转到类型定义", L"", [G] { G()->GoToTypeDefinition(); }, textDoc);
   cmds::Add(L"editor.goToImplementation", L"转到实现", L"Ctrl+F12", [G] { G()->GoToImplementation(); }, textDoc);
+  auto hierarchy = [this](RefsView::Mode mode, int dir) {
+    if (refs->ShowHierarchy(mode, dir)) ShowSideView(SideView::References, false, true);
+  };
+  cmds::Add(L"editor.showCallHierarchy", L"显示调用层次结构", L"Shift+Alt+H", [hierarchy] { hierarchy(RefsView::Mode::Calls, -1); }, textDoc);
+  cmds::Add(L"editor.showIncomingCalls", L"显示传入调用 (谁调用它)", L"", [hierarchy] { hierarchy(RefsView::Mode::Calls, 0); }, textDoc);
+  cmds::Add(L"editor.showOutgoingCalls", L"显示传出调用 (它调用谁)", L"", [hierarchy] { hierarchy(RefsView::Mode::Calls, 1); }, textDoc);
+  cmds::Add(L"editor.showTypeHierarchy", L"显示类型层次结构", L"", [hierarchy] { hierarchy(RefsView::Mode::Types, -1); }, textDoc);
+  auto stepping = [this] { return refs && (refs->CanStep() || search->RenamePreview(false)); };
+  cmds::Add(L"references.next", L"转到下一个引用", L"F4", [this] { if (!renaming::Step(1)) refs->Step(1); }, stepping);
+  cmds::Add(L"references.previous", L"转到上一个引用", L"Shift+F4", [this] { if (!renaming::Step(-1)) refs->Step(-1); }, stepping);
+  cmds::Add(L"references.history", L"最近查找过的引用...", L"", [this] { refs->ShowHistory(); }, [this] { return refs && refs->Any(); });
   cmds::Add(L"workbench.gotoSymbol", L"转到编辑器中的符号...", L"Ctrl+Shift+O", [this] { quick->Open(L"@"); }, codeDoc);
   cmds::Add(L"workbench.showAllSymbols", L"转到工作区中的符号...", L"Ctrl+T", [this] { quick->Open(L"#"); });
   cmds::Add(L"workbench.navigateBack", L"返回", L"Alt+Left", [this] { NavGo(-1); });
@@ -3678,6 +3760,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"editor.foldAll", L"全部折叠", L"Ctrl+K Ctrl+0", [G] { G()->FoldAll(true); }, textDoc);
   cmds::Add(L"editor.unfoldAll", L"全部展开", L"Ctrl+K Ctrl+J", [G] { G()->FoldAll(false); }, textDoc);
   cmds::Add(L"editor.triggerSuggest", L"触发建议", L"Ctrl+Space", [G] { G()->TriggerSuggest(true); }, editable);
+  cmds::Add(L"editor.triggerParameterHints", L"触发参数提示", L"Ctrl+Shift+Space", [G] { G()->SigTrigger(true); }, textDoc);
   cmds::Add(L"editor.rename", L"重命名符号", L"F2", [G] { G()->RenameSymbol(); },
             [editable, G] { return editable() && G()->EditorFocused(); });
   cmds::Add(L"editor.changeAll", L"更改所有匹配项", L"Ctrl+F2", [G] { G()->SelectAllOccurrences(); }, editable);
@@ -3885,13 +3968,14 @@ void Workbench::RegisterCommands() {
   // the editor's change markers (against the index): stage from the saved file, revert in the buffer
   auto tracked = [this] {
     Doc* d = ActiveDoc();
-    return d && d->kind == DocKind::Text && !d->path.empty() && d->gitBaseState == 2;
+    return d && d->kind == DocKind::Text && !d->path.empty() && !d->binary && d->gitBaseState != 3;  // (being read: waited for)
   };
   cmds::Add(L"git.stageSelectedLines", L"Git: 暂存选中的行", L"Ctrl+K Ctrl+Alt+S", [this] { ActiveGroup()->StageChangeLines(false); }, tracked);
   cmds::Add(L"git.stageChange", L"Git: 暂存光标处的更改", L"", [this] { ActiveGroup()->StageChangeLines(true); }, tracked);
   cmds::Add(L"git.revertSelectedLines", L"Git: 还原选中的行", L"", [this] { ActiveGroup()->RevertChangeLines(); }, tracked);
   cmds::Add(L"view.review", L"显示变更审阅", L"Ctrl+Shift+R", [this] { ShowSideView(SideView::Review); }, nullptr, true);
   cmds::Add(L"view.outline", L"显示大纲", L"Shift+Alt+O", [this] { ShowSideView(SideView::Outline); }, nullptr, true);
+  cmds::Add(L"view.references", L"显示引用与层次", L"", [this] { ShowSideView(SideView::References); }, nullptr, true);
   auto hasFolder = [this] { return !root.empty(); };
   cmds::Add(L"review.acceptAll", L"变更审阅: 全部接受（新建检查点）", L"", [this] { reviewView->AcceptAll(); }, hasFolder);
   cmds::Add(L"review.revertAll", L"变更审阅: 全部还原到检查点", L"", [this] { reviewView->RevertAll(); }, hasFolder);
@@ -4168,6 +4252,7 @@ bool Workbench::Screenshot(const wstring& file) {
   DeleteObject(b);
   if (HWND c = GetWindow(hwnd, GW_CHILD))
     for (c = GetWindow(c, GW_HWNDLAST); c; c = GetWindow(c, GW_HWNDPREV)) PrintTree(c, hwnd, mem);
+  if (HWND tip = HoverTip::Shown()) PrintTree(tip, hwnd, mem);
   SelectObject(mem, old);
   bool saved = SavePng(bmp, w, h, file);
   DeleteObject(bmp);
@@ -4397,7 +4482,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     auto p = Split(arg, L' ');
     if (p.size() >= 2) SetWindowPos(hwnd, nullptr, 0, 0, _wtoi(p[0].c_str()), _wtoi(p[1].c_str()), SWP_NOMOVE | SWP_NOZORDER);
   } else if (cmd == L"theme") SetTheme(arg != L"light");
-  else if (cmd == L"side") ShowSideView((SideView)std::clamp(_wtoi(arg.c_str()), 0, 5), false, true);
+  else if (cmd == L"side") ShowSideView((SideView)std::clamp(_wtoi(arg.c_str()), 0, 6), false, true);
   else if (cmd == L"split") SplitEditor(true);
   else if (cmd == L"compare") {  // compare <fileA>|<fileB>
     auto p = Split(arg, L'|');
@@ -4418,6 +4503,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     else if (name == L"search") out = search->Remote(op, oparg);
     else if (name == L"scm") out = scm->Remote(op, oparg);
     else if (name == L"outline") out = outline->Remote(op, oparg);
+    else if (name == L"refs") out = refs->Remote(op, oparg);  // references and hierarchies (refsview.h)
     else if (name == L"editor" && ActiveGroup()) out = ActiveGroup()->Remote(op, oparg);
     else if (name == L"csv") out = csvview::Remote(op, oparg);  // the CSV table (csvview.h)
     else if (name == L"markdown") {  // the Markdown preview (markdown.h): the active group's, else one shown beside it
@@ -4426,7 +4512,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
         if ((!mg || !mg->md->Current()) && g->md->Current()) mg = g.get();
       out = mg ? mg->md->Remote(op, oparg) : L"error: no group";
     }
-    else out = L"error: view explorer|search|scm|outline|editor|csv|markdown <op> [arg]";
+    else out = L"error: view explorer|search|scm|outline|refs|editor|csv|markdown <op> [arg]";
   }
   else if (cmd == L"termlink") {  // termlink <x> <y>: Ctrl+click at a point of the terminal (DIPs)
     auto p = Split(arg, L' ');
@@ -4564,6 +4650,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_COPYDATA: {
+      if (closing_) return 0;  // (sent while the windows are being destroyed: the helper editor may be gone)
       auto* cd = (COPYDATASTRUCT*)lp;
       wstring data((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
       auto parts = Split(data, L'\n');
@@ -4596,6 +4683,12 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       SaveSession();
       return TRUE;
     case WM_CLOSE: {
+      // Asked again (from the taskbar) while a question of ours is open: that one is answered first. Its caller is
+      // still running and uses what closing would destroy.
+      if (!IsWindowEnabled(hwnd)) {
+        SetForegroundWindow(GetLastActivePopup(hwnd));
+        return 0;
+      }
       // sent while a keyboard macro plays (it lets sent messages through): the play stops first, then this again
       if (macro::Playing()) {
         macro::CancelPlay();
@@ -4612,10 +4705,12 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       BackupClear();
       autosave::FlushHistory();
       lhist::Drain(1500);  // what local history has queued is written before the process ends
+      closing_ = true;
       DestroyWindow(hwnd);
       return 0;
     }
     case WM_DESTROY:
+      closing_ = true;
       logview::Shutdown();  // (its readers and filters stop and are joined)
       cli::Shutdown();      // (launchers waiting for files of this window are released)
       print::Shutdown();    // (a print still running is withdrawn, its half-written file deleted)

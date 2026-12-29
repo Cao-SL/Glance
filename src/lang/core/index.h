@@ -130,6 +130,8 @@ std::shared_ptr<const Snapshot> Current();
 // it; not kept). The path need not be in the folder. Any thread. The cost is that of sorting the unit's names.
 void SetOverlay(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text);
 void RemoveOverlay(const wstring& path);
+// The present state with such a Unit in it for the caller alone: nobody else sees it (an older version of a file).
+std::shared_ptr<const Snapshot> CurrentWith(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text);
 
 // ---------------------------------------------------------------- the indexer
 // The folder was opened ("" = closed): what was stored of it is there shortly after (milliseconds; half a second

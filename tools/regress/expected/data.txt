@@ -1,0 +1,81 @@
+## CSV as a table
+  records=6 rows=5 shown=5 cols=4 delim=, header=1 bad=0 sort=-1 dir=0 numeric=0 filter= filtercol=-1 enc=UTF-8
+  name | amount | city | note
+  1: [Ann] [10] [Berlin] [first, with a comma]
+  2: [Bob] [9] [Paris] [two↵lines]
+  3: [Cid] [100] [上海] [a "quoted" word]
+  4: [Dan] [] [Berlin] [no amount]
+  5: [Eve] [-3.5] [Rome] []
+## sort and filter
+  records=6 rows=5 shown=5 cols=4 delim=, header=1 bad=0 sort=1 dir=1 numeric=1 filter= filtercol=-1 enc=UTF-8
+  5: [Eve] [-3.5] [Rome] []
+  2: [Bob] [9] [Paris] [two↵lines]
+  1: [Ann] [10] [Berlin] [first, with a comma]
+  3: [Cid] [100] [上海] [a "quoted" word]
+  4: [Dan] [] [Berlin] [no amount]
+  records=6 rows=5 shown=5 cols=4 delim=, header=1 bad=0 sort=1 dir=-1 numeric=1 filter= filtercol=-1 enc=UTF-8
+  3: [Cid] [100] [上海] [a "quoted" word]
+  records=6 rows=5 shown=2 cols=4 delim=, header=1 bad=0 sort=-1 dir=0 numeric=0 filter=berlin filtercol=-1 enc=UTF-8
+  1: [Ann] [10] [Berlin] [first, with a comma]
+  4: [Dan] [] [Berlin] [no amount]
+  records=6 rows=5 shown=1 cols=4 delim=, header=1 bad=0 sort=-1 dir=0 numeric=0 filter=e filtercol=0 enc=UTF-8
+  5: [Eve] [-3.5] [Rome] []
+  records=6 rows=5 shown=5 cols=4 delim=, header=1 bad=0 sort=-1 dir=0 numeric=0 filter= filtercol=-1 enc=UTF-8
+## copy and jump to the source
+  Bob\t9\tParis\t"two\nlines"\r\nCid\t100\t上海\t"a ""quoted"" word"
+  5 12 19
+  cursor=0: line=5 col=31 sel=19
+## semicolons, GBK
+  records=2 rows=1 shown=1 cols=2 delim=; header=1 bad=0 sort=-1 dir=0 numeric=0 filter= filtercol=-1 enc=GBK
+  姓名 | 城市
+  1: [张三] [北京]
+  records=2 rows=2 shown=2 cols=2 delim=; header=0 bad=0 sort=-1 dir=0 numeric=0 filter= filtercol=-1 enc=GBK
+## JSONL as a table
+  records=4 rows=4 shown=4 cols=4 delim=, header=0 bad=1 sort=-1 dir=0 numeric=0 filter= filtercol=-1 enc=UTF-8
+  id | name | tags | deep
+  jsonl=1 cols=4
+  0: id = .id
+  1: name = .name
+  2: tags = .tags
+  3: deep = .deep
+  1: [1] [one] [["a","b"]] []
+  2: [2] [two] [] [{"x":1.5}]
+  3: [not json] [] [] []
+  4: [3] [三] [[]] []
+  line=3 col=1 无效的值 'not' (只能是对象、数组、字符串、数字、true、false 或 null)
+  1: [1] [one] [["a","b"]] [] []
+  2: [2] [two] [] [{"x":1.5}] [1.5]
+  record=1 rows=4 sel=-1 scroll=0 bad=0 focus=0 title=记录 2 sub=第 2 行 · 44 B
+  0:- id = 2
+  1:- name = two
+  2:v deep = {1 个键}
+  3:  - x = 1.5
+## hexadecimal view
+  0.0 *bytes.bin kind=hex lang=plaintext enc=UTF-8 eol=CRLF
+  size=260 digits=8 caret=0x0 error= col=hex dirty=0
+  00000000  00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  |................|
+  00000040  40 41 42 43 44 45 46 47  48 49 4A 4B 4C 4D 4E 4F  |@ABCDEFGHIJKLMNO|
+  00000100  00 00 48 69                                       |..Hi|
+  41 42 43 44
+  偏移 0x00000044 (68) | 已选择 4 字节 | 0x44 · 68 · 'D' | 改写 · 十六进制列 | 260 B
+## change bytes and save
+  41 edited
+  42 edited
+  caret=0x102 dirty=1 edits=2 undo=2
+  00
+  data\bytes.bin: bytes as expected
+## text file as bytes
+  0.1 *table.csv (十六进制) kind=hex lang=plaintext enc=UTF-8 eol=CRLF
+  00000000  6E 61 6D 65 2C 61 6D 6F  75 6E 74 2C 63 69 74 79  |name,amount,city|
+## huge file
+  tab=0.0 *big.log kind=huge lang=log enc=UTF-8 eol=LF lines=1500002 indexed=1
+  cursor=0: line=700001 col=1 sel=0
+  cursor=0: line=700001 col=13 sel=0
+  cursor=0: line=1500002 col=1 sel=0
+  memory below 200 MB
+## change and save the huge file
+  0.0 *big.log kind=huge lang=log enc=UTF-8 eol=LF dirty lines=1500002 indexed=1
+  tab=0.0 *big.log kind=huge lang=log enc=UTF-8 eol=LF lines=1500002 indexed=1
+  size: as expected, begins with: changed_0001 the qui
+## ends
+  ended: 0

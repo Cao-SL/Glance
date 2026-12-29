@@ -66,7 +66,7 @@ struct Ty {  // interned: the same type is the same pointer (but for tuples, who
   const Ty* elem = nullptr;
   std::span<const Ty* const> args;
   std::span<const sv> names;      // Tuple: "" for the ones without
-  std::span<const Span> places;   // Tuple: where the names are written, in `src`
+  std::span<const Span> places;   // Tuple: where the names, or the elements without one, are written, in `src`
   Src* src = nullptr;
   Sym owner;
   uint32_t index = 0;

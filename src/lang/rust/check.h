@@ -11,24 +11,21 @@
 #include <condition_variable>
 #include <list>
 
+#include "expand.h"
 #include "project.h"
 
 namespace lang { const Frontend* RustFrontend(); const Semantics* RustSemantics(); }
 
 namespace lang::rust {
 
-inline uint32_t Hash(std::string_view s) {
-  uint32_t h = 2166136261u;
-  for (unsigned char c : s) h = (h ^ c) * 16777619u;
-  return h < 16 ? h + 16 : h;  // (0..15: see HeadOf)
-}
-// A name without r#
 // The text of a file can be newer than what is known about it (it is being edited): places may lie behind its end.
 inline std::string_view Cut(std::string_view s, size_t pos, size_t len) { return pos < s.size() ? s.substr(pos, len) : std::string_view(); }
-inline std::string_view Plain(std::string_view s) { return s.starts_with("r#") ? s.substr(2) : s; }
 
 // What an impl is for: the hash of a name, or one of these.
 enum Head : uint32_t { H_Any = 0, H_Ref = 1, H_Ptr, H_Slice, H_Array, H_Tuple, H_Fn, H_Dyn, H_Never, H_Other, H_Blanket /* only what is for every type */ };
+
+// Behind the attributes and comments at the start of a declaration (print.cpp).
+size_t SkipAttributes(std::string_view s, size_t p, size_t end);
 
 // A file's Unit with what makes looking things up in it quick.
 struct Info {
@@ -40,6 +37,8 @@ struct Info {
   std::vector<std::pair<uint32_t, DeclId>> locals;  // Local, Param, Label
   std::vector<std::pair<uint32_t, uint32_t>> uses;  // hash of the alias, import
   std::vector<uint32_t> globs, includes;
+  std::vector<uint32_t> calls;   // imports: macros that are called where items stand
+  std::vector<DeclId> macros;    // macro_rules!
   struct Impl {
     uint32_t trait, head;  // trait: 0 without one
     DeclId d;
@@ -61,6 +60,7 @@ struct CrateIndex {
   struct Impl {
     uint32_t trait, head, file;
     DeclId d;
+    uint32_t call = kNone;  // the place of the call of a macro that makes it; d is kNone then
   };
   struct File {
     wstring path;
@@ -73,6 +73,12 @@ struct CrateIndex {
   size_t Bytes() const;
 };
 
+// What the call of a macro makes, as a file of its own.
+struct MadeFile {
+  std::shared_ptr<const Expansion> x;  // null: nothing
+  std::shared_ptr<const Info> in;
+};
+
 class Store {
  public:
   static std::shared_ptr<Store> Get();
@@ -81,6 +87,12 @@ class Store {
   std::shared_ptr<const CrateIndex> Kept(const Crate& c);
   std::shared_ptr<const CrateIndex> IndexOf(const Crate& c, const std::atomic<bool>* cancel);
   string Report();
+  // Of macros. What was worked out for other Units than these is out of date (null: a file of a library, it stays).
+  using Units = std::vector<std::pair<wstring, std::shared_ptr<const Unit>>>;
+  bool FindDef(const wstring& key, const std::shared_ptr<const Unit>& u, std::shared_ptr<const MacroDef>& out);
+  void KeepDef(const wstring& key, const std::shared_ptr<const Unit>& u, const std::shared_ptr<const MacroDef>& d);
+  bool FindMade(const wstring& key, const std::shared_ptr<const Unit>& u, const std::function<const Unit*(const wstring&)>& now, MadeFile& out);
+  void KeepMade(const wstring& key, const std::shared_ptr<const Unit>& u, const Units& more, const MadeFile& m);
   // where the parent of a file is, as it was found last
   bool Parent(const wstring& file, wstring& parent);
   void SetParent(const wstring& file, const wstring& parent);
@@ -92,6 +104,19 @@ class Store {
     size_t bytes;
   };
   std::mutex mu_;
+  struct MacroEntry {
+    wstring key;
+    std::weak_ptr<const Unit> u;
+    bool stays;
+    std::vector<std::pair<wstring, std::weak_ptr<const Unit>>> more;
+    std::shared_ptr<const MacroDef> def;
+    MadeFile made;
+    size_t bytes;
+  };
+  void Keep(MacroEntry e);
+  std::list<MacroEntry> macros_;
+  std::unordered_map<wstring, std::list<MacroEntry>::iterator> macroAt_;
+  size_t macroBytes_ = 0;
   std::list<Entry> lru_;
   std::unordered_map<wstring, std::list<Entry>::iterator> at_;
   size_t bytes_ = 0;
@@ -182,6 +207,10 @@ struct Callee {
   Items others;      // when it is not certain
   bool sure = true;
 };
+// How a method takes its self: Self, &Self, &mut Self, Box<Self> and the like.
+enum SelfKind : uint8_t { S_None, S_Value, S_Ref, S_Mut, S_Other };
+SelfKind KindOfSelf(const Info& in, DeclId d);
+
 struct ImplFit {
   Item impl;
   Subst sub;
@@ -193,9 +222,51 @@ inline uint64_t Mix(uint64_t h, uint64_t v) {
   return h ^ h >> 29;
 }
 
+// What macros make are files too, known to one Check only.
+constexpr FileId kMadeFiles = 0x80000000u;
+inline bool IsMade(FileId f) { return f >= kMadeFiles && f != kNone; }
+
 class Check {
  public:
   Check(const Workspace& ws, FileId body, const std::atomic<bool>* cancel);
+  // The body is what the call of a macro at `call` (its name) in `f` makes: for questions about names in there.
+  Check(const Workspace& ws, FileId f, uint32_t call, const std::atomic<bool>* cancel);
+
+  // ---- macros (macros.cpp)
+  struct Virtual {
+    FileId f;         // the file with the call, and which it is
+    uint32_t import;
+    std::shared_ptr<const Expansion> x;
+    bool wrapped;     // what it was given are items that are known already
+  };
+  const Virtual& MadeBy(FileId f) const { return made_[f - kMadeFiles]; }
+  std::shared_ptr<const MacroDef> DefOf(const Item& macro);
+  Item MacroAt(FileId f, uint32_t import);
+  FileId Made(FileId f, uint32_t import);  // the file of what a call makes; kNone: nothing
+  bool MayGive(FileId f, uint32_t import, uint32_t name, uint32_t what);  // a declaration with this name in it (0: any), of this kind (MacroDef::gives)
+  // What the calls right in this scope (a module or impl) make, when they may give this.
+  void EachMade(const Item& scope, uint32_t name, uint32_t what, const std::function<bool(FileId)>& each);
+  struct Call {
+    FileId f;
+    uint32_t at;  // of the name of the macro (Unit and Unit with bodies count imports differently)
+  };
+  // The calls in modules and impls that take this macro, itself or through others. false: there may be more.
+  bool CallsOf(const Item& macro, size_t limit, std::vector<Call>& out);
+  uint32_t ImportAt(FileId f, uint32_t call);
+  Item MacroNamed(FileId f, Span word);  // of a call written in a macro or in what one is given: name!
+  bool Mentions(FileId f, uint32_t import, std::string_view name);  // in what a call is given
+  Item MadeImpl(FileId f);  // what is made in an impl stands in one of its own
+  void EachMember(const Item& impl, const std::function<void(const Item&)>& each);  // also those that macros make
+  // The impls in a file with this trait and head, also those that macros make. exact: no others that may be meant
+  bool MadeImpls(FileId f, uint32_t trait, uint32_t head, const std::function<bool(const Item&)>& each);
+  void Also(const Item& member, const Item& impl, Subst& sub);  // the parameters of the impl a macro's member stands in
+  struct Spot {
+    FileId f = kNone;
+    Span name, whole;
+    bool def = false;  // in the definition of the macro
+  };
+  Spot SpotOf(const Item& i);  // where a declaration is written: for one made by a macro, where its name is from
+  wstring PathOf(FileId f) { return ws.PathOf(IsMade(f) ? MadeBy(f).f : f); }
 
   // ---- files
   const Info* File(FileId f);  // null: cannot be read. Of body(): with its bodies
@@ -213,11 +284,13 @@ class Check {
   struct Home {
     uint32_t crate = kNone;
     Item parent;        // the module that has `mod x;`; None for a crate root
-    DeclId decl = kNone;  // that declaration, in parent.f
+    DeclId decl = kNone;  // that declaration, see ModOf
     bool dirMod = true;   // its modules are beside it
     bool done = false;
     bool included = false;  // by include!: a part of parent
+    FileId made = kNone;    // decl is in this one: a macro makes it
   };
+  static Item ModOf(const Home& h) { return h.decl == kNone ? Item() : Item{Item::Decl, h.made != kNone ? h.made : h.parent.f, h.decl}; }
   const Home& HomeOf(FileId f);
   Item FindModuleFile(const Item& mod);
   Item FindIncluded(FileId f, uint32_t import);
@@ -255,7 +328,7 @@ class Check {
   bool FitsNs(const Info& in, DeclId d, uint8_t ns);
   Item LocalAt(std::string_view name, uint32_t pos);
   // everything a module has, for lists and for the traits in scope
-  void Everything(const Item& m, const Item& from, const std::function<void(std::string_view, const Item&)>& each, int depth = 0);
+  void Everything(const Item& m, const Item& from, const std::function<void(std::string_view, const Item&)>& each, int depth = 0, uint32_t what = MacroDef::Any);
 
   // ---- types (typing.cpp)
   T Make(Ty t);
@@ -294,11 +367,14 @@ class Check {
   T Projected(T t, int depth = 0);  // a Proj
   T Assoc(T self, const Item& trait, std::string_view name, std::vector<T> args = {});  // <self as trait>::name
   Tri HasDerive(const Item& adt, const Item& trait);
+  Tri Derived(T t, const Bound& b, int depth);  // also what it asks of the parameters
   void InScope(const Item& scope, std::string_view method, Items& out);  // the traits with such a method
   bool fitting_ = false;
   bool FitImpl(const Item& impl, T self, const Bound* b, Subst& sub, Tri& sure, int depth);
   T Deref(T t);
   void Steps(T t, std::vector<T>& out);  // t, *t, ...
+  // What stands behind an operator: the method of its trait, or of the impl for these types. rhs: null: it has none.
+  Item Operator(const char* trait, std::string_view method, T self, T rhs, std::string_view instead = {});
   bool FindMethod(T recv, std::string_view name, const Item& scope, Callee& out);
   void AssocItem(T self, std::string_view name, uint8_t ns, const Item& scope, Found& out);  // Type::name
   Item InImpl(const Item& traitMember, T self, Subst* sub = nullptr);  // the member of the impl for it
@@ -325,6 +401,10 @@ class Check {
   string Print(T t, int depth = 0);
   string Label(const Item& i);
   string HoverText(const Item& i, T type);
+  string LabelOf(const Item& i);
+  string HoverOf(const Item& i, T type);
+  string NoMarks(string s, FileId f);
+  string DocBefore(FileId f, uint32_t pos, std::string_view self);
   string DocOf(const Item& i);
   std::shared_ptr<const string> TextOf(FileId f);
   string Around(const Item& i);
@@ -335,6 +415,25 @@ class Check {
   std::shared_ptr<Store> store;
 
  private:
+  struct Reach {  // of a macro, with those it calls
+    std::vector<std::shared_ptr<const MacroDef>> defs;
+    uint32_t gives = 0;
+  };
+  const Reach& ReachOf(const Item& macro, int depth = 0);
+  FileId MakeFile(FileId f, uint32_t import);
+  std::shared_ptr<Expansion> ExpandCall(FileId f, uint32_t import, bool full);
+  FileId AddMade(FileId f, uint32_t import, const MadeFile& made);
+  std::shared_ptr<const MacroDef> CalledIn(const std::vector<string>& path, const wstring* crateOf, const MacroDef& in, const Item& scope, uint32_t pos);
+  bool HasIdent(FileId f, uint32_t hash);
+  std::vector<Virtual> made_;
+  std::unordered_map<uint64_t, FileId> madeAt_;
+  std::unordered_map<uint64_t, Item> macroAt_;
+  std::unordered_set<uint64_t> busyMade_;
+  std::unordered_map<uint64_t, std::shared_ptr<const MacroDef>> defs_;
+  std::unordered_map<uint64_t, Reach> reach_;
+  std::unordered_map<FileId, std::vector<uint32_t>> idents_;
+  size_t madeBytes_ = 0;
+
   T Typed(ExprId e);
   T TypeOfNew(ExprId e);
   T PatternPart(ExprId e);

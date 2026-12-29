@@ -327,7 +327,7 @@ void Ctx::Members(T t, std::vector<std::pair<string, Found>>& out) {
     const Ty y = Y(p);
     if (y.k == K::Mod) {
       std::vector<std::pair<string, Ent>> v;
-      Exports(y.a, v, false);
+      Exports(y.a, v, false, 0, true);
       for (auto& [n, e] : v) out.push_back({n, {e, 0}});
       return;
     }

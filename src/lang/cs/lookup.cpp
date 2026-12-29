@@ -420,12 +420,12 @@ Hit Binder::ResolveTypeNode(Src* s, TypeId id, DeclId scope, int flags) {
         args.push_back(TypeAt(s, lists[t.args.first + i], scope, inner));
         bool n = a.kind == TypeKind::Named;
         names.push_back(n ? s->Str(a.name) : sv());
-        places.push_back(n ? a.nameSpan : Span());
+        places.push_back(n ? a.nameSpan : a.span);
         named |= n;
       }
       p.k = TK::Tuple, p.args = args;
       if (named) p.names = names;
-      if (named && s->file != kNone) p.places = places, p.src = s;
+      if (s->file != kNone) p.places = places, p.src = s;
       return one(Intern(p));
     }
     case TypeKind::Function: {

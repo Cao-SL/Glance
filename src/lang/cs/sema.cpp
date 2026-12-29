@@ -13,6 +13,7 @@ struct Meaning {  // what an identifier refers to
   std::vector<MemberRef> syms;
   std::vector<Place> places;
   sv item;  // Item1 of a tuple: declared by nobody
+  TyP tuple = nullptr;  // ... of this one
   std::vector<TyP> types;
   sv ns;
   bool isNs = false;
@@ -115,7 +116,7 @@ void OfExpr(Binder& b, ExprId e, Meaning& m) {
       m.syms = r.syms, m.places = r.places, m.value = r.ty;
       if (!m && x.kind == ExprKind::Member && r.ty) {
         const Res l = b.Bind(x.a);
-        if (l.k == Res::Value && l.ty && b.Unwrap(l.ty)->k == TK::Tuple) m.item = s->Str(x.name);
+        if (l.k == Res::Value && l.ty && b.Unwrap(l.ty)->k == TK::Tuple) m.item = s->Str(x.name), m.tuple = b.Unwrap(l.ty);
       }
       break;
     default: break;
@@ -420,6 +421,16 @@ class CSharpSema final : public Semantics {
     for (auto& x : m.places) a.Add(x);
     for (TyP t : m.types) a.Add(t);
     if (m.isNs) a.Namespace(m.ns);
+    if (out.empty() && m.tuple)  // of a library's signature: the field behind the name
+      for (size_t i = 0; i < m.tuple->args.size(); i++) {
+        const string field = "Item" + std::to_string(i + 1);
+        if (m.item != field && !(i < m.tuple->names.size() && m.tuple->names[i] == m.item)) continue;
+        auto& vt = b.FindTypes(s->view, "System", "ValueTuple", (int)m.tuple->args.size());
+        Binder::Found f;
+        if (vt.size() == 1) b.FindMembers(b.Named(vt[0], m.tuple->args), field, kNone, 0, f);
+        for (auto& x : f.all) a.Add(x);
+        break;
+      }
   }
 
   void TypeDefinition(const Query& q, std::vector<Target>& out) const override {
@@ -546,7 +557,11 @@ class CSharpSema final : public Semantics {
       // that can be seen from other files, inside a body only from this one.
       place = m.places[0].at, isLocal = true, home = m.places[0].s->file;
       if (Src* o = home == kNone ? nullptr : b->StubOf(home))
-        for (auto& t : o->u->types) isLocal &= t.kind != TypeKind::Named || t.nameSpan.pos != place.pos;
+        for (auto& t : o->u->types) {
+          if (t.kind == TypeKind::Named) isLocal &= t.nameSpan.pos != place.pos;
+          else if (t.kind == TypeKind::Tuple)  // an element without a name
+            for (uint32_t i = 0; i < t.args.count; i++) isLocal &= o->u->types[o->u->lists[t.args.first + i]].span.pos != place.pos;
+        }
       names.insert(string(m.places[0].name));
     }
     if (m.isNs) ns = m.ns, names.insert(ns.substr(ns.rfind('.') + 1));

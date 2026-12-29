@@ -13,6 +13,7 @@ class ExplorerView : public Pane {
   void CollapseAll();
   void NewEntry(bool folder);
   void SetActiveFile(const wstring& path);
+  bool RenameFile(const wstring& path, const wstring& name);  // as F2 there does; says itself what went wrong
   // the folder being looked for (Workbench::OpenFolder: a share slow to answer), said where no folder is open; "": none
   void SetConnecting(const wstring& dir);
   // File operations on the selection (keys, context menu). Copies/moves/deletes run through the shell on a worker

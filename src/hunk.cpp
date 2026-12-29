@@ -247,11 +247,14 @@ struct Ctx {
   const Request& q;
   wstring rel;  // relative to the repository root, '/' separated
   wstring qrel;
+  wstring from;  // the path of the old side: rel, or the old name of a renamed file
   Result res;
   explicit Ctx(const Request& r) : q(r) {
     rel = PathRel(q.path, q.top);
     std::replace(rel.begin(), rel.end(), L'\\', L'/');
     qrel = QuoteArg(rel);
+    from = q.from.empty() ? rel : PathRel(q.from, q.top);
+    std::replace(from.begin(), from.end(), L'\\', L'/');
   }
   // pathspecs are literal: a file named "a[1].txt" must not match anything else
   ProcResult Run(const wstring& args, const string* input = nullptr) {
@@ -276,15 +279,16 @@ struct Ctx {
     res.status = Result::Ok;
     return res;
   }
-  bool IndexEntry(Entry& e, wstring& err) {
+  bool IndexEntry(Entry& e, wstring& err) { return IndexEntry(e, err, rel); }
+  bool IndexEntry(Entry& e, wstring& err, const wstring& path) {
     e = {};
-    ProcResult r = Run(L"ls-files -s -z -- " + qrel);
+    ProcResult r = Run(L"ls-files -s -z -- " + QuoteArg(path));
     if (!r.ok()) {
       err = L"git ls-files 失败: " + Err(r);
       return false;
     }
     e.raw = r.out;
-    string want = Narrow(rel);
+    string want = Narrow(path);
     size_t p = 0;
     while (p < r.out.size()) {
       size_t z = r.out.find('\0', p);
@@ -300,11 +304,11 @@ struct Ctx {
     }
     return true;
   }
-  // HEAD's entry; false when there is none (new file, or no commit yet)
+  // HEAD's entry of the old side; false when there is none (new file, or no commit yet)
   bool HeadEntry(wstring& mode, wstring& sha) {
-    ProcResult r = Run(L"ls-tree -z HEAD -- " + qrel);
+    ProcResult r = Run(L"ls-tree -z HEAD -- " + QuoteArg(from));
     if (!r.ok()) return false;
-    string want = Narrow(rel);
+    string want = Narrow(from);
     size_t p = 0;
     while (p < r.out.size()) {
       size_t z = r.out.find('\0', p);
@@ -406,6 +410,13 @@ static Result StageOp(Ctx& c) {
   bool exists = IsFile(q.path);
   // only some lines: the whole-file cases below (untracked, deleted) then build an entry from the picked lines
   bool partial = !q.lines.empty() && !AllPicked(q.lines);
+  // renamed in the working tree (a new name git was told of with add -N): the old side is the old name's entry; the
+  // result goes to the new name
+  Entry old = e;
+  if (!q.from.empty()) {
+    if (!c.IndexEntry(old, err, c.from)) return c.Fail(err);
+    if (old.count != 1 || !e.count || !exists) return c.Stale();
+  }
   if (e.count == 0) {
     // not in the index (untracked): its only change block is the whole file
     if (!q.left.empty() || !exists) return c.Stale();
@@ -419,8 +430,8 @@ static Result StageOp(Ctx& c) {
   }
   string I;
   if (e.count) {
-    if (!Regular(e.mode)) return c.Fail(kSpecial);
-    if (!c.Blob(e.sha, I, err)) return c.Fail(err);
+    if (!Regular(old.mode)) return c.Fail(kSpecial);
+    if (!c.Blob(old.sha, I, err)) return c.Fail(err);
     if (Utf16(I)) return c.Fail(kUtf16);
     if (!Matches(I, q.left, q)) return c.Stale();
   }
@@ -452,7 +463,7 @@ static Result StageOp(Ctx& c) {
   wstring sha;
   if (!c.Hash(N, false, sha, err)) return c.Fail(err);
   // a new entry (part of an untracked file) is a regular file
-  wstring mode = e.count ? e.mode : wstring(L"100644");
+  wstring mode = e.count ? old.mode : wstring(L"100644");
   return c.UpdateIndex(e, L"update-index --add --cacheinfo " + QuoteArg(mode + L"," + sha + L"," + c.rel));
 }
 
@@ -500,9 +511,14 @@ static Result DiscardOp(Ctx& c) {
   if (!c.IndexEntry(e, err)) return c.Fail(err);
   if (e.count > 1 || e.stage != 0) return c.Fail(kConflict);
   if (e.count == 0) return c.Fail(L"未跟踪的文件在暂存区中没有可还原的版本。");
-  if (!Regular(e.mode)) return c.Fail(kSpecial);
+  Entry old = e;  // (of a file renamed in the working tree: the old name's)
+  if (!q.from.empty()) {
+    if (!c.IndexEntry(old, err, c.from)) return c.Fail(err);
+    if (old.count != 1 || !IsFile(q.path)) return c.Stale();
+  }
+  if (!Regular(old.mode)) return c.Fail(kSpecial);
   string I;
-  if (!c.Blob(e.sha, I, err)) return c.Fail(err);
+  if (!c.Blob(old.sha, I, err)) return c.Fail(err);
   if (Utf16(I)) return c.Fail(kUtf16);
   if (!Matches(I, q.left, q)) return c.Stale();
   if (!IsFile(q.path)) {
@@ -524,7 +540,7 @@ static Result DiscardOp(Ctx& c) {
   Lines li = SplitRaw(I), lw = SplitRaw(W);
   if ((int)li.v.size() != LineCount(q.left) || (int)lw.v.size() != LineCount(q.right)) return c.Fail(kStructure);
   // the index version as a checkout would write it (autocrlf, eol attributes, smudge filters)
-  ProcResult s = c.Run(L"cat-file --filters " + QuoteArg(L"--path=" + c.rel) + L" " + e.sha);
+  ProcResult s = c.Run(L"cat-file --filters " + QuoteArg(L"--path=" + c.rel) + L" " + old.sha);
   if (!s.ok()) return c.Fail(L"git cat-file 失败: " + Ctx::Err(s));
   string S = std::move(s.out);
   Lines ls = SplitRaw(S);

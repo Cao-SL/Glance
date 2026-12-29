@@ -135,7 +135,7 @@ string Binder::Describe(const Member& m) {
     case DeclKind::Namespace: return (d.flags & F_Ambient ? "module " : "package ") + name;
     case DeclKind::EnumMember: return "(enum constant) " + TypeName(Parent(m.sym)) + "." + name;
     case DeclKind::Field: {
-      if (d.flags & F_Implicit) return "(record component) " + typed() + " " + TypeName(Parent(m.sym)) + "." + name;
+      if (d.flags & F_Implicit && !(d.flags & F_Generator)) return "(record component) " + typed() + " " + TypeName(Parent(m.sym)) + "." + name;
       return access() + typed() + " " + Label(m);
     }
     case DeclKind::Method:
@@ -163,7 +163,7 @@ string Binder::Describe(const Member& m) {
   r += Label(m);
   if (d.flags & F_Record) {  // with its components
     Children(m.sym, [&](Sym c) {
-      if (D(c).kind != DeclKind::Constructor || !(D(c).flags & F_Implicit)) return;
+      if (D(c).kind != DeclKind::Constructor || !(D(c).flags & F_Implicit) || D(c).flags & F_Generator) return;
       const Sig& g = SigOf(c);
       r += "(";
       for (size_t i = 0; i < g.decls.size(); i++) {
@@ -354,7 +354,23 @@ string DocText(sv raw) {
 }
 }  // namespace
 
+string Binder::MadeBy(Sym s) {
+  const Src& x = SrcOf(s);
+  const Span at = D(s).doc;
+  string text;
+  Parsed p;
+  sv t;
+  if (x.text) t = *x.text;
+  else if (x.jar) x.jar->Text(x.path, text), t = text;
+  else if (p = ws.Bodies(x.file); p) t = *p.text;
+  if (at.end() > t.size()) return {};
+  t = t.substr(at.pos, at.len);
+  t = t.substr(0, t.find_first_of("( \t\r\n"));
+  return "@" + string(t.substr(std::max(t.rfind('.') + 1, (size_t)1)));  // (npos + 1 is 0)
+}
+
 string Binder::DocOf(Sym at) {
+  if (const Sym f = SourceOf(at)) at = f;
   std::vector<Sym> todo{at};
   std::unordered_set<uint64_t> seen;
   for (size_t i = 0; i < todo.size() && i < 20 && !Stopped(); i++) {

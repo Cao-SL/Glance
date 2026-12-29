@@ -1,0 +1,184 @@
+## plain search
+  searching=0 replacing=0 files=9 matches=16 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  bom.txt (1)
+    1:1 [needle]
+  dirty.txt (1)
+    1:1 [needle]
+  gbk.txt (1)
+    2:4 [needle]
+  mixed.txt (4)
+    1:1 [needle]
+    2:1 [needle]
+    3:1 [needle]
+    4:6 [needle]
+  sub\code.c (2)
+    1:5 [needle]
+    3:12 [needle]
+  sub\deep\skip.md (1)
+    1:1 [needle]
+  utf16.txt (1)
+    1:6 [needle]
+  utf16be.txt (1)
+    1:1 [needle]
+  utf8.txt (4)
+    1:6 [needle]
+    2:1 [Needle]
+    2:12 [needle]
+    3:1 [needle]
+## case, whole word, regular expression
+  searching=0 replacing=0 files=9 matches=15 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  searching=0 replacing=0 files=9 matches=15 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  searching=0 replacing=0 files=9 matches=14 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  searching=0 replacing=0 files=4 matches=6 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  bom.txt (1)
+    1:1 [needle é]
+  dirty.txt (1)
+    1:1 [needle here]
+  mixed.txt (3)
+    1:1 [needle lf]
+    2:1 [needle crlf]
+    3:1 [needle cr]
+  utf16be.txt (1)
+    1:1 [needle 中文内容]
+  error: 无效的正则表达式
+## non-ASCII text in every encoding
+  searching=0 replacing=0 files=5 matches=6 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  bom.txt (1)
+    2:1 [中文内容]
+  gbk.txt (2)
+    1:1 [中文内容]
+    3:1 [中文内容]
+  utf16.txt (1)
+    1:1 [中文内容]
+  utf16be.txt (1)
+    1:8 [中文内容]
+  utf8.txt (1)
+    1:1 [中文内容]
+## filters
+  searching=0 replacing=0 files=7 matches=13 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  bom.txt (1)
+  dirty.txt (1)
+  gbk.txt (1)
+  mixed.txt (4)
+  utf16.txt (1)
+  utf16be.txt (1)
+  utf8.txt (4)
+  searching=0 replacing=0 files=1 matches=2 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+  sub\code.c (2)
+## replacement shown before it is made
+  searching=0 replacing=0 files=9 matches=15 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=
+  bom.txt (1)
+    1:1 [needle] -> [<le-need>]
+  dirty.txt (1)
+    1:1 [needle] -> [<le-need>]
+  gbk.txt (1)
+    2:4 [needle] -> [<le-need>]
+  mixed.txt (4)
+    1:1 [needle] -> [<le-need>]
+    2:1 [needle] -> [<le-need>]
+    3:1 [needle] -> [<le-need>]
+    4:6 [needle] -> [<le-need>]
+  sub\code.c (2)
+    1:5 [needle] -> [<le-need>]
+    3:12 [needle] -> [<le-need>]
+  sub\deep\skip.md (1)
+    1:1 [needle] -> [<le-need>]
+  utf16.txt (1)
+    1:6 [needle] -> [<le-need>]
+  utf16be.txt (1)
+    1:1 [needle] -> [<le-need>]
+  utf8.txt (3)
+    1:6 [needle] -> [<le-need>]
+    2:12 [needle] -> [<le-need>]
+    3:1 [needle] -> [<le-need>]
+## replace one match, then a file
+  ok
+  searching=0 replacing=0 files=9 matches=14 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=已在 1 个文件中替换 1 处。
+  text\utf8.txt: bytes as expected
+  ok
+  searching=0 replacing=0 files=8 matches=13 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=已在 1 个文件中替换 1 处。
+  text\gbk.txt: bytes as expected
+## replace in all files (asks); unsaved text is left alone
+  ok
+  searching=0 replacing=0 files=1 matches=1 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=已在 7 个文件中替换 12 处。 1 个文件未修改: dirty.txt: 有未保存的更改，已跳过。
+  text\utf8.txt: bytes as expected
+  text\bom.txt: bytes as expected
+  text\utf16.txt: bytes as expected
+  text\utf16be.txt: bytes as expected
+  text\mixed.txt: bytes as expected
+  text\sub/code.c: bytes as expected
+  text\sub/deep/skip.md: bytes as expected
+  text\dirty.txt: bytes as expected
+  text\binary.bin: bytes as expected
+  tab=0.0 *dirty.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+## replace what the encoding cannot hold
+  searching=0 replacing=0 files=1 matches=1 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=
+  ok
+  searching=0 replacing=0 files=1 matches=1 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=未替换任何内容。 1 个文件未修改: gbk.txt: 文件编码 GBK 无法表示字符“😀”。
+  status=1 个文件未修改: gbk.txt: 文件编码 GBK 无法表示字符“😀”。
+  gbk.txt: unchanged
+## the encodings as the editor reads them
+  0.1 *bom.txt kind=text lang=plaintext enc=UTF-8 BOM eol=CRLF
+  0.2 *utf16.txt kind=text lang=plaintext enc=UTF-16 LE eol=CRLF
+  0.3 *utf16be.txt kind=text lang=plaintext enc=UTF-16 BE eol=CRLF
+  0.4 *mixed.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+## edit and save keeps encoding and line ends
+  text\utf16be.txt: bytes as expected
+  text\bom.txt: bytes as expected
+## find in the editor
+  cursor=0: line=5 col=9 sel=6
+  cursor=0: line=3 col=11 sel=6
+  cursor=0: line=5 col=9 sel=6
+  cursor=0: line=3 col=11 sel=6
+## fold and unfold
+  cursor=0: line=7 col=1 sel=0
+  cursor=0: line=2 col=5 sel=0
+## split the editor
+  groups=2
+  activeGroup=1
+  tab=0.0 dirty.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  tab=0.1 bom.txt kind=text lang=plaintext enc=UTF-8 BOM eol=CRLF
+  tab=0.2 *code.c kind=text lang=c enc=UTF-8 eol=LF
+  tab=0.3 utf16.txt kind=text lang=plaintext enc=UTF-16 LE eol=CRLF
+  tab=0.4 utf16be.txt kind=text lang=plaintext enc=UTF-16 BE eol=CRLF
+  tab=0.5 mixed.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  cursor=0: line=3 col=5 sel=0
+  tab=1.0 *code.c kind=text lang=c enc=UTF-8 eol=LF
+  cursor=1: line=1 col=1 sel=0
+  tab=0.2 *code.c kind=text lang=c enc=UTF-8 eol=LF dirty
+  tab=1.0 *code.c kind=text lang=c enc=UTF-8 eol=LF dirty
+  groups=1
+  tab=0.2 *code.c kind=text lang=c enc=UTF-8 eol=LF
+## ends
+  ended: 0
+## a lone CR ends a line, as in the editor
+  searching=0 replacing=0 files=2 matches=4 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=
+  cr.txt (2)
+    2:1 [needle] -> [pin]
+    3:1 [needle] -> [pin]
+  lone.txt (2)
+    2:1 [needle] -> [pin]
+    3:1 [needle] -> [pin]
+  *cr.txt
+  cursor=0: line=2 col=7 sel=6
+  *cr.txt
+  cursor=0: line=3 col=7 sel=6
+  *lone.txt
+  cursor=0: line=2 col=7 sel=6
+  *lone.txt
+  cursor=0: line=3 col=7 sel=6
+  searching=0 replacing=0 files=2 matches=3 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=已在 1 个文件中替换 1 处。
+  lone\lone.txt: bytes as expected
+  searching=0 replacing=0 files=2 matches=4 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=
+  cr.txt (2)
+    2:8 [two] -> [<two>\n]
+    3:8 [three] -> [<three>\n]
+  lone.txt (2)
+    2:8 [two] -> [<two>\n]
+    3:5 [three] -> [<three>\n]
+  ok
+  searching=0 replacing=0 files=0 matches=0 showReplace=1 replaceAllEnabled=0 skippedLarge=0 status=已在 2 个文件中替换 4 处。
+  lone.txt: one\rneedle <two>\n\npin <three>\n\n
+  cr.txt: one\rneedle <two>\r\rneedle <three>\r\r
+## ends again
+  ended: 0

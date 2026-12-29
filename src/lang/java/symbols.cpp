@@ -4,6 +4,7 @@
 #include <set>
 
 #include "../frontend.h"
+#include "lombok.h"
 
 namespace lang {
 const Frontend* JavaFrontend();
@@ -151,6 +152,7 @@ bool Binder::Open(FileId file) {
     module_ = ModuleFor(PathParent(path), ws.Root());
   }
   if (!lib_) lib_ = LibraryFor(module_->libs);
+  if (HasLombok(*p.unit)) p.unit = WithConfig(p.unit, *p.text, path, LombokConfigFor(PathParent(path)), cancel_);
   body_ = BodyIndexOf(p.unit);
   s->x = body_->x;
   const bool lib = s->jar != nullptr;
@@ -180,7 +182,11 @@ Src* Binder::Load(FileId f) {
   if (!Stopped())
     if (auto u = ws.Stub(f)) {
       auto s = std::make_unique<Src>();
-      s->file = f, s->x = IndexOf(u);
+      s->file = f;
+      if (HasLombok(*u))
+        if (const wstring path = ws.PathOf(f); const auto c = LombokConfigFor(PathParent(path)))
+          if (const Parsed p = ws.Bodies(f)) u = WithConfig(u, *p.text, path, c, cancel_);
+      s->x = IndexOf(u);
       r = Add(std::move(s));
     }
   return byFile_[f] = r;
@@ -226,7 +232,7 @@ Sym Binder::Outermost(Sym s) const {
 DeclId Binder::DeclAt(const Src& s, uint32_t pos) const {
   const auto& d = s.u->decls;
   const auto& o = s.x->order;
-  size_t a = 0, b = d.size();
+  size_t a = 0, b = o.empty() ? d.size() : o.size();
   while (a < b) {
     const size_t m = (a + b) / 2;
     if (d[o.empty() ? m : o[m]].span.pos <= pos) a = m + 1;
@@ -474,6 +480,7 @@ Binder::Named Binder::TypeOrPackage(const Src& s, TypeId id) {
   const Type& t = s.u->types[id];
   Named r;
   if (t.kind == TypeKind::Name) {
+    if (Ty f = t.nameSpan.len ? nullptr : Generated(s, s.u->Str(t.name), t.nameSpan.pos)) return {Meaning::Type, WithArgs(s, f, t), {}};
     if (Ty f = LookupType(s, s.u->Str(t.name), t.nameSpan.pos)) return {Meaning::Type, WithArgs(s, f, t), {}};
     r.kind = Meaning::Package, r.package = s.u->Str(t.name);
     return r;
@@ -586,7 +593,7 @@ Ty Binder::LookupType(const Src& s, sv name, uint32_t pos) {
   size_t n = 0;
   s.x->Named(name, [&](DeclId d) {
     const Decl& c = u.decls[d];
-    if (n == 16 || (c.kind != DeclKind::TypeParam && !TypeKindOf(c.kind))) return;
+    if (n == 16 || c.flags & F_Generator || (c.kind != DeclKind::TypeParam && !TypeKindOf(c.kind))) return;
     // (the parameters of all methods can have this name: only what is around here)
     if (c.kind == DeclKind::TypeParam ? pos >= u.decls[c.parent].span.pos && pos <= u.decls[c.parent].span.end() : !(c.flags & F_Local) || c.visible.has(pos)) own[n++] = d;
   });
@@ -686,7 +693,7 @@ const std::vector<Ty>& Binder::Supers(Sym cls) {
   }
   const bool known = complete;
   for (uint32_t k = 0; k < d.bases.count; k++) {
-    add(TypeIn(s, s.u->lists[d.bases.first + k]));
+    add(Renew(cls, TypeIn(s, s.u->lists[d.bases.first + k])));
     if (!k && !complete && d.kind == DeclKind::Class && d.type) missing = true;
   }
   missing |= !known;
@@ -798,7 +805,47 @@ Ty Binder::BoundOf(Sym p) {
   const Src& s = SrcOf(p);
   std::vector<Ty> v;
   for (uint32_t k = 0; k < d.bases.count; k++) v.push_back(TypeIn(s, s.u->lists[d.bases.first + k]));
-  return InterOf(std::move(v));
+  return Renew(p, InterOf(std::move(v)));
+}
+
+Ty Binder::Generated(const Src& s, sv name, uint32_t pos) {
+  Ty r = nullptr;
+  s.x->Named(name, [&](DeclId d) {
+    const Decl& x = s.u->decls[d];
+    if (r || !(x.flags & F_Generator) || x.doc.pos != pos) return;
+    if (x.kind == DeclKind::TypeParam) r = VarOf({s.id, d});
+    else if (x.kind == DeclKind::Class) r = ClassOf({s.id, d}, {});
+  });
+  return r;
+}
+
+Ty Binder::Renew(Sym s, Ty t) {
+  if (!t->var || !(D(s).flags & F_Generator)) return t;
+  if (D(s).kind == DeclKind::TypeParam) s = Parent(s);
+  std::vector<Ty> own = OwnParams(s), from, to;
+  if (const Sym p = Parent(s); own.empty() && !IsType(s) && p && IsType(p)) own = OwnParams(p);
+  if (own.empty()) return t;
+  std::function<void(Ty, int)> look = [&](Ty x, int depth) {
+    if (!x->var || depth > 20) return;
+    if (x->kind == TyKind::Var && std::find(own.begin(), own.end(), x) == own.end())
+      for (Ty o : own)
+        if (NameOf(o->sym) == NameOf(x->sym)) {
+          from.push_back(x), to.push_back(o);
+          break;
+        }
+    for (Ty a : x->args) look(a, depth + 1);
+  };
+  look(t, 0);
+  return Subst(t, from, to);
+}
+
+Sym Binder::SourceOf(Sym s) const {
+  Sym r;
+  if (!(D(s).flags & F_Generator) || D(s).kind != DeclKind::Method) return r;
+  const auto& all = SrcOf(s).u->decls;
+  for (DeclId d = 0; d < all.size() && !r; d++)
+    if (all[d].kind == DeclKind::Field && !(all[d].flags & F_Generator) && all[d].nameSpan.pos == D(s).nameSpan.pos) r = {s.src, d};
+  return r;
 }
 
 Ty Binder::Subst(Ty t, const std::vector<Ty>& params, const std::vector<Ty>& args) {
@@ -995,19 +1042,19 @@ const Binder::Sig& Binder::SigOf(Sym m) {
     if (d.kind == DeclKind::TypeParam) g.tparams.push_back(VarOf(c));
     if (d.kind != DeclKind::Param) return;
     g.decls.push_back(c);
-    g.params.push_back(TypeIn(s, d.type));
+    g.params.push_back(Renew(m, TypeIn(s, d.type)));
     g.varargs = (d.flags & F_Rest) != 0;
   });
   const Decl& d = D(m);
   if (d.kind == DeclKind::Constructor && d.flags & F_Partial) {  // compact: the parameters are those of the header
     Children(Parent(m), [&](Sym c) {
-      if (D(c).kind == DeclKind::Constructor && D(c).flags & F_Implicit && !(D(c).flags & F_Partial)) {
+      if (D(c).kind == DeclKind::Constructor && D(c).flags & F_Implicit && !(D(c).flags & (F_Partial | F_Generator))) {
         const Sig& h = SigOf(c);
         g.params = h.params, g.decls = h.decls, g.varargs = h.varargs;
       }
     });
   }
-  g.ret = d.kind == DeclKind::Constructor ? Self(Parent(m)) : d.kind == DeclKind::Method ? TypeIn(s, d.type) : IsType(m) ? Self(m) : unknown_;
+  g.ret = d.kind == DeclKind::Constructor ? Self(Parent(m)) : d.kind == DeclKind::Method ? Renew(m, TypeIn(s, d.type)) : IsType(m) ? Self(m) : unknown_;
   return sigs_[m] = std::move(g);
 }
 
@@ -1021,7 +1068,7 @@ void Binder::OwnMethods(Ty c, sv name, std::vector<Member>& out) {
   // the accessor of a record component that is written out hides the implicit one
   for (size_t i = from; i < out.size();) {
     const Sym m = out[i].sym;
-    const bool hidden = D(m).flags & F_Implicit && std::any_of(out.begin() + (ptrdiff_t)from, out.end(), [&](const Member& o) {
+    const bool hidden = D(m).flags & F_Implicit && !(D(m).flags & F_Generator) && std::any_of(out.begin() + (ptrdiff_t)from, out.end(), [&](const Member& o) {
                           return !(D(o.sym).flags & F_Implicit) && SigOf(o.sym).params.empty();
                         });
     if (hidden) out.erase(out.begin() + (ptrdiff_t)i);
@@ -1117,16 +1164,20 @@ void Binder::Methods(Ty t, sv name, std::vector<Member>& out) {
 void Binder::Constructors(Ty t, std::vector<Member>& out) {
   if (t->kind != TyKind::Class) return;
   Sym implicit, compact;
+  std::vector<Sym> made;
   const size_t from = out.size();
   Children(t->sym, [&](Sym c) {
     const Decl& d = D(c);
     if (d.kind != DeclKind::Constructor) return;
     if (d.flags & F_Partial) compact = c;
+    else if (d.flags & F_Generator) made.push_back(c);
     else if (d.flags & F_Implicit) implicit = c;
     else out.push_back({c, t});
   });
   if (compact) out.push_back({compact, t});
   else if (implicit && std::none_of(out.begin() + (ptrdiff_t)from, out.end(), [&](const Member& m) { return SameParams(m.sym, t, implicit, t); })) out.push_back({implicit, t});
+  for (Sym c : made)  // (broken code: one like it is there)
+    if (std::none_of(out.begin() + (ptrdiff_t)from, out.end(), [&](const Member& m) { return SameParams(m.sym, t, c, t); })) out.push_back({c, t});
   if (out.size() == from) out.push_back({t->sym, t});
 }
 
@@ -1226,6 +1277,12 @@ Key KeyOf(Binder& b, Sym s) {
   Key k;
   k.file = x.jar ? 1ull << 63 | std::hash<string>()(x.path) >> 1 ^ x.jar->Stamp() : x.file;
   k.pos = d.nameSpan.empty() ? d.span.pos : d.nameSpan.pos, k.kind = d.kind;
+  if (d.flags & F_Generator) {
+    uint32_t n = 1;
+    b.Children(s, [&](Sym c) { n += b.D(c).kind == DeclKind::Param; });
+    const Sym p = b.Parent(s);
+    k.made = (HashName(b.NameOf(s)) * 31 + n) * 31 + (p && b.IsType(p) ? HashName(b.NameOf(p)) : 0) | 1;
+  }
   return k;
 }
 

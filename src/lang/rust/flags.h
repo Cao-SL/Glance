@@ -5,6 +5,14 @@
 
 namespace lang::rust {
 
+inline uint32_t Hash(std::string_view s) {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : s) h = (h ^ c) * 16777619u;
+  return h < 16 ? h + 16 : h;  // (0..15: see Check::HeadOf)
+}
+// A name without r#
+inline std::string_view Plain(std::string_view s) { return s.starts_with("r#") ? s.substr(2) : s; }
+
 // ---- declarations
 constexpr uint32_t F_Cfg = F_Optional;       // behind #[cfg(..)] that only the build knows (a feature)
 constexpr uint32_t F_Off = F_Ambient;        // behind #[cfg(..)] that is false on 64-bit Windows
@@ -29,7 +37,9 @@ inline bool IsFn(DeclKind k) { return k == DeclKind::Function || k == DeclKind::
 
 // ---- imports
 constexpr uint32_t I_Cfg = I_Global, I_Off = I_System;
-constexpr uint32_t I_Restricted = I_TypeOnly;  // Reexport: pub(crate) and the like; Default (extern crate): #[macro_use]
+constexpr uint32_t I_Restricted = I_TypeOnly;  // Reexport: pub(crate) and the like; Default (extern crate): #[macro_use]; Side with a
+                                               // type (the call of a macro): what it holds is in the Unit already
+inline bool IsMacroCall(const Import& m) { return m.kind == ImportKind::Side && m.type; }
 
 // ---- expressions: Expr::op
 constexpr Op kPath = Op::Range;       // Member: a::b, not a.b

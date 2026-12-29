@@ -15,6 +15,93 @@ std::shared_ptr<const string> Check::TextOf(FileId f) {
   return texts_[f] = ws.Bodies(f).text;
 }
 
+// The names $crate has in what a macro makes, as those of the crates.
+string Check::NoMarks(string s, FileId f) {
+  if (!IsMade(f)) return s;
+  for (size_t p = 0; (p = s.find(kCratePrefix, p)) != s.npos;) {
+    size_t z = p + kCratePrefix.size();
+    const size_t k = strtoul(s.c_str() + z, nullptr, 10);
+    while (z < s.size() && isdigit((unsigned char)s[z])) z++;
+    const auto& srcs = MadeBy(f).x->srcs;
+    const FileId g = k < srcs.size() ? ws.FileAt(srcs[k]) : kNone;
+    auto c = g == kNone ? nullptr : project->Get(CrateOf(g));
+    s.replace(p, z - p, c ? c->name : string("crate"));
+  }
+  string r;  // (the pieces a macro puts together have spaces between them)
+  for (size_t k = 0; k < s.size(); k++) {
+    if (s[k] == ' ' && k + 1 < s.size() && (s[k + 1] == ',' || s[k + 1] == ')' || s[k + 1] == ';' || (s[k + 1] == ':' && (k + 2 >= s.size() || s[k + 2] != ':')))) continue;
+    r += s[k];
+  }
+  return r;
+}
+
+// The comment in front of a declaration that a macro makes, where its name is from.
+string Check::DocBefore(FileId f, uint32_t pos, sv self) {
+  auto text = TextOf(f);
+  if (!text || pos > text->size()) return {};
+  const string& t = *text;
+  auto lineOf = [&](size_t p) {
+    const size_t q = p ? t.rfind('\n', p - 1) : string::npos;
+    return q == string::npos ? (size_t)0 : q + 1;
+  };
+  size_t at = lineOf(pos);
+  {  // more in front of it on its line: A, B
+    const sv s = Cut(t, at, pos - at);
+    if (s.find_first_of(",;{}=") != s.npos) return {};
+  }
+  std::vector<sv> lines;
+  while (at) {
+    const size_t z = at - 1, b = lineOf(z);
+    sv s = Cut(t, b, z - b);
+    while (!s.empty() && isspace((unsigned char)s.back())) s.remove_suffix(1);
+    const size_t q = s.find_first_not_of(" \t");
+    const sv l = q == s.npos ? sv() : s.substr(q);
+    if (l.starts_with("///")) {
+      lines.push_back(l);
+    } else if (l.ends_with("*/")) {
+      const size_t o = t.rfind("/**", z);
+      if (o == string::npos || o < b) return {};
+      lines.push_back(l);
+    } else if (l.ends_with("]")) {  // an attribute: up to where it starts
+      int depth = 0;
+      size_t p = b + q + l.size();
+      while (p) {
+        const char c = t[--p];
+        if (c == ']') depth++;
+        if (c == '[' && !--depth) break;
+      }
+      if (!p || (t[p - 1] != '#' && t[p - 1] != ')' && t[p - 1] != '(')) break;
+      const size_t start = lineOf(p);
+      const sv a = Cut(t, p, b + q + l.size() - p);
+      if (a.starts_with("[doc")) {  // concat!("..", stringify!($T), ".."): what is written there
+        string r = "/// ";
+        for (size_t i = 0; i < a.size(); i++) {
+          if (a[i] == '"') {
+            for (i++; i < a.size() && a[i] != '"'; i++)
+              if (a[i] == '\\' && i + 1 < a.size()) r += a[++i] == 'n' ? ' ' : a[i];
+              else r += a[i];
+          } else if (a[i] == '$' && i + 1 < a.size() && a[i + 1] != '(') {
+            const size_t from = i + 1;
+            while (i + 1 < a.size() && (isalnum((unsigned char)a[i + 1]) || a[i + 1] == '_')) i++;
+            const sv n = a.substr(from, i + 1 - from);
+            if (n == "SelfT" || n == "Self") r += self.empty() ? n : self;
+            else if (!n.empty() && !islower((unsigned char)n[0])) r += n;  // (a remark that only some of them have)
+          }
+        }
+        lines.push_back(strings_.emplace_back(std::move(r)));
+      }
+      at = start;
+      continue;
+    } else if (!l.starts_with("//")) {
+      break;
+    }
+    at = b;
+  }
+  string s;
+  for (size_t k = lines.size(); k--;) s += lines[k], s += '\n';
+  return Tidy(s);
+}
+
 string Check::Print(T t, int depth) {
   t = Shallow(t);
   if (!t || depth > 8) return "_";
@@ -118,7 +205,7 @@ static string OneLine(sv s) {
 }
 
 // Behind the attributes and comments at the start of a declaration.
-static size_t SkipAttributes(sv s, size_t p, size_t end) {
+size_t SkipAttributes(sv s, size_t p, size_t end) {
   end = std::min(end, s.size());
   for (;;) {
     while (p < end && isspace((unsigned char)s[p])) p++;
@@ -169,7 +256,10 @@ string Check::Around(const Item& i) {
   return self + "::";
 }
 
-string Check::Label(const Item& i) {
+string Check::Label(const Item& i) { return NoMarks(LabelOf(i), i.f); }
+string Check::HoverText(const Item& i, T type) { return NoMarks(HoverOf(i, type), i.f); }
+
+string Check::LabelOf(const Item& i) {
   if (i.k == Item::Prim) return kPrims[i.d];
   if (i.k != Item::Decl) return {};
   if (i.d == kNone) return "mod " + string(NameOf(i));
@@ -199,7 +289,7 @@ string Check::Label(const Item& i) {
   }
 }
 
-string Check::HoverText(const Item& i, T type) {
+string Check::HoverOf(const Item& i, T type) {
   if (i.k == Item::Prim) return kPrims[i.d];
   if (i.k != Item::Decl) return {};
   if (i.d == kNone) return (HomeOf(i.f).parent ? "mod " : "crate ") + string(NameOf(i));
@@ -242,6 +332,14 @@ string Check::HoverText(const Item& i, T type) {
 
 string Check::DocOf(const Item& i) {
   if (i.k != Item::Decl) return {};
+  if (IsMade(i.f)) {
+    const Spot s = SpotOf(i);
+    if (IsMade(s.f)) return {};
+    const DeclId in = i.d == kNone ? kNone : D(i).parent;
+    const TypeId self = in != kNone && IsImpl(D({Item::Decl, i.f, in})) ? D({Item::Decl, i.f, in}).type : 0;
+    const Unit& u = *File(i.f)->u;
+    return DocBefore(s.f, s.name.pos, self ? Plain(u.Str(u.types[self].name)) : sv());
+  }
   auto t = TextOf(i.f);
   if (!t) return {};
   sv s;
@@ -262,7 +360,8 @@ string Check::DocOf(const Item& i) {
     }
     if (b != string::npos) s = Cut(*t, b, e - b);
     if (s.empty() && HomeOf(i.f).parent) {
-      const Item d{Item::Decl, HomeOf(i.f).parent.f, HomeOf(i.f).decl};
+      const Item d = ModOf(HomeOf(i.f));
+      if (!d || IsMade(d.f)) return d ? DocOf(d) : string();
       const Span q = D(d).doc;
       if (auto pt = TextOf(d.f); pt && q.len) return Tidy(Cut(*pt, q.pos, q.len));
     }

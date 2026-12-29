@@ -1,0 +1,11 @@
+flowchart TB
+  start([Start]) --> read[/Read the file/]
+  read --> ok{Valid?}
+  ok -->|yes| work[Work on it]
+  ok -->|no| fail((Stop))
+  subgraph loop [Repeat]
+    work --> next[Next line]
+    next --> work
+  end
+  next -.-> store[(Store)]
+  store ==> done([Done])

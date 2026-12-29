@@ -40,10 +40,13 @@ UnitIndex::UnitIndex(std::shared_ptr<const Unit> u) : unit(std::move(u)) {
   }
   std::sort(names.begin(), names.end());
   names.shrink_to_fit();
+  // (what is generated is nowhere in the text; it comes behind everything else)
+  size_t m = n;
+  while (m && d[m - 1].flags & F_Generator) m--;
   auto before = [](const Decl& a, const Decl& b) { return a.span.pos < b.span.pos; };
-  if (std::is_sorted(d.begin(), d.end(), before)) return;
-  order.resize(n);
-  for (size_t i = 0; i < n; i++) order[i] = (DeclId)i;
+  if (m == n && std::is_sorted(d.begin(), d.end(), before)) return;
+  order.resize(m);
+  for (size_t i = 0; i < m; i++) order[i] = (DeclId)i;
   std::sort(order.begin(), order.end(), [&](DeclId a, DeclId b) { return d[a].span.pos != d[b].span.pos ? d[a].span.pos < d[b].span.pos : a < b; });
 }
 

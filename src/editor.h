@@ -162,7 +162,14 @@ class EditorGroup : public Pane {
   bool SelectionLines(int& first, int& last) const;  // 1-based; false when nothing is selected
   wstring SelectedText() const;
   void TriggerSuggest(bool manual);
+  void SigTrigger(bool manual);  // shows the signature of the call around the caret (the parameter hint)
   void RefreshGitBase(Doc* d);  // re-read the index version of d (change markers)
+  // Actions that compare with the index version (editor_git.cpp). It is read again after every change of the repository:
+  // an action asked for meanwhile waits for it and then runs where it was asked for, unless the document changed.
+  enum class GitAct { None, StageLines, StageChange, RevertLines, RevertChange, NextChange, PrevChange };
+  bool GitBaseReady(GitAct a);   // false: `a` waits, or the reason why there is no such version was said
+  void GitBaseArrived(Doc* d);   // the reading for d ended: runs what waited for it
+  void RunGitAct(GitAct a);
   void UpdateChangeMarkers();
   void ClearChangePeek();
   sptr_t peekLine_ = -1;  // caret line of the change whose original lines are shown
@@ -191,6 +198,12 @@ class EditorGroup : public Pane {
   wstring TestTip(const wstring& arg);
   wstring TestSuggest();  // test hook: whether the completion list is up, and the list shown last ("members ..." / "words ...")
   wstring WordAtCaret() const;       // identifier under the caret
+  // for text that is not in the editor (the diff view): opens the file an import on this line names (col: in bytes)
+  static bool OpenImport(const string& L, int col, const Lang* lang, const wstring& path);
+  // hover tips as text: a resolver's answer; what is known by name (locs: not empty) of the word at byte `ws` of a
+  // text whose lines `lineOf` gives ("" when that is the definition itself)
+  static string TipText(string text, string doc);
+  static string NameTipText(const std::vector<sym::Location>& locs, int ws, const std::function<string(int)>& lineOf);
   void RefreshSemantic();            // re-color the visible range soon
   const sym::DocSymbols* Symbols();  // symbols of the current text document (nullptr if unsupported)
 
@@ -261,6 +274,13 @@ class EditorGroup : public Pane {
   string lastTip_;                        // the hover tip shown last (test hook)
   string lastSuggest_;                    // the completion list shown last (test hook)
 
+  struct {
+    GitAct act = GitAct::None;
+    std::weak_ptr<Doc> doc;
+    uint64_t version = 0;
+    sptr_t anchor = 0, caret = 0;
+    bool told = false;  // 正在读取… is shown
+  } gitWait_;
   // merge conflicts (see ConflictCount)
   std::vector<conflict::Block> conflicts_;  // of attached_, as of the last scan
   int conflictHover_ = -1;                  // inline action under the mouse: block * 8 + action, -1 none
@@ -283,6 +303,22 @@ class EditorGroup : public Pane {
 
   const sym::DocSymbols* EnsureSyms(Doc* d);
   void UpdateSemantic();
+  // colouring by meaning and the parameter hint (editor_lang.cpp)
+  struct LangUi;
+  std::shared_ptr<LangUi> lu_;
+  bool asking_ = false, askHeld_ = false;
+  LangUi& Lu();
+  void LangGone();  // another document, or none
+  void ApplySemantic(sptr_t from, const string& text, const std::vector<unsigned char>& styles,
+                     const std::vector<sym::SemSpan>& spans, sptr_t seenFrom, sptr_t seenTo);
+  bool SigOpen() const;
+  void SigClose();
+  void SigUpdate(bool answered = false);
+  bool SigPlaceAt(int& x, int& top, int& bottom, RECT& area) const;
+  void SigMoved();  // scrolled, resized, the completion list came or went
+  void SigSwitch(int dir);
+  bool SigKey(UINT vk, unsigned mods);
+  wstring LangRemote(const wstring& op, const wstring& arg);  // test hook ops tones, sig
   bool WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const;
   std::vector<sym::Location> DefinitionsAt(sptr_t pos, sptr_t* ws = nullptr, sptr_t* we = nullptr);
   bool GoToDefinitionAt(sptr_t pos);

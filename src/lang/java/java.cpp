@@ -46,14 +46,15 @@
 //  - A switch statement is a Switch with Op::Other and without results.
 //  - || is Op::Logical with Lit::Bool, ++ and -- are Unary with Lit::Number. Binary: name is the operator for Op::Arith.
 //  - Initializer blocks are nameless local methods, with bodies only.
+//  - What Lombok generates has F_Generator with F_Implicit, and comes behind everything else (lombok.h).
 //  - Methods outside of a class (compact source files): an implicit final class named after the file.
 #pragma optimize("s", on)
 #include "parser.h"
 
 namespace lang::java {
 
-Parser::Parser(std::string_view text, const ParseOptions& opt, Unit& u)
-    : text_(text), path_(opt.path), u_(u), bodies_(opt.bodies), cancel_(opt.cancel), in_(u, text.size() / 64) {}
+Parser::Parser(std::string_view text, const ParseOptions& opt, Unit& u, const LombokConfig* config)
+    : text_(text), path_(opt.path), u_(u), bodies_(opt.bodies), cancel_(opt.cancel), in_(u, text.size() / 64), config_(config) {}
 
 bool Parser::Run() {
   u_.bodies = bodies_;
@@ -66,6 +67,7 @@ bool Parser::Run() {
   }
   ParseUnit();
   if (cancelled_) return false;
+  AddLombok();
   auto before = [](const Ref& a, const Ref& b) { return a.span.pos < b.span.pos; };
   if (!std::is_sorted(u_.refs.begin(), u_.refs.end(), before)) std::stable_sort(u_.refs.begin(), u_.refs.end(), before);
   return true;

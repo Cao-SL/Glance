@@ -492,7 +492,7 @@ T Binder::ReturnType(DH fn, Env env) {
   return Subst(t, env);
 }
 
-std::vector<Mem> Binder::Pick(std::vector<Mem> group, const std::vector<T>& args, const std::vector<T>& targs, T obj, T* ret, bool* settled) {
+std::vector<Mem> Binder::Pick(std::vector<Mem> group, const std::vector<T>& args, const std::vector<T>& targs, T obj, T* ret, bool* settled, bool open) {
   struct Cand {
     Mem m;
     std::vector<int> rank;
@@ -513,7 +513,7 @@ std::vector<Mem> Binder::Pick(std::vector<Mem> group, const std::vector<T>& args
     size_t need = 0;
     bool pack = false;
     for (auto& p : s.ps) need += !p.optional && !p.pack, pack |= p.pack;
-    if (args.size() < need || (args.size() > s.ps.size() && !pack && !s.variadic)) continue;
+    if ((args.size() < need && !open) || (args.size() > s.ps.size() && !pack && !s.variadic)) continue;
     std::vector<std::pair<DH, T>> bound;
     std::vector<DH> own;
     if (IsFn(x.kind))
@@ -555,7 +555,7 @@ std::vector<Mem> Binder::Pick(std::vector<Mem> group, const std::vector<T>& args
           r = 1;
         } else {
           r = Match(pt, at, bound, true);
-          if (!r && Y(pt).k != K::Ptr && Y(pt).k != K::Class) r = 1;
+          if (!r && Y(pt).k != K::Ptr && Y(pt).k != K::Class && !(Y(pt).k == K::Arr && Y(at).k == K::Class)) r = 1;
           if (!r && Y(pt).k == K::Class && Y(at).k == K::Class) r = 0;
           if (r == 2) r = Y(p.t).k == K::Ref && pt & 1 && !(at & 1) ? 9 : Y(pt).k == K::Ptr && Y(at).k == K::Ptr && Y(pt).a & 1 && !(Y(at).a & 1) ? 9 : 10;
           if (Y(pt).k != K::Param) c.shape++;
@@ -747,13 +747,16 @@ const Binder::Call& Binder::BindCall(EH e) {
     c.v = Pick(group, c.args, targs, obj, &c.ret, &c.settled);
     if (c.v.empty()) {  // none can take them, as far as that is seen here
       c.v = group, c.settled = false;
-      std::vector<Mem> fit;
+      // (more: also the ones that take what is there and want further arguments: "std::max(1, " is not all there yet)
+      std::vector<Mem> fit, more;
       for (auto& m : group) {
         const Sig s = SigOf(m);
         size_t need = 0;
         bool pack = s.variadic;
         for (auto& p : s.ps) need += !p.optional && !p.pack, pack |= p.pack;
-        if (c.args.size() >= need && (c.args.size() <= s.ps.size() || pack)) fit.push_back(m);
+        if (c.args.size() > s.ps.size() && !pack) continue;
+        if (c.args.size() >= need) fit.push_back(m), more.push_back(m);
+        else if (!Pick({m}, c.args, targs, obj, nullptr, nullptr, true).empty()) more.push_back(m);
       }
       if (!fit.empty()) c.v = fit;
       c.ret = ReturnType(c.v[0].d, EnvIn(c.v[0].in));
@@ -763,6 +766,7 @@ const Binder::Call& Binder::BindCall(EH e) {
           break;
         }
       if (Depends(c.ret)) c.ret = 0;
+      if (!more.empty()) c.v = more;
     }
   }
   if (!c.ret && !c.v.empty() && c.v[0].in && InStd(c.v[0].d) && (Str(callee, y.name) == "emplace_back" || Str(callee, y.name) == "emplace_front"))

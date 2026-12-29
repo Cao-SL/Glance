@@ -95,6 +95,7 @@ std::shared_ptr<Data> Parse(const string& out) {
   auto data = std::make_shared<Data>();
   std::unordered_map<string, int> index;
   int cur = -1, finalLine = 0;
+  int more = 0;  // git ends lines at \n only: the lines the editor has more so far, one for each \r of its own
   size_t i = 0;
   while (i < out.size()) {
     size_t e = out.find('\n', i);
@@ -104,8 +105,12 @@ std::shared_ptr<Data> Parse(const string& out) {
     if (l.empty()) continue;
     if (l[0] == '\t') {
       if (cur >= 0 && finalLine >= 1) {
-        if ((int)data->lines.size() < finalLine) data->lines.resize(finalLine, -1);
-        data->lines[finalLine - 1] = cur;
+        const int first = finalLine - 1 + more;
+        l.remove_prefix(1);
+        for (size_t p = 0; (p = l.find('\r', p)) != l.npos; p++)
+          if (p + 1 < l.size() && l[p + 1]) more++;  // (last: \r\n; before a 0: UTF-16)
+        if ((int)data->lines.size() < finalLine + more) data->lines.resize(finalLine + more, -1);
+        std::fill(data->lines.begin() + first, data->lines.begin() + finalLine + more, cur);
       }
       continue;
     }

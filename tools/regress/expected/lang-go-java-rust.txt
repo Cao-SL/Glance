@@ -1,0 +1,565 @@
+## Go: parsing and index
+  go\main.go: ok bytes=263
+    stub:   decls=2 types=0 imports=3 idents=16 exprs=0 refs=0 errors=0
+    bodies: decls=5 types=7 imports=3 idents=16 exprs=28 refs=32 errors=0
+  go\shape\shape.go: ok bytes=436
+    stub:   decls=14 types=12 imports=1 idents=18 exprs=0 refs=0 errors=0
+    bodies: decls=17 types=12 imports=1 idents=18 exprs=27 refs=46 errors=0
+  files=2 decls=12
+## Go: go to definition
+  5:strings -> <library>\strings.go | package strings
+  7:shape -> shape.go:1:14 | package shape
+  11:Circle -> shape.go:11:12 | type Circle struct {
+  11:R -> shape.go:12:6 | R     float64
+  12:Shape -> shape.go:6:11 | type Shape interface {
+  13:Println -> <library>\print.go | func Println(a ...any) (n int, err error) {
+  13:Area -> shape.go:7:9 | Area() float64
+  13:ToUpper -> <library>\strings.go | func ToUpper(s string) string {
+  13:Name -> shape.go:17:21 | func (c Circle) Name() string  { return c.Label }
+  14:Biggest -> shape.go:19:13 | func Biggest[T Shape](items []T) T {
+  15:Label -> shape.go:13:10 | Label string
+## Go: implementations, references, types
+  6:Shape -> shape.go:11:12 | type Circle struct {
+  7:Area -> shape.go:16:21 | func (c Circle) Area() float64 { return math.Pi * c.R * c.R }
+  7:Area -> 4 in a list: [Area]() float64 | shape\shape.go:7 D ; if it.[Area]() > best.Area() { | shape\shape.go:22 ; if it.Area() > best.[Area]() { | shape\shape.go:22 ; fmt.Println(s.[Area](), strings.ToUpper(c.Name())) | main.go:13
+  13:Label -> 4 in a list: [Label] string | shape\shape.go:13 D ; func (c Circle) Name() string  { return c.[Label] } | shape\shape.go:17 ; c := shape.Circle{R: 2, [Label]: "round"} | main.go:11 ; fmt.Println(b.[Label]) | main.go:15
+  14:b -> shape.go:11:12 | type Circle struct {
+## Go: hover
+  14:b -> var b shape.Circle
+  13:ToUpper -> func strings.ToUpper(s string) string /  / ToUpper returns s with all letters mapped to their upper case.
+  14:Biggest -> func shape.Biggest[T shape.Shape](items []T) T
+  13:Area -> func (shape.Shape) Area() float64
+## Go: completion
+  c. -> Area Name R Label
+  s. -> Area Name
+  strings. -> Builder ToLower ToUpper
+  b. -> Area Name R Label
+## Go: every name
+  ok files=2
+  ok refs=32 answered=32
+  1:9 main -> main.go:1:9 Namespace package main
+  4:2 "fmt" -> <library>\print.go Namespace package fmt
+  5:2 "strings" -> <library>\strings.go Namespace package strings
+  7:2 "example.com/demo/shape" -> shape\shape.go:1:9 Namespace package shape
+  10:6 main -> main.go:10:6 Function main.main()
+  11:2 c -> main.go:11:2 Local c
+  11:7 shape -> main.go:7:2 Namespace import "example.com/demo/shape"
+  11:13 Circle -> shape\shape.go:11:6 Struct shape.Circle struct
+  11:20 R -> shape\shape.go:12:2 Field shape.Circle.R float64
+  11:26 Label -> shape\shape.go:13:2 Field shape.Circle.Label string
+  12:6 s -> main.go:12:6 Local s shape.Shape
+  12:8 shape -> main.go:7:2 Namespace import "example.com/demo/shape"
+  12:14 Shape -> shape\shape.go:6:6 Interface shape.Shape interface
+  12:22 c -> main.go:11:2 Local c
+  13:2 fmt -> main.go:4:2 Namespace import "fmt"
+  13:6 Println -> <library>\print.go Function fmt.Println(a ...any) (n int, err error)
+  13:14 s -> main.go:12:6 Local s shape.Shape
+  13:16 Area -> shape\shape.go:7:2 Method shape.Shape.Area() float64
+  13:24 strings -> main.go:5:2 Namespace import "strings"
+  13:32 ToUpper -> <library>\strings.go Function strings.ToUpper(s string) string
+  13:40 c -> main.go:11:2 Local c
+  13:42 Name -> shape\shape.go:17:17 Method shape.Circle.Name() string
+  14:2 b -> main.go:14:2 Local b
+  14:7 shape -> main.go:7:2 Namespace import "example.com/demo/shape"
+  14:13 Biggest -> shape\shape.go:19:6 Function shape.Biggest(items []T) T
+  14:23 shape -> main.go:7:2 Namespace import "example.com/demo/shape"
+  14:29 Circle -> shape\shape.go:11:6 Struct shape.Circle struct
+  14:36 c -> main.go:11:2 Local c
+  15:2 fmt -> main.go:4:2 Namespace import "fmt"
+  15:6 Println -> <library>\print.go Function fmt.Println(a ...any) (n int, err error)
+  15:14 b -> main.go:14:2 Local b
+  15:16 Label -> shape\shape.go:13:2 Field shape.Circle.Label string
+  ok files=2
+  ok refs=46 answered=46
+  1:9 shape -> shape\shape.go:1:9 Namespace package shape
+  3:8 "math" -> <library>\const.go Namespace package math
+  6:6 Shape -> shape\shape.go:6:6 Interface shape.Shape interface
+  7:2 Area -> shape\shape.go:7:2 Method shape.Shape.Area() float64
+  7:9 float64 -> <library>\builtin.go TypeAlias float64 float64
+  8:2 Name -> shape\shape.go:8:2 Method shape.Shape.Name() string
+  8:9 string -> <library>\builtin.go TypeAlias string string
+  11:6 Circle -> shape\shape.go:11:6 Struct shape.Circle struct
+  12:2 R -> shape\shape.go:12:2 Field shape.Circle.R float64
+  12:8 float64 -> <library>\builtin.go TypeAlias float64 float64
+  13:2 Label -> shape\shape.go:13:2 Field shape.Circle.Label string
+  13:8 string -> <library>\builtin.go TypeAlias string string
+  16:7 c -> shape\shape.go:16:7 Param c Circle
+  16:9 Circle -> shape\shape.go:11:6 Struct shape.Circle struct
+  16:17 Area -> shape\shape.go:16:17 Method shape.Circle.Area() float64
+  16:24 float64 -> <library>\builtin.go TypeAlias float64 float64
+  16:41 math -> shape\shape.go:3:8 Namespace import "math"
+  16:46 Pi -> <library>\const.go Variable math.Pi
+  16:51 c -> shape\shape.go:16:7 Param c Circle
+  16:53 R -> shape\shape.go:12:2 Field shape.Circle.R float64
+  16:57 c -> shape\shape.go:16:7 Param c Circle
+  16:59 R -> shape\shape.go:12:2 Field shape.Circle.R float64
+  17:7 c -> shape\shape.go:17:7 Param c Circle
+  17:9 Circle -> shape\shape.go:11:6 Struct shape.Circle struct
+  17:17 Name -> shape\shape.go:17:17 Method shape.Circle.Name() string
+  17:24 string -> <library>\builtin.go TypeAlias string string
+  17:41 c -> shape\shape.go:17:7 Param c Circle
+  17:43 Label -> shape\shape.go:13:2 Field shape.Circle.Label string
+  19:6 Biggest -> shape\shape.go:19:6 Function shape.Biggest(items []T) T
+  19:14 T -> shape\shape.go:19:14 TypeParam T
+  19:16 Shape -> shape\shape.go:6:6 Interface shape.Shape interface
+  19:23 items -> shape\shape.go:19:23 Param items []T
+  19:31 T -> shape\shape.go:19:14 TypeParam T
+  19:34 T -> shape\shape.go:19:14 TypeParam T
+  20:2 best -> shape\shape.go:20:2 Local best
+  20:10 items -> shape\shape.go:19:23 Param items []T
+  21:6 _ -> shape\shape.go:21:6 Local _
+  21:9 it -> shape\shape.go:21:9 Local it
+  21:21 items -> shape\shape.go:19:23 Param items []T
+  22:6 it -> shape\shape.go:21:9 Local it
+  22:9 Area -> shape\shape.go:7:2 Method shape.Shape.Area() float64
+  22:18 best -> shape\shape.go:20:2 Local best
+  22:23 Area -> shape\shape.go:7:2 Method shape.Shape.Area() float64
+  23:4 best -> shape\shape.go:20:2 Local best
+  23:11 it -> shape\shape.go:21:9 Local it
+  26:9 best -> shape\shape.go:20:2 Local best
+## Java: parsing and index
+  java\src\demo\Circle.java: ok bytes=230
+    stub:   decls=11 types=5 imports=0 idents=12 exprs=0 refs=0 errors=0
+    bodies: decls=11 types=7 imports=0 idents=12 exprs=9 refs=16 errors=0
+  java\src\demo\Main.java: ok bytes=599
+    stub:   decls=7 types=7 imports=2 idents=31 exprs=0 refs=0 errors=0
+    bodies: decls=13 types=14 imports=2 idents=31 exprs=54 refs=59 errors=0
+  java\src\demo\Shape.java: ok bytes=201
+    stub:   decls=5 types=3 imports=0 idents=7 exprs=0 refs=0 errors=0
+    bodies: decls=5 types=3 imports=0 idents=7 exprs=9 refs=10 errors=0
+  files=3 decls=18
+## Java: go to definition
+  3:ArrayList -> <library>\ArrayList.java | public class ArrayList<E> implements List<E> {
+  8:get -> <library>\List.java | E get(int index);
+  10:area -> Shape.java:5:16 | double area();
+  17:add -> <library>\List.java | boolean add(E e);
+  17:Circle -> Circle.java:3:21 | public record Circle(double r, String label) implements Shape {
+  18:biggest -> Main.java:7:39 | static <T extends Shape> T biggest(List<T> items) {
+  19:println -> <library>\PrintStream.java | public void println(String x) {}
+  19:describe -> Shape.java:7:28 | default String describe() {
+  19:label -> Circle.java:3:44 | public record Circle(double r, String label) implements Shape {
+  19:trim -> <library>\String.java | public String trim() { return this; }
+  20:stream -> <library>\Collection.java | default Stream<E> stream() { return null; }
+  20:map -> <library>\Stream.java | <R> Stream<R> map(Function<? super T, ? extends R> mapper);
+## Java: implementations, references
+  4:Shape -> Circle.java:3:21 | public record Circle(double r, String label) implements Shape {
+  5:area -> Circle.java:5:23 | public double area() {
+  5:area -> 5 in a list: double [area](); | src\demo\Shape.java:5 D ; return name().toUpperCase() + " " + [area](); | src\demo\Shape.java:8 ; public double [area]() { | src\demo\Circle.java:5 D ; if (it.[area]() > best.area()) best = it; | src\demo\Main.java:10 ; if (it.area() > best.[area]()) best = it; | src\demo\Main.java:10
+  4:Shape -> 3 in a list: public interface [Shape] { | src\demo\Shape.java:4 D ; public record Circle(double r, String label) implements [Shape] { | src\demo\Circle.java:3 ; static <T extends [Shape]> T biggest(List<T> items) { | src\demo\Main.java:7
+## Java: hover
+  18:b -> (local) Circle b
+  18:biggest -> static <T extends Shape> T Main.biggest(List<T> items)
+  19:trim -> public String String.trim() /  / Without the white space at both ends.
+  20:map -> public abstract <R> Stream<R> Stream<Circle>.map(Function<? super Circle, ? extends R> mapper) /  / The results of a function on every element.
+  20:c -> (parameter) Circle c
+## Java: completion
+  b. -> r label area name getClass hashCode equals toString describe
+  all. -> add get size stream
+  Math. -> PI sqrt max
+  b.label(). -> length charAt compareTo trim toUpperCase isEmpty getClass hashCode equals toString valueOf join
+  String:: -> length charAt compareTo trim toUpperCase isEmpty valueOf join getClass hashCode equals toString
+## Java: every name
+  ok files=3
+  ok refs=59 answered=56
+  1:9 demo ->
+  3:8 java.util ->
+  3:18 ArrayList -> <library>\ArrayList.java Class java.util.ArrayList<E>
+  4:8 java.util ->
+  4:18 List -> <library>\List.java Interface java.util.List<E>
+  6:14 Main -> src\demo\Main.java:6:14 Class demo.Main
+  7:13 T -> src\demo\Main.java:7:13 TypeParam T
+  7:23 Shape -> src\demo\Shape.java:4:18 Interface demo.Shape
+  7:30 T -> src\demo\Main.java:7:13 TypeParam T
+  7:32 biggest -> src\demo\Main.java:7:32 Method Main.biggest(List<T> items)
+  7:40 List -> <library>\List.java Interface java.util.List<E>
+  7:45 T -> src\demo\Main.java:7:13 TypeParam T
+  7:48 items -> src\demo\Main.java:7:48 Param items
+  8:9 T -> src\demo\Main.java:7:13 TypeParam T
+  8:11 best -> src\demo\Main.java:8:11 Local best
+  8:18 items -> src\demo\Main.java:7:48 Param items
+  8:24 get -> <library>\List.java Method List<T>.get(int index)
+  9:14 T -> src\demo\Main.java:7:13 TypeParam T
+  9:16 it -> src\demo\Main.java:9:16 Local it
+  9:21 items -> src\demo\Main.java:7:48 Param items
+  10:17 it -> src\demo\Main.java:9:16 Local it
+  10:20 area -> src\demo\Shape.java:5:12 Method Shape.area()
+  10:29 best -> src\demo\Main.java:8:11 Local best
+  10:34 area -> src\demo\Shape.java:5:12 Method Shape.area()
+  10:42 best -> src\demo\Main.java:8:11 Local best
+  10:49 it -> src\demo\Main.java:9:16 Local it
+  12:16 best -> src\demo\Main.java:8:11 Local best
+  15:24 main -> src\demo\Main.java:15:24 Method Main.main(String[] args)
+  15:29 String -> <library>\String.java Class java.lang.String
+  15:38 args -> src\demo\Main.java:15:38 Param args
+  16:9 List -> <library>\List.java Interface java.util.List<E>
+  16:14 Circle -> src\demo\Circle.java:3:15 Class demo.Circle
+  16:22 all -> src\demo\Main.java:16:22 Local all
+  16:32 ArrayList -> <library>\ArrayList.java Constructor ArrayList()
+  17:9 all -> src\demo\Main.java:16:22 Local all
+  17:13 add -> <library>\List.java Method List<Circle>.add(Circle e)
+  17:21 Circle -> src\demo\Circle.java:3:15 Constructor Circle(double r, String label)
+  18:9 Circle -> src\demo\Circle.java:3:15 Class demo.Circle
+  18:16 b -> src\demo\Main.java:18:16 Local b
+  18:20 biggest -> src\demo\Main.java:7:32 Method Main.biggest(List<T> items)
+  18:28 all -> src\demo\Main.java:16:22 Local all
+  19:9 System -> <library>\System.java Class java.lang.System
+  19:16 out -> <library>\System.java Field System.out
+  19:20 println -> <library>\PrintStream.java Method PrintStream.println(String x)
+  19:28 b -> src\demo\Main.java:18:16 Local b
+  19:30 describe -> src\demo\Shape.java:7:20 Method Shape.describe()
+  19:43 b -> src\demo\Main.java:18:16 Local b
+  19:45 label -> src\demo\Circle.java:3:39 Method Circle.label()
+  19:53 trim -> <library>\String.java Method String.trim()
+  20:9 all -> src\demo\Main.java:16:22 Local all
+  20:13 stream -> <library>\Collection.java Method Collection<Circle>.stream()
+  20:22 map -> <library>\Stream.java Method Stream<Circle>.map(Function<? super Circle, ? extends R> mapper)
+  20:26 c -> src\demo\Main.java:20:26 Param c
+  20:31 c -> src\demo\Main.java:20:26 Param c
+  20:33 label -> src\demo\Circle.java:3:39 Method Circle.label()
+  20:42 forEach -> <library>\Stream.java Method Stream<String>.forEach(Consumer<? super String> action)
+  20:50 System -> <library>\System.java Class java.lang.System
+  20:57 out -> <library>\System.java Field System.out
+  20:62 println -> <library>\PrintStream.java Method PrintStream.println(String x)
+  ok files=3
+  ok refs=16 answered=15
+  1:9 demo ->
+  3:15 Circle -> src\demo\Circle.java:3:15 Class demo.Circle
+  3:29 r -> src\demo\Circle.java:3:29 Param r
+  3:32 String -> <library>\String.java Class java.lang.String
+  3:39 label -> src\demo\Circle.java:3:39 Param label
+  3:57 Shape -> src\demo\Shape.java:4:18 Interface demo.Shape
+  4:6 Override -> <library>\Override.java Interface java.lang.Override
+  5:19 area -> src\demo\Circle.java:5:19 Method Circle.area()
+  6:16 Math -> <library>\Math.java Class java.lang.Math
+  6:21 PI -> <library>\Math.java Field Math.PI
+  6:26 r -> src\demo\Circle.java:3:29 Field Circle.r
+  6:30 r -> src\demo\Circle.java:3:29 Field Circle.r
+  9:6 Override -> <library>\Override.java Interface java.lang.Override
+  10:12 String -> <library>\String.java Class java.lang.String
+  10:19 name -> src\demo\Circle.java:10:19 Method Circle.name()
+  11:16 label -> src\demo\Circle.java:3:39 Field Circle.label
+## Rust: parsing and index
+  rust\src\main.rs: ok bytes=521
+    stub:   decls=5 types=12 imports=3 idents=29 exprs=0 refs=0 errors=0
+    bodies: decls=12 types=15 imports=3 idents=29 exprs=65 refs=54 errors=0
+  rust\src\shape.rs: ok bytes=569
+    stub:   decls=19 types=28 imports=1 idents=18 exprs=0 refs=0 errors=0
+    bodies: decls=19 types=29 imports=1 idents=18 exprs=34 refs=53 errors=0
+  files=2 decls=13
+## Rust: go to definition
+  1:shape -> shape.rs:1:1 | use std::f64::consts::PI;
+  3:Circle -> shape.rs:12:18 | pub struct Circle {
+  9:area -> shape.rs:5:12 | fn area(&self) -> f64;
+  17:Circle -> shape.rs:12:18 | pub struct Circle {
+  17:new -> shape.rs:18:15 | pub fn new(r: f64, label: &str) -> Self {
+  19:biggest -> main.rs:6:11 | fn biggest<T: Shape>(items: &[T]) -> &T {
+  20:describe -> shape.rs:7:16 | fn describe(&self) -> String {
+  22:label -> shape.rs:14:14 | pub label: String,
+## Rust: go to definition in the library
+  4:HashMap -> <library>\map.rs | pub struct HashMap<
+  18:vec -> <library>\macros.rs | macro_rules! vec {
+  20:println -> <library>\macros.rs | macro_rules! println {
+  21:new -> <library>\map.rs | pub fn new() -> HashMap<K, V, RandomState> {
+  22:insert -> <library>\map.rs | pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+  22:trim -> <library>\mod.rs | pub fn trim(&self) -> &str {
+  23:len -> <library>\mod.rs | pub const fn len(&self) -> usize {
+## Rust: implementations, references
+  4:Shape -> shape.rs:23:22 | impl Shape for Circle {
+  5:area -> 6 in a list: fn [area](&self) -> f64; | src\shape.rs:5 D ; format!("{} {}", self.name().to_uppercase(), self.[area]()) | src\shape.rs:8 ; fn [area](&self) -> f64 { | src\shape.rs:24 D ; if it.[area]() > best.area() { | src\main.rs:9 ; if it.area() > best.[area]() { | src\main.rs:9 ; m.insert(b.label.trim().to_string(), b.[area]()); | src\main.rs:22
+  14:label -> 4 in a list: pub [label]: String, | src\shape.rs:14 D ; Circle { r, [label]: label.to_string() } | src\shape.rs:19 ; self.[label].clone() | src\shape.rs:28 ; m.insert(b.[label].trim().to_string(), b.area()); | src\main.rs:22
+## Rust: hover
+  19:b -> (local) b: &Circle
+  19:biggest -> fn biggest<T: Shape>(items: &[T]) -> &T
+  21:m -> (local) m: HashMap<String, f64>
+  22:trim -> pub fn str::trim(&self) -> &str /  / Returns a string slice with leading and trailing whitespace removed. /  / 'Whitespace' is defined according to the terms of the Unicode Derived / Core Property `White_Space`, which includes newlines. /  / # Examples /  / ``` / let s = "\n Hello\tworld\t\n"; /  / assert_eq!("Hello\tworld", s.trim()); / ```
+  23:n -> (local) n: usize
+## Rust: completion
+  b. -> area name describe
+  all. -> push len
+  m. -> capacity keys into_keys values values_mut into_values iter iter_mut len is_empty drain extract_if
+  Circle:: -> new area
+  b.label. -> push_str
+## Rust: every name
+  ok files=2
+  ok refs=54 answered=53
+  1:5 shape -> src\shape.rs:1:1 Namespace mod shape
+  3:5 shape -> src\shape.rs:1:1 Namespace mod shape
+  3:13 Circle -> src\shape.rs:12:12 Struct struct Circle
+  3:21 Shape -> src\shape.rs:4:11 Interface trait Shape
+  4:5 std -> <library>\lib.rs Namespace mod std
+  4:10 collections -> <library>\mod.rs Namespace mod collections
+  4:23 HashMap -> <library>\map.rs Struct struct HashMap
+  6:4 biggest -> src\main.rs:6:4 Function biggest<T: Shape>(items: &[T]) -> &T
+  6:12 T -> src\main.rs:6:12 TypeParam T
+  6:15 Shape -> src\shape.rs:4:11 Interface trait Shape
+  6:22 items -> src\main.rs:6:22 Param items: &[T]
+  6:31 T -> src\main.rs:6:12 TypeParam T
+  6:39 T -> src\main.rs:6:12 TypeParam T
+  7:13 best -> src\main.rs:7:13 Local best
+  7:21 items -> src\main.rs:6:22 Param items: &[T]
+  8:9 it -> src\main.rs:8:9 Local it
+  8:15 items -> src\main.rs:6:22 Param items: &[T]
+  9:12 it -> src\main.rs:8:9 Local it
+  9:15 area -> src\shape.rs:5:8 Method Shape::area(&self) -> f64
+  9:24 best -> src\main.rs:7:13 Local best
+  9:29 area -> src\shape.rs:5:8 Method Shape::area(&self) -> f64
+  10:13 best -> src\main.rs:7:13 Local best
+  10:20 it -> src\main.rs:8:9 Local it
+  13:5 best -> src\main.rs:7:13 Local best
+  16:4 main -> src\main.rs:16:4 Function main()
+  17:9 c -> src\main.rs:17:9 Local c
+  17:13 Circle -> src\shape.rs:12:12 Struct struct Circle
+  17:21 new -> src\shape.rs:18:12 Method Circle::new(r: f64, label: &str) -> Self
+  18:9 all -> src\main.rs:18:9 Local all
+  18:15 vec -> <library>\macros.rs Macro vec!
+  18:20 c -> src\main.rs:17:9 Local c
+  19:9 b -> src\main.rs:19:9 Local b
+  19:13 biggest -> src\main.rs:6:4 Function biggest<T: Shape>(items: &[T]) -> &T
+  19:22 all -> src\main.rs:18:9 Local all
+  20:5 println -> <library>\macros.rs Macro println!
+  20:20 b -> src\main.rs:19:9 Local b
+  20:22 describe -> src\shape.rs:7:8 Method Shape::describe(&self) -> String
+  21:13 m -> src\main.rs:21:13 Local m: HashMap<String, f64>
+  21:16 HashMap -> <library>\map.rs Struct struct HashMap
+  21:24 String -> <library>\string.rs Struct struct String
+  21:32 f64 ->
+  21:39 HashMap -> <library>\map.rs Struct struct HashMap
+  21:48 new -> <library>\map.rs Method HashMap<K, V, RandomState>::new() -> HashMap<K, V, RandomState>
+  22:5 m -> src\main.rs:21:13 Local m: HashMap<String, f64>
+  22:7 insert -> <library>\map.rs Method HashMap<K, V, S, A>::insert(&mut self, k: K, v: V) -> Option<V>
+  22:14 b -> src\main.rs:19:9 Local b
+  22:16 label -> src\shape.rs:14:9 Field Circle::label: String
+  22:22 trim -> <library>\mod.rs Method str::trim(&self) -> &str
+  22:29 to_string -> <library>\string.rs Method <T as ToString>::to_string(&self) -> String
+  22:42 b -> src\main.rs:19:9 Local b
+  22:44 area -> src\shape.rs:24:8 Method <Circle as Shape>::area(&self) -> f64
+  23:9 n -> src\main.rs:23:9 Local n
+  23:13 all -> src\main.rs:18:9 Local all
+  23:17 len -> <library>\mod.rs Method Vec<T, A>::len(&self) -> usize
+  ok files=2
+  ok refs=53 answered=48
+  1:5 std -> <library>\lib.rs Namespace mod std
+  1:10 f64 -> <library>\f64.rs Namespace mod f64
+  1:15 consts -> <library>\f64.rs Namespace mod consts
+  1:23 PI -> <library>\f64.rs Variable PI: f64
+  4:11 Shape -> src\shape.rs:4:11 Interface trait Shape
+  5:8 area -> src\shape.rs:5:8 Method Shape::area(&self) -> f64
+  5:14 self -> src\shape.rs:5:14 Param self: &self
+  5:23 f64 ->
+  6:8 name -> src\shape.rs:6:8 Method Shape::name(&self) -> String
+  6:14 self -> src\shape.rs:6:14 Param self: &self
+  6:23 String -> <library>\string.rs Struct struct String
+  7:8 describe -> src\shape.rs:7:8 Method Shape::describe(&self) -> String
+  7:18 self -> src\shape.rs:7:18 Param self: &self
+  7:27 String -> <library>\string.rs Struct struct String
+  8:9 format -> <library>\macros.rs Macro format!
+  8:26 self -> src\shape.rs:7:18 Param self: &self
+  8:31 name -> src\shape.rs:6:8 Method Shape::name(&self) -> String
+  8:38 to_uppercase -> <library>\str.rs Method str::to_uppercase(&self) -> String
+  8:54 self -> src\shape.rs:7:18 Param self: &self
+  8:59 area -> src\shape.rs:5:8 Method Shape::area(&self) -> f64
+  12:12 Circle -> src\shape.rs:12:12 Struct struct Circle
+  13:9 r -> src\shape.rs:13:9 Field Circle::r: f64
+  13:12 f64 ->
+  14:9 label -> src\shape.rs:14:9 Field Circle::label: String
+  14:16 String -> <library>\string.rs Struct struct String
+  17:6 Circle -> src\shape.rs:12:12 Struct struct Circle
+  18:12 new -> src\shape.rs:18:12 Method Circle::new(r: f64, label: &str) -> Self
+  18:16 r -> src\shape.rs:18:16 Param r: f64
+  18:19 f64 ->
+  18:24 label -> src\shape.rs:18:24 Param label: &str
+  18:32 str ->
+  18:40 Self -> src\shape.rs:12:12 Struct struct Circle
+  19:9 Circle -> src\shape.rs:12:12 Struct struct Circle
+  19:18 r -> src\shape.rs:13:9 Field Circle::r: f64 | src\shape.rs:18:16 Param r: f64
+  19:21 label -> src\shape.rs:14:9 Field Circle::label: String
+  19:28 label -> src\shape.rs:18:24 Param label: &str
+  19:34 to_string -> <library>\string.rs Method <T as ToString>::to_string(&self) -> String
+  23:6 Shape -> src\shape.rs:4:11 Interface trait Shape
+  23:16 Circle -> src\shape.rs:12:12 Struct struct Circle
+  24:8 area -> src\shape.rs:24:8 Method <Circle as Shape>::area(&self) -> f64
+  24:14 self -> src\shape.rs:24:14 Param self: &self
+  24:23 f64 ->
+  25:9 PI -> <library>\f64.rs Variable PI: f64
+  25:14 self -> src\shape.rs:24:14 Param self: &self
+  25:19 r -> src\shape.rs:13:9 Field Circle::r: f64
+  25:23 self -> src\shape.rs:24:14 Param self: &self
+  25:28 r -> src\shape.rs:13:9 Field Circle::r: f64
+  27:8 name -> src\shape.rs:27:8 Method <Circle as Shape>::name(&self) -> String
+  27:14 self -> src\shape.rs:27:14 Param self: &self
+  27:23 String -> <library>\string.rs Struct struct String
+  28:9 self -> src\shape.rs:27:14 Param self: &self
+  28:14 label -> src\shape.rs:14:9 Field Circle::label: String
+  28:20 clone -> <library>\string.rs Method <String as Clone>::clone(&self) -> Self
+## Rust: braces in constant arguments
+  rustparse\a.rs: ok bytes=83
+    stub:   decls=2 types=10 imports=0 idents=6 exprs=0 refs=0 errors=0
+    bodies: decls=2 types=12 imports=0 idents=6 exprs=2 refs=11 errors=0
+  rustparse\b.rs: ok bytes=54
+    stub:   decls=2 types=7 imports=0 idents=4 exprs=0 refs=0 errors=0
+    bodies: decls=2 types=7 imports=0 idents=4 exprs=1 refs=7 errors=0
+  rustparse\c.rs: ok bytes=32
+    stub:   decls=2 types=3 imports=0 idents=3 exprs=0 refs=0 errors=0
+    bodies: decls=2 types=3 imports=0 idents=3 exprs=2 refs=4 errors=0
+## Rust macros: parsing and index
+  rustmacro\src\main.rs: ok bytes=1000
+    stub:   decls=10 types=10 imports=5 idents=38 exprs=0 refs=0 errors=0
+    bodies: decls=15 types=13 imports=5 idents=38 exprs=65 refs=54 errors=0
+  rustmacro\src\other.rs: ok bytes=119
+    stub:   decls=2 types=7 imports=2 idents=10 exprs=0 refs=0 errors=0
+    bodies: decls=3 types=7 imports=2 idents=10 exprs=15 refs=17 errors=0
+  rustmacro\src\shapes.rs: ok bytes=494
+    stub:   decls=8 types=7 imports=1 idents=18 exprs=0 refs=0 errors=0
+    bodies: decls=8 types=7 imports=1 idents=18 exprs=6 refs=14 errors=0
+  files=3 decls=15
+## Rust macros: from a use
+  31:Circle -> shapes.rs:23:15 | shapes!(Circle Square);
+  31:r -> shapes.rs:18:39 | ($($n:ident)*) => { $(shape!($n, r);)* };
+  33:area#1 -> shapes.rs:12:20 | fn area(&self, scale: u32) -> u32 { twice(self.$field) * scale }
+  34:make -> main.rs:23:24 | pub fn make() -> Self { let first = $start; $name { count: helper(first) } }
+  36:next -> main.rs:24:24 | pub fn next(&mut self) -> u32 { self.count += 1; self.count }
+  39:x -> main.rs:17:19 | getters!(Point { x: i32, y: i32 });
+  4:clone -> <library>\clone.rs | fn clone(&self) -> Self;
+  5:area -> shapes.rs:12:20 | fn area(&self, scale: u32) -> u32 { twice(self.$field) * scale }
+  5:r#2 -> shapes.rs:18:39 | ($($n:ident)*) => { $(shape!($n, r);)* };
+  33:area -> 4 in a list: println!("{} {}", c.[area](2), s.area(3)); | src\main.rs:33 ; println!("{} {}", c.area(2), s.[area](3)); | src\main.rs:33 ; d.[area](1) + c.r + d.r | src\other.rs:5 ; fn [area](&self, scale: u32) -> u32 { twice(self.$field) * scale } | src\shapes.rs:12 D
+  36:next -> 3 in a list: pub fn [next](&mut self) -> u32 { self.count += 1; self.count } | src\main.rs:24 D ; h.[next](); | src\main.rs:36 ; m.[next](); | src\main.rs:37
+  39:x -> 2 in a list: getters!(Point { [x]: i32, y: i32 }); | src\main.rs:17 D ; println!("{} {} {}", p.[x](), p.y(), other::sum(&c)); | src\main.rs:39
+## Rust macros: from the macro
+  10:$name -> 2 in a list: struct Circle | src\shapes.rs:23 ; struct Square | src\shapes.rs:23 |
+  10:$field -> shapes.rs:18:39 | ($($n:ident)*) => { $(shape!($n, r);)* };
+  12:area -> shapes.rs:12:20 | fn area(&self, scale: u32) -> u32 { twice(self.$field) * scale }
+  12:twice -> shapes.rs:21:9 | fn twice(n: u32) -> u32 { n * 2 }
+  12:$field -> shapes.rs:18:39 | ($($n:ident)*) => { $(shape!($n, r);)* };
+  12:scale#2 -> shapes.rs:12:33 | fn area(&self, scale: u32) -> u32 { twice(self.$field) * scale }
+  18:shape -> shapes.rs:6:19 | macro_rules! shape {
+  2:Area -> 2 in a list: impl Area for Circle | src\shapes.rs:23 ; impl Area for Square | src\shapes.rs:23 |
+  3:area -> 2 in a list: <Circle as Area>::area(&self, scale: u32) -> u32 | src\shapes.rs:12 ; <Square as Area>::area(&self, scale: u32) -> u32 | src\shapes.rs:12 |
+  11:Area -> 2 in a list: impl Area for Circle | src\shapes.rs:23 ; impl Area for Square | src\shapes.rs:23 |
+  12:area -> 4 in a list: fn [area](&self, scale: u32) -> u32 { twice(self.$field) * scale } | src\shapes.rs:12 D ; println!("{} {}", c.[area](2), s.area(3)); | src\main.rs:33 ; println!("{} {}", c.area(2), s.[area](3)); | src\main.rs:33 ; d.[area](1) + c.r + d.r | src\other.rs:5
+  10:$field -> 5 in a list: ($($n:ident)*) => { $(shape!($n, [r]);)* }; | src\shapes.rs:18 D ; let c = Circle { [r]: 2 }; | src\main.rs:31 ; let s = Square { [r]: 3 }; | src\main.rs:32 ; d.area(1) + c.[r] + d.r | src\other.rs:5 ; d.area(1) + c.r + d.[r] | src\other.rs:5
+  12:scale -> 2 in a list: fn area(&self, [scale]: u32) -> u32 { twice(self.$field) * scale } | src\shapes.rs:12 D ; fn area(&self, scale: u32) -> u32 { twice(self.$field) * [scale] } | src\shapes.rs:12
+  21:twice -> 2 in a list: fn area(&self, scale: u32) -> u32 { [twice](self.$field) * scale } | src\shapes.rs:12 ; fn [twice](n: u32) -> u32 { n * 2 } | src\shapes.rs:21 D
+  18:shape -> 2 in a list: macro_rules! [shape] { | src\shapes.rs:6 D ; ($($n:ident)*) => { $([shape]!($n, r);)* }; | src\shapes.rs:18
+  11:$field -> 2 in a list: Point::x(&self) -> &i32 | src\main.rs:17 ; Point::y(&self) -> &i32 | src\main.rs:17 |
+  11:$field#2 -> 2 in a list: Point::x: i32 | src\main.rs:16 ; Point::y: i32 | src\main.rs:16 |
+  23:first#2 -> main.rs:23:46 | pub fn make() -> Self { let first = $start; $name { count: helper(first) } }
+  23:helper -> main.rs:6:10 | fn helper(x: u32) -> u32 { x + 1 }
+  28:Hits -> main.rs:28:17 | counters! { Hits = 1 + 2; Misses = helper(3); }
+  28:helper -> main.rs:6:10 | fn helper(x: u32) -> u32 { x + 1 }
+  17:x -> 2 in a list: getters!(Point { [x]: i32, y: i32 }); | src\main.rs:17 D ; println!("{} {} {}", p.[x](), p.y(), other::sum(&c)); | src\main.rs:39
+  23:make -> 3 in a list: pub fn [make]() -> Self { let first = $start; $name { count: helper(first) } } | src\main.rs:23 D ; let mut h = Hits::[make](); | src\main.rs:34 ; let mut m = Misses::[make](); | src\main.rs:35
+  23:first -> 2 in a list: pub fn make() -> Self { let [first] = $start; $name { count: helper(first) } } | src\main.rs:23 D ; …t = $start; $name { count: helper([first]) } } | src\main.rs:23
+  24:next -> 3 in a list: pub fn [next](&mut self) -> u32 { self.count += 1; self.count } | src\main.rs:24 D ; h.[next](); | src\main.rs:36 ; m.[next](); | src\main.rs:37
+  28:Hits -> 2 in a list: counters! { [Hits] = 1 + 2; Misses = helper(3); } | src\main.rs:28 D ; let mut h = [Hits]::make(); | src\main.rs:34
+## Rust macros: callers
+  3:area <- main in src\main.rs:30, line 33 33 ; sum in src\other.rs:3, line 5
+  12:area <- main in src\main.rs:30, line 33 33 ; sum in src\other.rs:3, line 5
+  21:twice <- shape in src\shapes.rs:6, line 12
+  6:helper <- counters in src\main.rs:19, line 23 ;  in src\main.rs:1, line 28
+  17:x <- main in src\main.rs:30, line 39
+  23:make <- main in src\main.rs:30, line 34 35
+  24:next <- main in src\main.rs:30, line 36 37
+## Rust macros: hover
+  10:$name -> pub struct Circle { pub r: u32 } / pub struct Square { pub r: u32 } / (macro) 2 declarations
+  10:$field -> (field) Circle::r: u32 / (field) Square::r: u32 / (macro) 2 declarations
+  12:area -> fn <Circle as Area>::area(&self, scale: u32) -> u32 / fn <Square as Area>::area(&self, scale: u32) -> u32 / (macro) 2 declarations
+  12:twice -> fn twice(n: u32) -> u32
+  12:scale#2 -> (param) scale: u32
+  23:make -> pub fn Hits::make() -> Self / pub fn Misses::make() -> Self / (macro) 2 declarations
+  24:next -> pub fn Hits::next(&mut self) -> u32 / pub fn Misses::next(&mut self) -> u32 / (macro) 2 declarations
+  17:y -> pub fn Point::y(&self) -> &i32
+## Rust macros: every name
+  ok files=3
+  ok refs=54 answered=50
+  1:5 other -> src\other.rs:1:1 Namespace mod other
+  2:5 shapes -> src\shapes.rs:1:1 Namespace mod shapes
+  4:5 shapes -> src\shapes.rs:1:1 Namespace mod shapes
+  4:14 Area -> src\shapes.rs:2:11 Interface trait Area
+  4:20 Circle -> src\shapes.rs:23:9 Struct struct Circle
+  4:28 Square -> src\shapes.rs:23:16 Struct struct Square
+  6:4 helper -> src\main.rs:6:4 Function helper(x: u32) -> u32
+  6:11 x -> src\main.rs:6:11 Param x: u32
+  6:14 u32 ->
+  6:22 u32 ->
+  6:28 x -> src\main.rs:6:11 Param x: u32
+  8:14 getters -> src\main.rs:8:14 Macro getters!
+  16:12 Point -> src\main.rs:16:12 Struct struct Point
+  16:20 x -> src\main.rs:16:20 Field Point::x: i32
+  16:23 i32 ->
+  16:28 y -> src\main.rs:16:28 Field Point::y: i32
+  16:31 i32 ->
+  17:1 getters -> src\main.rs:8:14 Macro getters!
+  19:14 counters -> src\main.rs:19:14 Macro counters!
+  28:1 counters -> src\main.rs:19:14 Macro counters!
+  30:4 main -> src\main.rs:30:4 Function main()
+  31:9 c -> src\main.rs:31:9 Local c
+  31:13 Circle -> src\shapes.rs:23:9 Struct struct Circle
+  31:22 r -> src\shapes.rs:18:38 Field Circle::r: u32
+  32:9 s -> src\main.rs:32:9 Local s
+  32:13 Square -> src\shapes.rs:23:16 Struct struct Square
+  32:22 r -> src\shapes.rs:18:38 Field Square::r: u32
+  33:5 println -> <library>\macros.rs Macro println!
+  33:23 c -> src\main.rs:31:9 Local c
+  33:25 area -> src\shapes.rs:12:16 Method <Circle as Area>::area(&self, scale: u32) -> u32
+  33:34 s -> src\main.rs:32:9 Local s
+  33:36 area -> src\shapes.rs:12:16 Method <Square as Area>::area(&self, scale: u32) -> u32
+  34:13 h -> src\main.rs:34:13 Local h
+  34:17 Hits -> src\main.rs:28:13 Struct struct Hits
+  34:23 make -> src\main.rs:23:20 Method Hits::make() -> Self
+  35:13 m -> src\main.rs:35:13 Local m
+  35:17 Misses -> src\main.rs:28:27 Struct struct Misses
+  35:25 make -> src\main.rs:23:20 Method Misses::make() -> Self
+  36:5 h -> src\main.rs:34:13 Local h
+  36:7 next -> src\main.rs:24:20 Method Hits::next(&mut self) -> u32
+  37:5 m -> src\main.rs:35:13 Local m
+  37:7 next -> src\main.rs:24:20 Method Misses::next(&mut self) -> u32
+  38:9 p -> src\main.rs:38:9 Local p
+  38:13 Point -> src\main.rs:16:12 Struct struct Point
+  38:21 x -> src\main.rs:16:20 Field Point::x: i32
+  38:27 y -> src\main.rs:16:28 Field Point::y: i32
+  39:5 println -> <library>\macros.rs Macro println!
+  39:26 p -> src\main.rs:38:9 Local p
+  39:28 x -> src\main.rs:17:18 Method Point::x(&self) -> &i32
+  39:33 p -> src\main.rs:38:9 Local p
+  39:35 y -> src\main.rs:17:26 Method Point::y(&self) -> &i32
+  39:40 other -> src\other.rs:1:1 Namespace mod other
+  39:47 sum -> src\other.rs:3:8 Function sum(c: &Circle) -> u32
+  39:52 c -> src\main.rs:31:9 Local c
+  ok files=3
+  ok refs=14 answered=10
+  2:11 Area -> src\shapes.rs:2:11 Interface trait Area
+  3:8 area -> src\shapes.rs:3:8 Method Area::area(&self, scale: u32) -> u32
+  3:14 self -> src\shapes.rs:3:14 Param self: &self
+  3:20 scale -> src\shapes.rs:3:20 Param scale: u32
+  3:27 u32 ->
+  3:35 u32 ->
+  6:14 shape -> src\shapes.rs:6:14 Macro shape!
+  17:14 shapes -> src\shapes.rs:17:14 Macro shapes!
+  21:4 twice -> src\shapes.rs:21:4 Function twice(n: u32) -> u32
+  21:10 n -> src\shapes.rs:21:10 Param n: u32
+  21:13 u32 ->
+  21:21 u32 ->
+  21:27 n -> src\shapes.rs:21:10 Param n: u32
+  23:1 shapes -> src\shapes.rs:17:14 Macro shapes!
+  ok files=3
+  ok refs=17 answered=16
+  1:5 crate -> src\main.rs:1:1 Namespace mod shapes
+  1:12 shapes -> src\shapes.rs:1:1 Namespace mod shapes
+  1:21 Area -> src\shapes.rs:2:11 Interface trait Area
+  1:27 Circle -> src\shapes.rs:23:9 Struct struct Circle
+  3:8 sum -> src\other.rs:3:8 Function sum(c: &Circle) -> u32
+  3:12 c -> src\other.rs:3:12 Param c: &Circle
+  3:16 Circle -> src\shapes.rs:23:9 Struct struct Circle
+  3:27 u32 ->
+  4:9 d -> src\other.rs:4:9 Local d
+  4:13 c -> src\other.rs:3:12 Param c: &Circle
+  4:15 clone -> <library>\clone.rs Method Clone::clone(&self) -> Self
+  5:5 d -> src\other.rs:4:9 Local d
+  5:7 area -> src\shapes.rs:12:16 Method <Circle as Area>::area(&self, scale: u32) -> u32
+  5:17 c -> src\other.rs:3:12 Param c: &Circle
+  5:19 r -> src\shapes.rs:18:38 Field Circle::r: u32
+  5:23 d -> src\other.rs:4:9 Local d
+  5:25 r -> src\shapes.rs:18:38 Field Circle::r: u32
+## ends
+  ended: 0

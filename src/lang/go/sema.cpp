@@ -140,7 +140,9 @@ string Tidy(sv raw) {
 }
 
 string DocOf(Binder& b, Sym s) {
+  if (const auto& c = s.v->src->c) return s.d == 1 ? Tidy(c->doc) : string();
   const Span d = s.D().doc;
+  if (s.v->src == b.cBuiltin_) return Tidy(sv(b.cText_).substr(d.pos, d.len));
   if (d.empty() || s.v->src->id == kNone) return {};
   if (s.v->src->parsed.text) return Tidy(sv(*s.v->src->parsed.text).substr(d.pos, d.len));
   const Parsed p = b.ws_.Bodies(s.v->src->id);
@@ -246,6 +248,10 @@ class GoSema final : public Semantics {
     std::vector<Sym> syms = SymsOf(*b, a);
     if (syms.empty()) return;
     if (syms[0].D().kind == DeclKind::Namespace) return Clauses(*b, found);
+    const bool c = syms[0].v->src->c != nullptr || syms[0].v->src == b->cBuiltin_;
+    if (c)  // written in C, where no reference of Go stands
+      for (Sym s : syms)
+        if (s.v->src->id != kNone && !found({s.v->src->id, s.D().nameSpan, true, false})) return;
     const string name(syms[0].Name());
     struct Place {
       FileId file;
@@ -253,7 +259,7 @@ class GoSema final : public Semantics {
       bool operator==(const Place&) const = default;
     };
     std::vector<Place> at;
-    bool local = true, inside = !IsExported(name), field = false;
+    bool local = true, inside = !IsExported(name) && !c, field = false;
     wstring home = syms[0].v->src->dir;
     const bool predeclared = syms[0].v->src->Package() == "builtin";
     for (Sym s : syms) {
@@ -266,9 +272,14 @@ class GoSema final : public Semantics {
       std::vector<FileId> all;
       q.ws->FilesMentioning(name, GoFrontend(), all);
       // A library is not in the lists of the workspace: at least the package itself.
-      if (!predeclared && !PathUnder(home, q.ws->Root()))
+      if (!predeclared && !c && !PathUnder(home, q.ws->Root()))
         if (Pkg* p = b->PkgOf(syms[0].v->src); p && p->table)
           for (auto& f : p->table->files) all.push_back(q.ws->FileAt(PathJoin(home, f.at.name)));
+      if (c && syms[0].D().kind != DeclKind::Field)  // only behind "C."
+        std::erase_if(all, [&](FileId f) {
+          const auto u = q.ws->Stub(f);
+          return !u || std::none_of(u->imports.begin(), u->imports.end(), [&](auto& im) { return u->Str(im.module) == "C"; });
+        });
       std::unordered_set<FileId> had{q.file, kNone};
       for (FileId f : all)
         if (had.insert(f).second && (!inside || predeclared || IEq(PathParent(q.ws->PathOf(f)), home))) files.push_back(f);
@@ -296,7 +307,7 @@ class GoSema final : public Semantics {
           if (const Sym e = EmbeddedAt(*b, v, r)) s.push_back(e);
         if (s.size() > 1 && at.size() == 1 && !field) continue;  // (it could be another one)
         bool hit = false;
-        for (Sym y : s) hit |= std::find(at.begin(), at.end(), Place{y.v->src->id, y.D().nameSpan.pos}) != at.end();
+        for (Sym y : s) hit |= (y.v->src->id != kNone || !c || y.v->src == b->cBuiltin_) && std::find(at.begin(), at.end(), Place{y.v->src->id, y.D().nameSpan.pos}) != at.end();
         if (!hit) continue;
         Occurrence o{b->asked_->id, r.span, r.kind == RefKind::Decl, false};
         for (auto& p : at) o.isDecl |= p.file == o.file && p.pos == r.span.pos;
@@ -368,7 +379,7 @@ class GoSema final : public Semantics {
     Asked a;
     if (!Ask(b, q.pos, a) || a.val.k == VK::Package || a.val.k == VK::Builtin) return;
     Sym s = a.val.sym;
-    if (!s) return;
+    if (!s || s.v->src->c) return;
     string method;
     Sym type;
     if (s.D().kind == DeclKind::Method) {
@@ -458,7 +469,7 @@ class GoSema final : public Semantics {
     }
   }
 
-  void DropCaches() const override { DropTables(), DropProjects(); }
+  void DropCaches() const override { DropTables(), DropProjects(), DropCgo(); }
 
  private:
   static TypeId Bare(Sym method) {
@@ -516,6 +527,17 @@ class GoSema final : public Semantics {
         if (u.Str(i) == name) atom = i;
       a = b.NameAt(v, name, atom, s);
     }
+    if (a.k == VK::Package && u.Str(u.imports[a.import].module) == "C")
+      return b.CMembers(v, [&](Sym s) {
+        const size_t n = out.size();
+        Put(b, s, out);
+        if (out.size() == n) {  // it is written nowhere
+          Target t;
+          t.kind = s.D().kind, t.ident = s.Name(), t.label = b.Label(s, b.asked_);
+          out.push_back(std::move(t));
+        }
+        return out.size() < limit;
+      });
     if (a.k == VK::Package) {
       Package(b, b.Imported(v, a.import), true, [&](Sym s) {
         if (s && out.size() < limit) Put(b, s, out, true);

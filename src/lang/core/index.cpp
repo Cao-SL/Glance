@@ -509,15 +509,15 @@ wstring g_root;
 Entries g_entries;
 Overlays g_over;
 
-std::shared_ptr<const Snap> Make() {  // with g_change held
+std::shared_ptr<const Snap> Make(const Overlays& over) {  // with g_change held
   auto n = std::make_shared<Snap>();
   n->root = g_root;
-  n->over = g_over;
+  n->over = over;
   for (auto& e : g_entries) {
     Seg s{e.seg, e.dead, e.deadCount != 0};
     Snap::Guard(s, [&] {
       std::shared_ptr<std::vector<uint8_t>> own;
-      for (auto& o : g_over) {
+      for (auto& o : over) {
         if (!PathUnder(o->f.path, g_root)) continue;
         const wstring rel = PathRel(o->f.path, g_root);
         uint32_t f;
@@ -539,7 +539,7 @@ std::shared_ptr<const Snap> Make() {  // with g_change held
 }
 
 void Swap() {
-  std::shared_ptr<const Snap> next = Make();
+  std::shared_ptr<const Snap> next = Make(g_over);
   {
     std::lock_guard l(g_mu);
     g_snap.swap(next);
@@ -552,7 +552,7 @@ std::shared_ptr<const Snapshot> Current() {
   return g_snap;
 }
 
-void SetOverlay(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text) {
+static std::shared_ptr<Overlay> MakeOverlay(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text) {
   auto o = std::make_shared<Overlay>();
   o->f.path = path;
   o->f.at = Places(*unit, text);
@@ -568,11 +568,29 @@ void SetOverlay(const wstring& path, std::shared_ptr<const Unit> unit, std::stri
   for (Atom a : u.idents) o->idents.push_back(u.atoms[a]);
   std::sort(o->idents.begin(), o->idents.end());
   o->f.unit = std::move(unit);
-  std::lock_guard l(g_change);
+  return o;
+}
+
+static void Put(Overlays& over, std::shared_ptr<Overlay> o) {  // with g_change held
+  const wstring& path = o->f.path;
   o->rel = Narrow(PathUnder(path, g_root) ? PathRel(path, g_root) : path);
-  std::erase_if(g_over, [&](auto& x) { return IEq(x->f.path, path); });
-  g_over.push_back(std::move(o));
+  std::erase_if(over, [&](auto& x) { return IEq(x->f.path, path); });
+  over.push_back(std::move(o));
+}
+
+void SetOverlay(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text) {
+  auto o = MakeOverlay(path, std::move(unit), text);
+  std::lock_guard l(g_change);
+  Put(g_over, std::move(o));
   Swap();
+}
+
+std::shared_ptr<const Snapshot> CurrentWith(const wstring& path, std::shared_ptr<const Unit> unit, std::string_view text) {
+  auto o = MakeOverlay(path, std::move(unit), text);
+  std::lock_guard l(g_change);
+  Overlays over = g_over;
+  Put(over, std::move(o));
+  return Make(over);
 }
 
 void RemoveOverlay(const wstring& path) {

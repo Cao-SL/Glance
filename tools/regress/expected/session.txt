@@ -1,0 +1,63 @@
+## file tree
+  busy=0 selected=0 focus=- cut=0 drag=none drop=- scroll=0
+      sub/
+      a.txt
+      dos.txt
+  busy=0 selected=1 focus=sub\deeper\c.c cut=0 drag=none drop=- scroll=0
+      sub/ (open)
+        deeper/ (open)
+  >*      c.c
+        b.c
+      a.txt
+      dos.txt
+## quick open
+  ok at once
+  tab=0.0 *c.c kind=text lang=c enc=UTF-8 eol=LF
+## unsaved text in two groups, then Windows shuts down
+  activeGroup=1
+  tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  tab=1.0 a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  tab=1.1 b.c kind=text lang=c enc=UTF-8 eol=LF
+  tab=1.2 *dos.txt kind=text lang=plaintext enc=UTF-8 eol=CRLF dirty
+  agrees to the shutdown: True
+  work\a.txt: bytes as expected
+## all of it is back
+  groups=2
+  activeGroup=1
+  tab=0.0 a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  tab=0.1 *dos.txt kind=text lang=plaintext enc=UTF-8 eol=CRLF dirty
+  cursor=0: line=1 col=1 sel=0
+  tab=1.0 a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  tab=1.1 b.c kind=text lang=c enc=UTF-8 eol=LF
+  tab=1.2 *dos.txt kind=text lang=plaintext enc=UTF-8 eol=CRLF dirty
+  cursor=1: line=1 col=1 sel=0
+  one\r\ntwo\r\nlast
+  one\n未保存_two\nthree\n
+## undo a restored text, save the other
+  tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  work\a.txt: bytes as expected
+## a crash, and the file was changed since
+  tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  tab=1.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  unsaved_one\n未保存_two\nthree\n
+  work\a.txt: bytes as expected
+## terminal
+  panel=on terminals=1
+  in the terminal
+  panel=on terminals=2
+  panel=off
+## closing with unsaved text asks
+  asks: Button: 是(&Y) / Button: 否(&N) / Button: 取消 / Static: 是否要保存对 "a.txt" 的更改？ /  / 如果不保存，你的更改将丢失。 /  / 注意: 此文件已被其他程序修改，保存会覆盖磁盘上的那个版本。
+  0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  1.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  asks: Button: 是(&Y) / Button: 否(&N) / Button: 取消 / Static: 是否要保存对 "a.txt" 的更改？ /  / 如果不保存，你的更改将丢失。 /  / 注意: 此文件已被其他程序修改，保存会覆盖磁盘上的那个版本。
+  runs: True
+  0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  1.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
+  asks: Button: 是(&Y) / Button: 否(&N) / Button: 取消 / Static: 是否要保存对 "a.txt" 的更改？ /  / 如果不保存，你的更改将丢失。 /  / 注意: 此文件已被其他程序修改，保存会覆盖磁盘上的那个版本。
+  ended: 0
+  work\a.txt: bytes as expected
+## what was not saved on purpose does not come back
+  tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  tab=1.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  ended: 0

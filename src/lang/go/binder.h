@@ -37,6 +37,15 @@ struct Sym {
 };
 
 struct Pkg;
+struct CSide;  // what a file with import "C" sees of C (cgo.cpp)
+struct CSideFree {
+  void operator()(CSide* c) const;
+};
+struct CDecl {
+  CSide* side = nullptr;         // where the names in it are looked up
+  std::optional<int64_t> value;  // of a constant
+  string text, doc;              // what a macro stands for; the comment
+};
 struct Src {
   FileId id = kNone;
   wstring path, dir;
@@ -48,6 +57,7 @@ struct Src {
   Pkg* pkg = nullptr;
   std::vector<ExprId> literal;   // by ExprId: the composite literal a key or an element without a type stands in
   bool test = false;
+  std::unique_ptr<CDecl> c;      // it is not a file but one declaration of C, written down as one of Go
   sv Package() const { return stub.u->decls.empty() ? sv() : stub.u->Str(stub.u->decls[0].name); }
 };
 
@@ -150,6 +160,14 @@ class Binder {
   const std::vector<std::pair<string, Sym>>& Aliases(Pkg& p);
   void Methods(Sym type, std::vector<Sym>& out);
 
+  // ---- cgo.cpp
+  Val CName(const View* v, sv name);  // C.name
+  Val CType(const View* v, sv name);  // a name in what cgo.cpp made
+  void CMembers(const View* v, const std::function<bool(Sym)>& put);
+  Src* CBuiltin();
+  Src* cBuiltin_ = nullptr;           // C.int, C.CString, ...
+  string cText_;                      // its text
+
   // ---- types
   const Ty* unknown_;
   const Ty* Make(Ty t);
@@ -224,6 +242,12 @@ class Binder {
   };
   int depth_ = 0;
 
+  CSide* CSideOf(Src* s);
+  std::unordered_map<Src*, std::unique_ptr<CSide, CSideFree>> c_;
+  std::unordered_map<string, Src*> cSrc_;  // by file, place and name
+  std::unordered_map<string, Sym> cBuiltinAt_;
+  Pkg* cPkg_ = nullptr;
+
   Src* New(FileId f, const wstring& path, std::shared_ptr<const Unit> u);
   void MakeUniverse();
   int64_t ArrayLen(const View* v, TypeId b);
@@ -277,5 +301,6 @@ class Binder {
 bool IsExported(sv name);
 bool IsTypeKind(DeclKind k);
 bool IsConst(const Decl& d);
+void DropCgo();
 
 }  // namespace lang::go

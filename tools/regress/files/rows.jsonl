@@ -1,0 +1,4 @@
+{"id": 1, "name": "one", "tags": ["a", "b"]}
+{"id": 2, "name": "two", "deep": {"x": 1.5}}
+not json
+{"id": 3, "name": "三", "tags": []}

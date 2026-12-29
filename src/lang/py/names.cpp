@@ -217,7 +217,22 @@ void Ctx::Export(uint32_t mod, std::string_view name, std::vector<Ent>& out, int
   }
 }
 
-void Ctx::Exports(uint32_t mod, std::vector<std::pair<string, Ent>>& out, bool star, int depth) {
+// Does a module import that only to use it? In a stub everything is that is not said to be passed on ("import x as x",
+// "from m import x as x", __all__); in a source the modules it imports are, while a class or function it has from
+// another module is often meant to be found there.
+bool Ctx::Private(uint32_t f, uint32_t import, const std::vector<Ent>& to) {
+  const auto info = files[f].stub;
+  const Unit& u = *info->u;
+  const Import& m = u.imports[import];
+  if (m.kind == ImportKind::Named ? m.alias == m.name && m.aliasSpan.pos != m.nameSpan.pos
+                                  : m.alias == m.module && m.aliasSpan.pos != m.moduleSpan.pos) return false;
+  for (uint32_t i : info->all)
+    if (i != kNone && u.imports[i].alias == m.alias) return false;
+  if (info->pyi || m.kind != ImportKind::Named || u.atoms[m.module] == "__future__") return true;
+  return !to.empty() && to[0].mod;
+}
+
+void Ctx::Exports(uint32_t mod, std::vector<std::pair<string, Ent>>& out, bool star, int depth, bool offer) {
   if (!mod || depth > 6 || Stop() || out.size() > 20000) return;
   const ModRef m = mods[mod];
   if (m.f != kNone) {
@@ -231,12 +246,13 @@ void Ctx::Exports(uint32_t mod, std::vector<std::pair<string, Ent>>& out, bool s
       if (info->importIn[i] == kNone && (!star || AllHas(mod, u.atoms[u.imports[i].alias], 0))) {
         std::vector<Ent> e;
         Follow(m.f, false, i, e);
+        if (offer && Private(m.f, i, e)) continue;
         out.push_back({u.atoms[u.imports[i].alias], e.empty() ? Ent() : e[0]});
       }
     for (uint32_t i : info->stars)
       if (info->importIn[i] == kNone) {
         const uint32_t from = Resolve(m.f, u.atoms[u.imports[i].module]);
-        if (from != mod) Exports(from, out, true, depth + 1);
+        if (from != mod) Exports(from, out, true, depth + 1, offer);
       }
   }
   if (!star && !m.dir.empty())

@@ -1,0 +1,207 @@
+## changes as a tree
+  0 group g1
+  1 folder g1 docs
+  2 change g1 <run>\changes\docs\new-name.txt
+  3 folder g1 src
+  4 change g1 <run>\changes\src\math.c
+  5 change g1 <run>\changes\gone-staged.txt
+  6 change g1 <run>\changes\staged-new.txt
+  7 group g2
+  8 folder g2 gen
+  9 change g2 <run>\changes\gen\f1.txt
+  10 change g2 <run>\changes\gen\f10.txt
+  11 folder g2 src
+  12 change g2 <run>\changes\src\calc.c
+  13 change g2 <run>\changes\src\math.c
+  14 change g2 <run>\changes\crlf.txt
+  15 change g2 <run>\changes\gbk.txt
+  16 change g2 <run>\changes\gone.txt
+  17 change g2 <run>\changes\README.md
+  18 change g2 <run>\changes\中文 文件.txt
+  19 change g2 <run>\changes\新建.md
+  20 history g3
+  21 commit g3 f1610e1 More files: 中文
+  22 commit g3 451fe78 First files
+  git=main changes=13 ahead=0 behind=0
+## changes as a list
+  0 group g1
+  1 change g1 <run>\changes\docs\new-name.txt
+  2 change g1 <run>\changes\gone-staged.txt
+  3 change g1 <run>\changes\src\math.c
+  4 change g1 <run>\changes\staged-new.txt
+  5 group g2
+  6 change g2 <run>\changes\crlf.txt
+  7 change g2 <run>\changes\gbk.txt
+  8 change g2 <run>\changes\gen\f1.txt
+  9 change g2 <run>\changes\gen\f10.txt
+  10 change g2 <run>\changes\gone.txt
+  11 change g2 <run>\changes\README.md
+  12 change g2 <run>\changes\src\calc.c
+  13 change g2 <run>\changes\src\math.c
+  14 change g2 <run>\changes\中文 文件.txt
+  15 change g2 <run>\changes\新建.md
+## diff of a staged change block
+  rows=19 hunks=1 added=1 removed=0 identical=0 eolOnly=0
+  0.0 *(preview)math.c (已暂存) kind=diff lang=c enc=UTF-8 eol=CRLF
+  kind=staged untracked=0 cur=0 hunks=1 inline=0 can=unstage, [0 a=4-4 b=4-5 rows=4-5]
+  rows=19 inline=1
+  rows=19 inline=0
+## find in a diff
+  open=1 on=1 query=[int] total=22 cur=1 old=11 new=11
+  cur=2 line=4 col=9
+  case=1 word=1 total=22
+  total=8 cur=1 line=5
+  open=0
+## diffs of the other files
+  src\math.c (worktree): rows=20 hunks=1 added=2 removed=1 identical=0 eolOnly=0
+  crlf.txt (worktree): rows=4 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+    first\r\nSECOND\r\nthird\r\nfourth
+    kind=diff lang=plaintext enc=UTF-8
+  gbk.txt (worktree): rows=3 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+    编码测试\r\nplain text\r\n结束
+    kind=diff lang=plaintext enc=UTF-8
+  中文 文件.txt (worktree): rows=3 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+    第一行\n第贰行\n第三行
+    kind=diff lang=plaintext enc=UTF-8
+  README.md (worktree): rows=3 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+  gone.txt (worktree): rows=1 hunks=1 added=0 removed=1 identical=0 eolOnly=0
+  gone-staged.txt (staged): rows=1 hunks=1 added=0 removed=1 identical=0 eolOnly=0
+  staged-new.txt (staged): rows=1 hunks=1 added=1 removed=0 identical=0 eolOnly=0
+## an untracked file opens as text
+  0.1 *f1.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+## stage a change block
+  rows=43 hunks=3 added=4 removed=2 identical=0 eolOnly=0
+  kind=worktree untracked=0 cur=0 hunks=3 inline=0 can=stage,discard, [0 a=2-3 b=2-3 rows=2-3] [1 a=20-20 b=20-23 rows=20-23] [2 a=36-37 b=39-39 rows=39-40]
+  ok busy=1
+  index 6aa40ca..cf22af3 100644
+  @@ -3 +3 @@ int value_2 = 2;
+  -int value_3 = 3;
+  +int value_3 = 33;
+  hunks=2 added=3 removed=1
+## stage single lines
+  rows=21-21 side=1
+  sel=1 can=stage,discard, blocks=1 [a=20-20 b=20-23 -1/20 -1/21* -1/22] btnLines=0
+  ok busy=1
+  index 6aa40ca..ac5d350 100644
+  @@ -3 +3 @@ int value_2 = 2;
+  -int value_3 = 3;
+  +int value_3 = 33;
+  @@ -20,0 +21 @@ int value_20 = 20;
+  +int extra_b = 2;
+## unstage lines and a change block
+  rows=41 hunks=2 added=2 removed=1 identical=0 eolOnly=0
+  kind=staged untracked=0 cur=0 hunks=2 inline=0 can=unstage, [0 a=2-3 b=2-3 rows=2-3] [1 a=20-20 b=20-21 rows=20-21]
+  ok busy=1
+  index 6aa40ca..37dbe7b 100644
+  @@ -20,0 +21 @@ int value_20 = 20;
+  +int extra_b = 2;
+  hunks=1 added=1 removed=0
+  rows=20-20 side=1
+  ok busy=1
+
+## discard a change block (asks)
+  rows=43 hunks=3 added=4 removed=2 identical=0 eolOnly=0
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃此更改块吗？ /  / calc.c：第 3 行将还原为暂存区中的版本。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  cancelled: hunks=3
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃此更改块吗？ /  / calc.c：第 3 行将还原为暂存区中的版本。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  hunks=2 added=3 removed=1
+  --- a/src/calc.c
+  +++ b/src/calc.c
+  @@ -20,0 +21,3 @@ int value_20 = 20;
+  +int extra_a = 1;
+  +int extra_b = 2;
+  +int extra_c = 3;
+  @@ -37 +39,0 @@ int value_36 = 36;
+  -int value_37 = 37;
+## discard single lines (asks)
+  rows=20-21 side=1
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃选中的行吗？ /  / calc.c：将删除 2 行新增的内容。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  hunks=2 added=1 removed=1
+  --- a/src/calc.c
+  +++ b/src/calc.c
+  @@ -20,0 +21 @@ int value_20 = 20;
+  +int extra_c = 3;
+  @@ -37 +37,0 @@ int value_36 = 36;
+  -int value_37 = 37;
+## CRLF and GBK survive staging and discarding
+  rows=4 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+  ok busy=1
+  @@ -2 +2 @@ first
+  -second
+  +SECOND
+  in the index: i/crlf w/crlf attr/ crlf.txt
+  rows=3 hunks=1 added=1 removed=1 identical=0 eolOnly=0
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃此更改块吗？ /  / gbk.txt：第 2 行将还原为暂存区中的版本。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  changes\gbk.txt: bytes as expected
+## lines in the editor: stage, revert
+  base=2 dirty=0 busy=0 sel=0 onChange=1 blocks=1 [a=13-14 b=13-15 13*/13* -1/14]
+  status=已暂存：2 行新增，1 行删除。
+  index a71e346..76cb1fa 100644
+  @@ -4,0 +5 @@ int add(int a, int b) {
+  +  /* no overflow check */
+  @@ -13 +14,2 @@ int mul(int a, int b) {
+  -  return a * b;
+  +  int r = a * b;
+  +  return r;
+  base=2 dirty=0 busy=0 sel=0 onChange=1 blocks=1 [a=2-3 b=2-3 2*/2*]
+  base=2 dirty=1 busy=0 sel=0 onChange=0 blocks=0
+  # Changes\n\nThe first text.\n
+  # Changes\n\nThe second text.\n
+## whole files: stage, unstage, all
+  ok
+   M README.md
+  M  crlf.txt
+  R  docs/old-name.txt -> docs/new-name.txt
+  D  gone-staged.txt
+   D gone.txt
+   M src/calc.c
+  M  src/math.c
+  A  staged-new.txt
+  M  "中文 文件.txt"
+  ?? gen/
+  ?? 新建.md
+  ok
+  all staged:
+  M  README.md
+  M  crlf.txt
+  R  docs/old-name.txt -> docs/new-name.txt
+  A  gen/f1.txt
+  A  gen/f10.txt
+  D  gone-staged.txt
+  D  gone.txt
+  M  src/calc.c
+  M  src/math.c
+  A  staged-new.txt
+  M  "中文 文件.txt"
+  A  新建.md
+  none staged:
+   M README.md
+   M crlf.txt
+   D docs/old-name.txt
+   D gone-staged.txt
+   D gone.txt
+   M src/calc.c
+   M src/math.c
+   M "中文 文件.txt"
+  ?? docs/new-name.txt
+  ?? gen/
+  ?? staged-new.txt
+  ?? 新建.md
+## commit
+  ok
+  说明\r\n\r\nBody
+  ok
+  commit g3 79d1791 说明
+  commit g3 f1610e1 More files: 中文
+  commit g3 451fe78 First files
+  79d1791 Tess Tester 说明
+  Body
+
+
+   README.md | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  message box: []
+## hunk arithmetic (built-in test)
+  ok 37
+## ends
+  ended: 0

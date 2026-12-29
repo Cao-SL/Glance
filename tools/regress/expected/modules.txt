@@ -1,0 +1,40 @@
+## both repositories in the list
+  0 repo g0 modules (main) depth=0
+  1 group g2
+  2 folder g2 libs
+  3 change g2 <run>\modules\libs\one [submodule M: 含有未提交的更改]
+  4 group g5
+  5 subinit g5 <run>\modules\libs\two [not initialized]
+  6 repo g0 libs\one (分离的 HEAD (97151d1)) depth=1 [submodule of modules]
+  7 group g2
+  8 change g2 <run>\modules\libs\one\lib.c
+  9 history g3
+  10 commit g3 eb7f190 With two submodules
+  modules | libs/one | init=1 | recorded=97151d1 | head=97151d1 | 分离的 HEAD (97151d1) | 含有未提交的更改
+  modules | libs/two | init=0 | recorded=97151d1 | head=(无) | - | not initialized
+  repo libs\one submodule-of modules (分离的 HEAD (97151d1))
+## check out the other submodule
+  modules | libs/one | init=1 | recorded=97151d1 | head=97151d1 | 分离的 HEAD (97151d1) | 含有未提交的更改
+  modules | libs/two | init=1 | recorded=97151d1 | head=97151d1 | 分离的 HEAD (97151d1) | clean
+  repo libs\one submodule-of modules (分离的 HEAD (97151d1))
+  repo libs\two submodule-of modules (分离的 HEAD (97151d1))
+  int lib;\n
+## worktrees
+  <run>\modules | main | main,current | 1
+  <run>\modules-side | side |  | 0
+  started
+  已创建工作树 <run>\modules-extra，分支“extra”。
+  asks: Button: 是(&Y) / Button: 否(&N) / Static: 已创建工作树： /  / <run>\modules-extra / 分支：extra (新分支，基于 main @eb7f190) /  / 要在新窗口中打开它吗？
+  <run>\modules | main | main,current | 1
+  <run>\modules-extra | extra |  | 0
+  <run>\modules-side | side |  | 0
+  extra eb7f190
+  main eb7f190
+  side cf5bcbc
+  the files are there
+## open the other worktree here
+  started
+  root=<run>\modules-side
+  git=side changes=0 ahead=0 behind=0
+## ends
+  ended: 0

@@ -1403,8 +1403,8 @@ void Binder::Compute(ExprId e, Res& r) {
         const Res& p = Bind(v);
         if (p.k != Res::Value || !p.ty) all = false;
         args.push_back(p.k == Res::Value && p.ty ? p.ty : unknown_);
-        if (std::find(names.begin(), names.end(), n) != names.end() || (n.starts_with("Item") && n.size() > 4)) n = {}, at = {};
-        names.push_back(n), places.push_back(at);
+        if (std::find(names.begin(), names.end(), n) != names.end() || (n.starts_with("Item") && n.size() > 4)) n = {};
+        names.push_back(n), places.push_back(at.len ? at : u.exprs[v].span);
         named |= !n.empty();
       }
       if (!all) {
@@ -1425,7 +1425,8 @@ void Binder::Compute(ExprId e, Res& r) {
       }
       Ty t;
       t.k = TK::Tuple, t.args = args;
-      if (named) t.names = names, t.places = places, t.src = cur_;
+      if (named) t.names = names;
+      t.places = places, t.src = cur_;
       value(Intern(t));
       break;
     }

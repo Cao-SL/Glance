@@ -443,6 +443,7 @@ class Run {
       if (raw.size() > g_limits.fileBytes) rec.status = FileStatus::TooLarge;
       else if (!DecodeText(raw, text)) rec.status = FileStatus::Binary;
       else {
+        LoneCrToLf(text);  // (lines as the editor counts them)
         if (!ParseStub(t.lang, path, text, u, &se_->cancel)) return;
         at = Places(u, text);
       }

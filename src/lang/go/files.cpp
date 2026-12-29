@@ -301,6 +301,7 @@ Val Binder::Many(std::vector<Sym> s) {
 
 Val Binder::NameAt(const View* v, sv name, Atom atom, uint32_t pos) {
   if (name.empty() || name == "_") return {};
+  if (v->src->c) return CType(v, name);
   if (Sym s = LocalAt(v, atom, pos)) return ValOf(s);
   Src* src = v->src;
   std::vector<Sym> found;

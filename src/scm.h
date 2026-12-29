@@ -71,6 +71,12 @@ StatePtr RepoFor(const wstring& path);
 // Both return true when the selection changed; onChanged is not fired.
 bool Select(const wstring& top);
 bool SelectFor(const wstring& path);
+// The old path of a file renamed by the change shown (staged: HEAD -> index; else index -> working tree, which git only
+// reports for a new name it was told of with add -N), or "".
+wstring RenamedFrom(const State& s, const wstring& path, bool staged);
+// The title of a comparison of `path`: its name; "old.txt → new.txt" when renamed (`from` not ""), with the folders
+// that differ when the name stayed the same.
+wstring RenameTitle(const wstring& from, const wstring& path);
 // Display name: path relative to the workspace root, or the folder name.
 wstring RepoName(const State& s);
 // The branch for display: its name, or "分离的 HEAD (a1b2c3d)".

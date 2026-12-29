@@ -38,6 +38,8 @@
 #include "print.h"
 #include "proc.h"
 #include "quickpick.h"
+#include "refsview.h"
+#include "rename.h"
 #include "scm.h"
 #include "settings.h"
 #include "textio.h"
@@ -45,7 +47,7 @@
 #include "workbench.h"
 
 enum { TIMER_OCCUR = 1, TIMER_MDREFRESH = 2, TIMER_FINDCOUNT = 3, TIMER_SEMANTIC = 4, TIMER_GITDIFF = 5, TIMER_CONFLICT = 6,
-       TIMER_BLAMETIP = 7, TIMER_DPI = 8 };
+       TIMER_BLAMETIP = 7, TIMER_DPI = 8, TIMER_GITWAIT = 9 };
 constexpr int kIndSem = 11;   // 11..15 semantic colors
 constexpr int kIndLink = 16;  // Ctrl+hover underline
 // merge conflicts: line background markers 14..18 (translucent, under the text), muted marker-line text,
@@ -230,6 +232,7 @@ DocPtr MakeTextDoc(const wstring& title, const string& utf8, const Lang* lang, b
 // ---------------------------------------------------------------- group
 EditorGroup::EditorGroup() = default;
 EditorGroup::~EditorGroup() {
+  LangGone();
   if (sci.hwnd) sci(SCI_SETDOCPOINTER, 0, 0);
 }
 
@@ -441,9 +444,12 @@ void EditorGroup::ApplyDocLang(Doc* d) {
   bool dollar = !wcscmp(id, L"javascript") || !wcscmp(id, L"typescript") || !wcscmp(id, L"php") ||
                 !wcscmp(id, L"powershell") || !wcscmp(id, L"shellscript") || !wcscmp(id, L"perl");
   sci.S(SCI_SETWORDCHARS, 0, dollar ? (string(kWord) + "$").c_str() : kWord);
-  for (int k = 0; k < 5; k++) {
-    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
-    sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
+  if (d->semLang != d->lang) {  // (else they stay: the update changes what differs)
+    for (int k = 0; k < 5; k++) {
+      sci(SCI_SETINDICATORCURRENT, kIndSem + k);
+      sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
+    }
+    d->semLang = d->lang;
   }
   RefreshSemantic();
   if (sticky) sticky->StylesChanged();
@@ -509,6 +515,7 @@ void EditorGroup::RestoreState(Doc* d) {
 }
 
 void EditorGroup::Attach(Doc* d) {
+  if (attached_ != d) LangGone();
   bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false;
   if (d) {
     if (d->kind == DocKind::Diff && d->sideBySide) showDiff = true;  // its (empty) sdoc is never attached
@@ -586,6 +593,7 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   if (op.rfind(L"blame.", 0) == 0) return blame::Remote(*this, op, arg);
   if (op.rfind(L"git.", 0) == 0) return GitRemote(op, arg);
   if (op.rfind(L"diag", 0) == 0) return DiagRemote(op, arg);
+  if (op == L"tones" || op == L"sig") return LangRemote(op, arg);
   if (op.rfind(L"crumb", 0) == 0) return crumbs->Remote(op, arg);
   if (op.rfind(L"sticky", 0) == 0) return sticky->Remote(op, arg);
   if (op.rfind(L"hex.", 0) == 0) return hex->Visible() ? hex->Remote(op.substr(4), arg) : L"error: no hex view shown";
@@ -598,7 +606,7 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   }
   if (op == L"pastemd") return htmlmd::TestMode() ? PasteMarkdown() : L"error: testhtml first (the real clipboard is not read)";
   if (op == L"md") return mdedit::Remote(*this, arg);
-  return L"error: unknown editor op " + op + L" (diff.*|conflict.*|blame.*|git.*|diag*|crumb*|sticky*|hex.*|testhtml file|off|pastemd|md <op>)";
+  return L"error: unknown editor op " + op + L" (diff.*|conflict.*|blame.*|git.*|diag*|tones|sig|crumb*|sticky*|hex.*|testhtml file|off|pastemd|md <op>)";
 }
 
 wstring EditorGroup::PasteMarkdown() {
@@ -940,6 +948,7 @@ bool EditorGroup::EditorFocused() const {
 void EditorGroup::Resized() {
   LayoutContent();
   LayoutTabs();
+  SigMoved();
 }
 
 float EditorGroup::CrumbsH() const { return crumbs && crumbs->Wanted() ? Breadcrumbs::kHeight : 0; }
@@ -1285,6 +1294,10 @@ void EditorGroup::ShowEditorMenu() {
       AppendMenuW(m, MF_STRING, 64, L"转到实现\tCtrl+F12");
     }
     AppendMenuW(m, MF_STRING, 11, L"查找所有引用\tShift+F12");
+    if (lang::service::Handles(d->lang, d->path)) {
+      AppendMenuW(m, MF_STRING, 65, L"显示调用层次结构\tShift+Alt+H");
+      AppendMenuW(m, MF_STRING, 66, L"显示类型层次结构");
+    }
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 12, L"重命名符号\tF2");
     AppendMenuW(m, MF_STRING | (ro ? MF_GRAYED : 0), 13, L"更改所有匹配项\tCtrl+F2");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1327,6 +1340,10 @@ void EditorGroup::ShowEditorMenu() {
     if (bookmarks::Eligible(d)) AppendMenuW(m, MF_STRING, 50, L"切换书签\tCtrl+K Ctrl+K");
     // the change at the caret and the changed lines of the selection (against the index, like the markers)
     bool onChange = OnChange(), selChange = hasSel && d->gitBaseState == 2 && !ChangePicks(false).empty();
+    if (hasSel && d->gitBaseState == 1) {  // being read again: by the markers, still there (the action waits)
+      sptr_t l = sci(SCI_MARKERNEXT, sci(SCI_LINEFROMPOSITION, sci(SCI_GETSELECTIONSTART)), (1 << 20) | (1 << 21) | (1 << 22));
+      selChange = l >= 0 && l <= sci(SCI_LINEFROMPOSITION, sci(SCI_GETSELECTIONEND));
+    }
     if (onChange || selChange) {
       AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
       if (onChange) AppendMenuW(m, MF_STRING, 28, L"暂存此处更改");
@@ -1354,6 +1371,8 @@ void EditorGroup::ShowEditorMenu() {
     case 63: cmds::Run(L"editor.goToTypeDefinition"); break;
     case 64: cmds::Run(L"editor.goToImplementation"); break;
     case 11: cmds::Run(L"editor.findReferences"); break;
+    case 65: cmds::Run(L"editor.showCallHierarchy"); break;
+    case 66: cmds::Run(L"editor.showTypeHierarchy"); break;
     case 12: RenameSymbol(); break;
     case 13: run(L"editor.selectAllOccurrences", [this] { SelectAllOccurrences(); }); break;
     case 40: cmds::Run(L"editor.formatDocument"); break;
@@ -1451,7 +1470,9 @@ void EditorGroup::OnNotify(void* p) {
         UpdateBraces();
         SetTimer(hwnd, TIMER_OCCUR, 200, nullptr);
         if (n->updated & SC_UPDATE_SELECTION) crumbs->CaretMoved();
+        SigUpdate();
       }
+      if (n->updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) SigMoved();
       if (n->updated & SC_UPDATE_V_SCROLL) {
         if (find->IsOpen()) HighlightFindVisible();
         SetTimer(hwnd, TIMER_OCCUR, 120, nullptr);
@@ -1469,6 +1490,7 @@ void EditorGroup::OnNotify(void* p) {
           d->version++;
           crumbs->TextChanged();
           autosave::Edited(d);
+          if (g_wb->refs) g_wb->refs->EditorChanged();
           SetTimer(hwnd, TIMER_SEMANTIC, 400, nullptr);
           if (d->gitBaseState == 2) SetTimer(hwnd, TIMER_GITDIFF, 300, nullptr);
           if (d->blame) blame::Edited(d);
@@ -1490,14 +1512,18 @@ void EditorGroup::OnNotify(void* p) {
       } else if (n->ch < 128 && (isalnum(n->ch) || n->ch == '_' || n->ch == '$') && !sci(SCI_AUTOCACTIVE) &&
                  sci(SCI_GETSELECTIONS) == 1 && !macro::Playing())
         TriggerSuggest(false);
+      if (n->ch == '(' || (n->ch == ',' && !SigOpen())) SigTrigger(false);
       break;
+    case SCN_AUTOCCANCELLED:
+    case SCN_AUTOCCOMPLETED: SigMoved(); break;
     case SCN_FOCUSIN: g_wb->SetActiveGroup(this); break;
     case SCN_FOCUSOUT:
       if (d) autosave::FocusLost(d);
+      SigClose();
       break;
     case SCN_ZOOM: UpdateMargin(true); break;
     case SCN_DWELLSTART:
-      if (GetForegroundWindow() != g_mainHwnd) break;
+      if (GetForegroundWindow() != g_mainHwnd || SigOpen()) break;
       if (DiagDwell(n->x, n->y)) break;  // a problem's squiggle or gutter icon: its messages
       dwellPos_ = n->position;
       if (n->position >= 0) ShowDefinitionTip(n->position);
@@ -1523,6 +1549,12 @@ void EditorGroup::Timer(UINT_PTR id) {
   else if (id == TIMER_SEMANTIC) UpdateSemantic();
   else if (id == TIMER_GITDIFF) UpdateChangeMarkers();
   else if (id == TIMER_CONFLICT) ScanConflicts();
+  else if (id == TIMER_GITWAIT) {
+    if (gitWait_.act != GitAct::None) {
+      gitWait_.told = true;
+      g_wb->Notify(L"正在读取此文件的 Git 版本，读取完成后继续…");
+    }
+  }
   else if (id == TIMER_BLAMETIP) {
     // (only while the mouse still rests on that entry: the tip is placed at the cursor)
     POINT pt;
@@ -1971,16 +2003,8 @@ void EditorGroup::UpdateSemantic() {
   }
   std::vector<sym::SemSpan> spans;
   sym::Semantic(d->lang, text, styles.data(), identStyles_, (int)from, 0, *ds, spans);
-  for (int k = 0; k < 5; k++) {
-    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
-    sci(SCI_INDICATORCLEARRANGE, from, to - from);
-  }
-  for (auto& s : spans) {
-    int k = (int)s.sem - 1;  // Function, Type, Variable, Property, Constant
-    if (k < 0 || k > 4) continue;
-    sci(SCI_SETINDICATORCURRENT, kIndSem + k);
-    sci(SCI_INDICATORFILLRANGE, s.pos, s.len);
-  }
+  const sptr_t lastSeen = std::min<sptr_t>(lines - 1, l1 - 30);
+  ApplySemantic(from, text, styles, spans, sci(SCI_POSITIONFROMLINE, std::min(firstVis, lines - 1)), sci(SCI_GETLINEENDPOSITION, std::max(firstVis, lastSeen)));
 }
 
 bool EditorGroup::WordAt(sptr_t pos, sptr_t& ws, sptr_t& we, bool& member) const {
@@ -2013,6 +2037,7 @@ std::vector<sym::Location> EditorGroup::DefinitionsAt(sptr_t pos, sptr_t* pws, s
 }
 
 bool EditorGroup::GoToDefinition() {
+  if (DiffActive()) return diff->GoTo((int)lang::service::Jump::Definition);
   if (!attached_ || attached_ != Current()) return false;
   return GoToDefinitionAt(sci(SCI_GETCURRENTPOS));
 }
@@ -2030,9 +2055,11 @@ wstring EditorGroup::WordAtCaret() const {
 // declaration is meant.
 bool EditorGroup::GoToDefinitionAt(sptr_t pos) { return JumpAt(pos, (int)lang::service::Jump::Definition); }
 void EditorGroup::GoToTypeDefinition() {
+  if (DiffActive()) return (void)diff->GoTo((int)lang::service::Jump::TypeDefinition);
   if (attached_ && attached_ == Current()) JumpAt(sci(SCI_GETCURRENTPOS), (int)lang::service::Jump::TypeDefinition);
 }
 void EditorGroup::GoToImplementation() {
+  if (DiffActive()) return (void)diff->GoTo((int)lang::service::Jump::Implementations);
   if (attached_ && attached_ == Current()) JumpAt(sci(SCI_GETCURRENTPOS), (int)lang::service::Jump::Implementations);
 }
 
@@ -2094,11 +2121,13 @@ bool EditorGroup::OpenImportAt(sptr_t pos) {
   Doc* d = attached_;
   if (!d) return false;
   sptr_t line = sci(SCI_LINEFROMPOSITION, pos);
-  string L = sci.LineText(line);
-  int col = (int)(pos - sci(SCI_POSITIONFROMLINE, line));
+  return OpenImport(sci.LineText(line), (int)(pos - sci(SCI_POSITIONFROMLINE, line)), d->lang, d->path);
+}
+
+bool EditorGroup::OpenImport(const string& L, int col, const Lang* lang, const wstring& path) {
   string spec;
   std::vector<string> exts{""};
-  const wchar_t* id = d->lang ? d->lang->id : L"";
+  const wchar_t* id = lang ? lang->id : L"";
   // quoted spec around the caret
   for (int a = std::min<int>(col, (int)L.size() - 1); a >= 0 && spec.empty(); a--) {
     char q = L[a];
@@ -2142,7 +2171,7 @@ bool EditorGroup::OpenImportAt(sptr_t pos) {
   wstring ws = Widen(spec);
   std::replace(ws.begin(), ws.end(), L'/', L'\\');
   std::vector<wstring> bases;
-  if (!d->path.empty()) bases.push_back(PathParent(d->path));
+  if (!path.empty()) bases.push_back(PathParent(path));
   if (!g_wb->root.empty()) {
     bases.push_back(g_wb->root);
     for (auto sub : {L"src", L"include", L"lib"}) bases.push_back(PathJoin(g_wb->root, sub));
@@ -2197,6 +2226,7 @@ static string FileLine(const wstring& path, int line) {
   }
   string data;
   if (!ReadAll(path, data, 4u << 20)) return {};
+  LoneCrToLf(data);
   size_t p = 0;
   for (int i = 0; i < line && p != string::npos; i++) {
     p = data.find('\n', p);
@@ -2230,17 +2260,20 @@ void EditorGroup::ShowDefinitionTip(sptr_t pos) {
                            if (ident) ShowNameTip(pos);
                            return;
                          }
-                         if (!doc.empty()) {
-                           if (doc.size() > 900) {  // (cut on a character boundary)
-                             size_t n = 900;
-                             while (n && ((unsigned char)doc[n] & 0xC0) == 0x80) n--;
-                             doc = doc.substr(0, n) + "…";
-                           }
-                           text += "\n\n" + doc;
-                         }
+                         text = TipText(std::move(text), std::move(doc));
                          lastTip_ = text;
                          sci.S(SCI_CALLTIPSHOW, start, text.c_str());
                        });
+}
+
+string EditorGroup::TipText(string text, string doc) {
+  if (doc.empty()) return text;
+  if (doc.size() > 900) {  // (cut on a character boundary)
+    size_t n = 900;
+    while (n && ((unsigned char)doc[n] & 0xC0) == 0x80) n--;
+    doc = doc.substr(0, n) + "…";
+  }
+  return text + "\n\n" + doc;
 }
 
 wstring EditorGroup::TestTip(const wstring& arg) {
@@ -2257,8 +2290,15 @@ void EditorGroup::ShowNameTip(sptr_t pos) {
   sptr_t ws = -1, we = -1;
   auto locs = DefinitionsAt(pos, &ws, &we);
   if (locs.empty()) return;
+  string tip = NameTipText(locs, (int)ws, [this](int line) { return sci.LineText(line); });
+  if (tip.empty()) return;
+  lastTip_ = tip;
+  sci.S(SCI_CALLTIPSHOW, ws, tip.c_str());
+}
+
+string EditorGroup::NameTipText(const std::vector<sym::Location>& locs, int ws, const std::function<string(int)>& lineOf) {
   const sym::Location& l = locs[0];
-  string code = l.path.empty() ? sci.LineText(l.s.line) : FileLine(l.path, l.s.line);
+  string code = l.path.empty() ? lineOf(l.s.line) : FileLine(l.path, l.s.line);
   // a few lines when the declaration continues (unbalanced parentheses)
   auto trim = [](string s) {
     size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
@@ -2272,14 +2312,12 @@ void EditorGroup::ShowNameTip(sptr_t pos) {
   if (!l.path.empty()) {
     wstring rel = g_wb->root.empty() ? l.path : PathRel(l.path, g_wb->root);
     where = "\n" + Narrow(rel) + ":" + std::to_string(l.s.line + 1);
-  } else if (l.s.pos != (int)ws) {
+  } else if (l.s.pos != ws) {
     where = "\n第 " + std::to_string(l.s.line + 1) + " 行";
   } else
-    return;  // hovering the definition itself
+    return {};  // hovering the definition itself
   if (locs.size() > 1) where += "  (+" + std::to_string(locs.size() - 1) + ")";
-  string tip = head + "\n" + code + where;
-  lastTip_ = tip;
-  sci.S(SCI_CALLTIPSHOW, ws, tip.c_str());
+  return head + "\n" + code + where;
 }
 
 LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
@@ -2327,6 +2365,7 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
       if (mdedit::EatChar(wp)) return 0;  // (the character of a key the Markdown helpers handled)
       break;
     case WM_KEYDOWN:
+      if (self->SigKey((UINT)wp, CurrentMods())) return 0;
       if (macro::KeyScope key((UINT)wp, CurrentMods()); key.Handled(mdedit::KeyDown(*self, (UINT)wp, CurrentMods()))) {  // Markdown: lists on Enter, table cells on Tab, image paste
         if (self->linkStart_ >= 0) self->SetLink(-1, -1);
         return 0;
@@ -3337,11 +3376,12 @@ void EditorGroup::ShiftLines(bool out) {
   sci(SCI_ENDUNDOACTION);
 }
 
-// F2: renames the identifier under the caret in the current file. A parameter or local variable is renamed
-// within its scope; other names everywhere in the file, outside comments and strings.
+// F2: where a resolver knows the language, rename.h takes it. Else the identifier under the caret, in the current
+// file. A parameter or local variable is renamed within its scope; other names everywhere in the file, outside comments and strings.
 void EditorGroup::RenameSymbol() {
   Doc* d = attached_;
-  if (!d || d->readOnly || d->kind != DocKind::Text) return;
+  if (const Doc* c = Current(); c && c->kind == DocKind::Diff) return g_wb->Notify(L"对比视图中不能重命名，请打开文件后再按 F2", 1);
+  if (!d || d != Current() || d->readOnly || d->kind != DocKind::Text) return;
   sptr_t pos = sci(SCI_GETCURRENTPOS), ws, we;
   bool member;
   if (!WordAt(pos, ws, we, member) && !(pos > 0 && WordAt(pos - 1, ws, we, member))) {
@@ -3349,6 +3389,7 @@ void EditorGroup::RenameSymbol() {
     return;
   }
   string old = sci.Text(ws, we);
+  if (lang::service::Handles(d->lang, d->path)) return renaming::Start(this, ws);  // by meaning, across files (rename.h)
   std::weak_ptr<Doc> wd = g_wb->Share(d);
   auto apply = [this, wd, old, ws](const wstring& input) {
     DocPtr dp = wd.lock();
@@ -3532,6 +3573,7 @@ void EditorGroup::SuggestMembers(sptr_t ws, bool manual) {
     sci(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM);
     lastSuggest_ = "members " + items;
     sci.S(SCI_AUTOCSHOW, pos - ws, items.c_str());
+    SigMoved();
   });
 }
 
@@ -3637,6 +3679,7 @@ void EditorGroup::SuggestWords(bool manual) {
   sci(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM);
   lastSuggest_ = "words " + items;
   sci.S(SCI_AUTOCSHOW, pos - ws, items.c_str());
+  SigMoved();
 }
 
 wstring EditorGroup::TestSuggest() {
@@ -3645,11 +3688,16 @@ wstring EditorGroup::TestSuggest() {
 }
 
 // ---------------------------------------------------------------- change markers (git quick diff)
+static DWORD g_gitBaseTestDelay = 0;  // ms (test hook git.basedelay)
+
 void EditorGroup::RefreshGitBase(Doc* d) {
-  if (!d || d->path.empty() || d->kind != DocKind::Text || d->binary || d->gitBaseState == 1) return;
+  if (!d || d->path.empty() || d->kind != DocKind::Text || d->binary) return;
+  if (d->gitBaseState == 1) return void(d->gitBaseAgain = true);  // (what is being read may be from before this change)
+  if (!g_wb->GitKnown()) return;  // the state of the repositories is still being read: called again when it is there
   auto refreshViews = [](Doc* doc) {
     for (int g = 0; g < g_wb->GroupCount(); g++)
       if (g_wb->Group(g)->attached_ == doc) g_wb->Group(g)->UpdateChangeMarkers();
+    for (int g = 0; g < g_wb->GroupCount(); g++) g_wb->Group(g)->GitBaseArrived(doc);
   };
   auto st = git::RepoFor(d->path);
   wchar_t deco = git::DecoFor(d->path);
@@ -3663,9 +3711,13 @@ void EditorGroup::RefreshGitBase(Doc* d) {
   std::replace(rel.begin(), rel.end(), L'\\', L'/');
   d->gitBaseState = 1;
   std::weak_ptr<Doc> wd = g_wb->Share(d);
-  GitAsync(st->top, L"show " + QuoteArg(L":" + rel), [wd, refreshViews](ProcResult r) {
+  auto done = [wd, refreshViews](const ProcResult& r) {
     DocPtr dp = wd.lock();
     if (!dp) return;
+    if (std::exchange(dp->gitBaseAgain, false)) {
+      dp->gitBaseState = 0;
+      return g_wb->Group(0)->RefreshGitBase(dp.get());
+    }
     if (r.ok()) {
       dp->gitBase = ToUtf8(r.out.data(), r.out.size(), dp->fmt);
       dp->gitBaseState = 2;
@@ -3674,8 +3726,39 @@ void EditorGroup::RefreshGitBase(Doc* d) {
       dp->gitBaseState = 3;
     }
     refreshViews(dp.get());
+  };
+  GitAsync(st->top, L"show " + QuoteArg(L":" + rel), [done](ProcResult r) {
+    if (!g_gitBaseTestDelay) return done(r);
+    std::thread([done, r, ms = g_gitBaseTestDelay] {
+      Sleep(ms);
+      RunOnUI([done, r] { done(r); });
+    }).detach();
   });
 }
+
+// The comparison with the index counts lines as git does, each ended by \n; the editor also ends one at a \r that no \n
+// follows. Without such a \r both count the same and nothing is looked up.
+struct GitLines {
+  const Sci& sci;
+  int count = 0;
+  std::vector<sptr_t> starts;  // of git's lines, when the counts differ
+  explicit GitLines(const Sci& s) : sci(s) {
+    const char* p = (const char*)sci(SCI_GETCHARACTERPOINTER);
+    std::string_view text(p, p ? (size_t)sci(SCI_GETLENGTH) : 0);
+    count = 1 + (int)std::count(text.begin(), text.end(), '\n');
+    if (count == (int)sci(SCI_GETLINECOUNT)) return;
+    starts.push_back(0);
+    for (size_t i = 0; (i = text.find('\n', i)) != text.npos;) starts.push_back((sptr_t)++i);
+  }
+  // the editor's first line of git's line (count: the line after the last)
+  sptr_t ToEditor(int line) const {
+    return starts.empty() ? line : line < count ? sci(SCI_LINEFROMPOSITION, starts[line]) : sci(SCI_GETLINECOUNT);
+  }
+  int FromEditor(sptr_t line) const {
+    if (starts.empty()) return (int)line;
+    return (int)(std::upper_bound(starts.begin(), starts.end(), sci(SCI_POSITIONFROMLINE, line)) - starts.begin()) - 1;
+  }
+};
 
 static std::vector<linediff::Hunk> ChangeHunks(Sci& sci, Doc* d) {
   if (!d || d->gitBaseState != 2) return {};
@@ -3686,8 +3769,8 @@ static std::vector<linediff::Hunk> ChangeHunks(Sci& sci, Doc* d) {
 }
 
 // The line a change is reached at: its first line, or the line after a pure deletion.
-static sptr_t HunkLine(Sci& sci, const linediff::Hunk& h) {
-  return std::clamp<sptr_t>(h.b0, 0, sci(SCI_GETLINECOUNT) - 1);
+static sptr_t HunkLine(const GitLines& g, const linediff::Hunk& h) {
+  return std::clamp<sptr_t>(g.ToEditor(h.b0), 0, g.sci(SCI_GETLINECOUNT) - 1);
 }
 
 void EditorGroup::ClearChangePeek() {
@@ -3699,10 +3782,7 @@ void EditorGroup::ClearChangePeek() {
 void EditorGroup::GoToChange(int dir) {
   Doc* d = attached_;
   if (!d || d != Current()) return;
-  if (d->gitBaseState != 2) {
-    g_wb->Notify(L"此文件不在 Git 仓库中，没有可比较的版本。");
-    return;
-  }
+  if (!GitBaseReady(dir > 0 ? GitAct::NextChange : GitAct::PrevChange)) return;
   auto hunks = ChangeHunks(sci, d);
   if (hunks.empty()) {
     g_wb->Notify(L"此文件没有未提交的更改。");
@@ -3710,19 +3790,20 @@ void EditorGroup::GoToChange(int dir) {
   }
   sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
   int n = (int)hunks.size(), pick = -1;
+  const GitLines gl(sci);
   if (dir > 0) {
     for (int i = 0; i < n && pick < 0; i++)
-      if (HunkLine(sci, hunks[i]) > line) pick = i;
+      if (HunkLine(gl, hunks[i]) > line) pick = i;
     if (pick < 0) pick = 0;
   } else {
     for (int i = n - 1; i >= 0 && pick < 0; i--)
-      if (HunkLine(sci, hunks[i]) < line) pick = i;
+      if (HunkLine(gl, hunks[i]) < line) pick = i;
     if (pick < 0) pick = n - 1;
   }
   const auto& h = hunks[pick];
   g_wb->PushNav();
   ClearChangePeek();
-  sptr_t at = HunkLine(sci, h);
+  sptr_t at = HunkLine(gl, h);
   sci(SCI_ENSUREVISIBLE, at);
   sci(SCI_GOTOLINE, at);
   // the lines this change replaced, shown below it
@@ -3737,7 +3818,7 @@ void EditorGroup::GoToChange(int dir) {
       }
       text += base[i].empty() ? std::string_view(" ") : base[i];
     }
-    sptr_t under = h.b1 > h.b0 ? std::min<sptr_t>(h.b1 - 1, sci(SCI_GETLINECOUNT) - 1) : std::max<sptr_t>(at - 1, 0);
+    sptr_t under = h.b1 > h.b0 ? std::min<sptr_t>(gl.ToEditor(h.b1) - 1, sci(SCI_GETLINECOUNT) - 1) : std::max<sptr_t>(at - 1, 0);
     const int kPeekStyle = 250;
     sci(SCI_STYLESETFORE, kPeekStyle, CR(g_theme.synDiffDel));
     sci(SCI_STYLESETBACK, kPeekStyle, CR(g_theme.edDeletedBg));
@@ -3752,26 +3833,26 @@ void EditorGroup::GoToChange(int dir) {
 }
 
 bool EditorGroup::OnChange() const {
-  if (!attached_ || attached_ != Current() || attached_->gitBaseState != 2) return false;
+  if (!attached_ || attached_ != Current() || (attached_->gitBaseState != 2 && attached_->gitBaseState != 1)) return false;
   sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS));
   return (sci(SCI_MARKERGET, line) & ((1 << 20) | (1 << 21) | (1 << 22))) != 0;
 }
 
 void EditorGroup::RevertChange() {
   Doc* d = attached_;
-  if (!d || d != Current() || sci(SCI_GETREADONLY)) return;
+  if (!d || d != Current() || sci(SCI_GETREADONLY) || !GitBaseReady(GitAct::RevertChange)) return;
   auto hunks = ChangeHunks(sci, d);
-  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)), lines = sci(SCI_GETLINECOUNT);
+  const GitLines gl(sci);
+  sptr_t edLine = sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)), line = gl.FromEditor(edLine), lines = gl.count;
   const linediff::Hunk* h = nullptr;
   for (auto& x : hunks)
-    if (x.b1 > x.b0 ? (line >= x.b0 && line < x.b1) : line == HunkLine(sci, x)) h = &x;
+    if (x.b1 > x.b0 ? (line >= x.b0 && line < x.b1) : edLine == HunkLine(gl, x)) h = &x;
   if (!h) {
     g_wb->Notify(L"光标所在行没有更改。");
     return;
   }
   auto base = linediff::SplitLines(d->gitBase);
-  int eolMode = (int)sci(SCI_GETEOLMODE);
-  const char* eol = eolMode == SC_EOL_CRLF ? "\r\n" : eolMode == SC_EOL_CR ? "\r" : "\n";
+  const char* eol = sci(SCI_GETEOLMODE) == SC_EOL_CRLF ? "\r\n" : "\n";  // (a \r alone ends no line of git's)
   string text;
   for (int i = h->a0; i < h->a1; i++) {
     if (i > h->a0) text += eol;
@@ -3779,16 +3860,16 @@ void EditorGroup::RevertChange() {
   }
   sptr_t from, to;
   if (h->b1 < lines) {  // whole lines, each with its line end
-    from = sci(SCI_POSITIONFROMLINE, h->b0);
-    to = sci(SCI_POSITIONFROMLINE, h->b1);
+    from = sci(SCI_POSITIONFROMLINE, gl.ToEditor(h->b0));
+    to = sci(SCI_POSITIONFROMLINE, gl.ToEditor(h->b1));
     if (h->a1 > h->a0) text += eol;
   } else {  // reaches the last line, which has no line end
     to = sci(SCI_GETLENGTH);
     if (h->b0 >= lines) {
       from = to;
       text = eol + text;
-    } else if (h->a1 == h->a0 && h->b0 > 0) from = sci(SCI_GETLINEENDPOSITION, h->b0 - 1);
-    else from = sci(SCI_POSITIONFROMLINE, h->b0);
+    } else if (h->a1 == h->a0 && h->b0 > 0) from = sci(SCI_GETLINEENDPOSITION, gl.ToEditor(h->b0) - 1);
+    else from = sci(SCI_POSITIONFROMLINE, gl.ToEditor(h->b0));
   }
   ClearChangePeek();
   sci(SCI_BEGINUNDOACTION);
@@ -3820,7 +3901,8 @@ std::vector<hunk::Block> EditorGroup::ChangePicks(bool whole, bool* hasSel) cons
     if (last > first && b == sci(SCI_POSITIONFROMLINE, last)) last--;  // ends at the start of a line
     if (hasSel) *hasSel = true;
   }
-  return hunk::PickEditorLines(hunks, (int)sci(SCI_GETLINECOUNT), first, last, whole);
+  const GitLines gl(sci);
+  return hunk::PickEditorLines(hunks, gl.count, gl.FromEditor(first), gl.FromEditor(last), whole);
 }
 
 static bool g_stageLinesBusy = false;  // an editor staging runs in the background
@@ -3828,7 +3910,7 @@ static bool g_stageLinesBusy = false;  // an editor staging runs in the backgrou
 void EditorGroup::StageChangeLines(bool whole) {
   Doc* d = attached_;
   if (!d || d != Current()) return;
-  if (d->gitBaseState != 2) return g_wb->Notify(L"此文件不在 Git 仓库中，或未被 Git 跟踪。");
+  if (!GitBaseReady(whole ? GitAct::StageChange : GitAct::StageLines)) return;
   if (g_stageLinesBusy) return g_wb->Notify(L"上一个暂存操作仍在进行，请稍候。");
   bool sel = false;
   std::vector<hunk::Block> picks = ChangePicks(whole, &sel);
@@ -3851,11 +3933,13 @@ void EditorGroup::StageChangeLines(bool whole) {
     for (auto& r : b.rows) added += r.r >= 0 && r.selR, removed += r.l >= 0 && r.selL;
   q.lines = std::move(picks);
   g_stageLinesBusy = true;
-  std::thread([q = std::move(q), added, removed] {
+  std::thread([q = std::move(q), added, removed, wd = std::weak_ptr<Doc>(g_wb->Share(d))] {
     auto res = std::make_shared<hunk::Result>(hunk::Apply(q));
-    RunOnUI([res, added, removed] {
+    RunOnUI([res, added, removed, wd] {
       g_stageLinesBusy = false;
       if (!g_wb) return;
+      // (at once, not only when git's new state is there: the next lines staged compare with the index as it is now)
+      if (DocPtr dp = wd.lock()) g_wb->Group(0)->RefreshGitBase(dp.get());
       // the index changed (or the markers are stale): comparisons and markers are refreshed either way
       g_wb->RefreshCompares(nullptr);
       git::Refresh(g_wb->root);
@@ -3875,7 +3959,7 @@ void EditorGroup::RevertChangeLines() {
   Doc* d = attached_;
   if (!d || d != Current()) return;
   if (sci(SCI_GETREADONLY)) return g_wb->Notify(L"文档是只读的。");
-  if (d->gitBaseState != 2) return g_wb->Notify(L"此文件不在 Git 仓库中，或未被 Git 跟踪。");
+  if (!GitBaseReady(GitAct::RevertLines)) return;
   bool sel = false;
   std::vector<hunk::Block> picks = ChangePicks(false, &sel);
   if (picks.empty()) return g_wb->Notify(sel ? L"选中的内容里没有更改。" : L"光标所在行没有更改。");
@@ -3935,6 +4019,31 @@ wstring EditorGroup::GitRemote(const wstring& op, const wstring& arg) {
     RevertChangeLines();
     return Format(L"ok dirty=%d", d->dirty);
   }
+  // git.reload [<action> [edit|move]]: reads the index version again and asks for the action in the same moment; then
+  // types a character or moves the caret to the first line
+  if (op == L"git.reload") {
+    static const std::pair<const wchar_t*, GitAct> kActs[] = {
+        {L"stagelines", GitAct::StageLines}, {L"stagechange", GitAct::StageChange}, {L"revertlines", GitAct::RevertLines},
+        {L"revert", GitAct::RevertChange},   {L"next", GitAct::NextChange},         {L"prev", GitAct::PrevChange}};
+    RefreshGitBase(d);
+    for (auto& [name, act] : kActs)
+      if (p[0] == name) RunGitAct(act);
+    if (p.size() > 1 && p[1] == L"edit") sci.S(SCI_APPENDTEXT, 1, "x");
+    if (p.size() > 1 && p[1] == L"move") sci(SCI_GOTOPOS, 0);
+    return Format(L"ok base=%d waiting=%d", d->gitBaseState, gitWait_.act != GitAct::None);
+  }
+  if (op == L"git.basedelay") {  // git.basedelay <ms>: the index version takes that much longer to read
+    g_gitBaseTestDelay = (DWORD)std::clamp(_wtoi(arg.c_str()), 0, 10000);
+    return L"ok";
+  }
+  if (op == L"git.markers") {  // the lines with change markers: + added, ~ modified, - removed before / at the end
+    wstring s;
+    for (sptr_t l = 0; (l = sci(SCI_MARKERNEXT, l, (1 << 20) | (1 << 21) | (1 << 22))) >= 0; l++) {
+      int m = (int)sci(SCI_MARKERGET, l);
+      s += Format(L"%d%s%s%s ", (int)l + 1, m & (1 << 20) ? L"+" : L"", m & (1 << 21) ? L"~" : L"", m & (1 << 22) ? L"-" : L"");
+    }
+    return s.empty() ? L"none" : s;
+  }
   return L"error: unknown git op " + op;
 }
 
@@ -3959,16 +4068,20 @@ wstring EditorGroup::SelectedText() const {
 void EditorGroup::UpdateChangeMarkers() {
   ClearChangePeek();
   Doc* d = attached_;
+  if (d && d->gitBaseState == 1) return;  // being read again: the markers stay until it is there
   for (int m = 20; m <= 22; m++) sci(SCI_MARKERDELETEALL, m);
   if (!d || d->gitBaseState != 2) return;
   sptr_t len = sci(SCI_GETLENGTH);
   if (len > kSymsLimit) return;
   std::string_view cur((const char*)sci(SCI_GETCHARACTERPOINTER), (size_t)len);
   auto r = linediff::Diff(linediff::SplitLines(d->gitBase), linediff::SplitLines(cur), 1000);
+  const GitLines gl(sci);
   for (size_t i = 0; i < r.lines.size(); i++)
-    if (r.lines[i] != linediff::Mark::None) sci(SCI_MARKERADD, i, r.lines[i] == linediff::Mark::Added ? 20 : 21);
+    if (r.lines[i] != linediff::Mark::None)
+      for (sptr_t l = gl.ToEditor((int)i), e = gl.ToEditor((int)i + 1); l < e; l++)
+        sci(SCI_MARKERADD, l, r.lines[i] == linediff::Mark::Added ? 20 : 21);
   sptr_t lines = sci(SCI_GETLINECOUNT);
-  for (int at : r.deletedAt) sci(SCI_MARKERADD, std::clamp<sptr_t>(at, 0, lines - 1), 22);
+  for (int at : r.deletedAt) sci(SCI_MARKERADD, std::clamp<sptr_t>(gl.ToEditor(at), 0, lines - 1), 22);
 }
 
 // ---------------------------------------------------------------- merge conflicts
@@ -4241,9 +4354,16 @@ bool EditorGroup::ConflictResolve(int idx, int which, bool notify) {
     }
     edits = {{edits.front().from, edits.back().to, std::move(all)}};
   }
+  // The new text goes in before the old one goes out. Undo runs the steps backwards and leaves the caret where the last
+  // one ends: taking the new text out again, that is the start of the conflict, and the next accept finds it. The other
+  // way round it would be the end of the text put back, behind the conflict. (Nothing to put in: a line break that goes
+  // out again with the old text, for the same step.)
+  const auto& e0 = edits[0];
+  const string in = e0.with.empty() ? "\n" : e0.with;
   sci(SCI_BEGINUNDOACTION);
-  sci(SCI_SETTARGETRANGE, (sptr_t)edits[0].from, (sptr_t)edits[0].to);
-  sci(SCI_REPLACETARGET, edits[0].with.size(), (sptr_t)edits[0].with.data());
+  sci(SCI_SETTARGETRANGE, (sptr_t)e0.from, (sptr_t)e0.from);
+  sci(SCI_REPLACETARGET, in.size(), (sptr_t)in.data());
+  sci(SCI_DELETERANGE, (sptr_t)(e0.from + e0.with.size()), (sptr_t)(e0.to - e0.from + in.size() - e0.with.size()));
   sci(SCI_ENDUNDOACTION);
   sci(SCI_GOTOPOS, std::clamp<sptr_t>(newCaret, 0, sci(SCI_GETLENGTH)));
   ScanConflicts();
@@ -4794,20 +4914,26 @@ void TextReplacing(Doc* d, std::string_view nu) {
   // whole lines the same at the start (the first P) and at the end (the last S)
   size_t n = std::min(old.size(), nu.size()), i = 0;
   sptr_t P = 0, S = 0;
+  // (the lines the marks are on are the editor's: a \r of its own ends one too)
+  auto lineEnd = [](std::string_view s, size_t at) {
+    return s[at] == '\n' || (s[at] == '\r' && (at + 1 == s.size() || s[at + 1] != '\n'));
+  };
   while (i < n && old[i] == nu[i]) {
-    if (old[i] == '\n') P++;
+    if (lineEnd(old, i)) P++;
     i++;
   }
   bool same = i == old.size() && i == nu.size();
-  size_t prefixLines = i == 0 ? 0 : (old.rfind('\n', i - 1) == string::npos ? 0 : old.rfind('\n', i - 1) + 1);
+  size_t prefixLines = i;
+  while (prefixLines && !lineEnd(old, prefixLines - 1)) prefixLines--;
   size_t j = 0, maxS = n - prefixLines;
   while (j < maxS && old[old.size() - 1 - j] == nu[nu.size() - 1 - j]) {
-    if (old[old.size() - 1 - j] == '\n') S++;
+    if (lineEnd(old, old.size() - 1 - j)) S++;
     j++;
   }
   size_t os = old.size() - j, ns = nu.size() - j;  // the suffix starts a line in both: that line is the same too
-  if (j > 0 && (os == 0 || old[os - 1] == '\n') && (ns == 0 || nu[ns - 1] == '\n') && os != old.size()) S++;
-  sptr_t oldLines = h(SCI_GETLINECOUNT), newLines = 1 + (sptr_t)std::count(nu.begin(), nu.end(), '\n');
+  if (j > 0 && (os == 0 || lineEnd(old, os - 1)) && (ns == 0 || lineEnd(nu, ns - 1)) && os != old.size()) S++;
+  sptr_t oldLines = h(SCI_GETLINECOUNT), newLines = 1;
+  for (size_t k = 0; k < nu.size(); k++) newLines += lineEnd(nu, k);
   uint64_t mtime = FileTime(d->path);
   for (auto& m : st.marks) {
     m.line = -1;

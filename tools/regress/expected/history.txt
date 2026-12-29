@@ -1,0 +1,151 @@
+## graph of the current branch
+  mode=current loaded=1 busy=0 commits=10 more=0 cap=5
+  commit d4e33c2 lane=0 lanes=1 parents=1 out head p=1f798dc refs=C:main segs=b0>0 | Not pushed yet
+  commit 1f798dc lane=0 lanes=2 parents=2 p=02a21b9,75d1efb refs=R:origin/main;T:v1.1 segs=t0>0,b0>0,b0>1 | Merge branch 'hotfix'
+  commit 75d1efb lane=1 lanes=2 parents=1 p=b9f9584 refs=B:hotfix segs=t0>0,b0>0,t1>1,b1>1 | Hotfix: no crash without settings
+  commit 02a21b9 lane=0 lanes=2 parents=1 p=b9f9584 refs= segs=t0>0,b0>0,t1>1,b1>1 | Rename the guide
+  commit b9f9584 lane=0 lanes=2 parents=2 p=e8e43aa,1a54e38 refs=T:v1.0 segs=t0>0,b0>0,t1>0,b0>1 | Merge branch 'feature/login'
+  commit 1a54e38 lane=1 lanes=2 parents=1 p=b23619a refs=B:feature/login segs=t0>0,b0>0,t1>1,b1>1 | 登录: remember me
+  commit b23619a lane=1 lanes=2 parents=1 p=87c89ba refs= segs=t0>0,b0>0,t1>1,b1>1 | 登录页
+  commit e8e43aa lane=0 lanes=2 parents=1 p=87c89ba refs= segs=t0>0,b0>0,t1>1,b1>1 | Port 8080
+  commit 87c89ba lane=0 lanes=2 parents=1 p=9feccfd refs= segs=t0>0,b0>0,t1>0 | Read the settings
+  commit 9feccfd lane=0 lanes=1 parents=0 p= refs= segs=t0>0 | Project skeleton
+## graph of all branches
+  all
+  mode=all loaded=1 busy=0 commits=11 more=0 cap=5
+  commit 6d01880 lane=0 lanes=1 parents=1 p=b9f9584 refs=B:wip segs=b0>0 | Work in progress
+  commit d4e33c2 lane=1 lanes=2 parents=1 out head p=1f798dc refs=C:main segs=t0>0,b0>0,b1>1 | Not pushed yet
+  commit 1f798dc lane=1 lanes=3 parents=2 p=02a21b9,75d1efb refs=R:origin/main;T:v1.1 segs=t0>0,b0>0,t1>1,b1>1,b1>2 | Merge branch 'hotfix'
+  commit 75d1efb lane=2 lanes=3 parents=1 p=b9f9584 refs=B:hotfix segs=t0>0,b0>0,t1>1,b1>1,t2>2,b2>2 | Hotfix: no crash without settings
+  commit 02a21b9 lane=1 lanes=3 parents=1 p=b9f9584 refs= segs=t0>0,b0>0,t1>1,b1>1,t2>2,b2>2 | Rename the guide
+  commit b9f9584 lane=0 lanes=3 parents=2 p=e8e43aa,1a54e38 refs=T:v1.0 segs=t0>0,b0>0,t1>0,t2>0,b0>1 | Merge branch 'feature/login'
+  commit 1a54e38 lane=1 lanes=2 parents=1 p=b23619a refs=B:feature/login segs=t0>0,b0>0,t1>1,b1>1 | 登录: remember me
+  commit b23619a lane=1 lanes=2 parents=1 p=87c89ba refs= segs=t0>0,b0>0,t1>1,b1>1 | 登录页
+  commit e8e43aa lane=0 lanes=2 parents=1 p=87c89ba refs= segs=t0>0,b0>0,t1>1,b1>1 | Port 8080
+  commit 87c89ba lane=0 lanes=2 parents=1 p=9feccfd refs= segs=t0>0,b0>0,t1>0 | Read the settings
+  commit 9feccfd lane=0 lanes=1 parents=0 p= refs= segs=t0>0 | Project skeleton
+  current
+## a commit's files as a tree
+  commit g3 9feccfd Project skeleton
+  commitFolder g3 A docs depth=2
+  commitFile g3 A docs\guide.md
+  commitFolder g3 A src\app depth=2
+  commitFolder g3 A src\app\util depth=3
+  commitFile g3 A src\app\util\str.c
+  commitFile g3 A src\app\util\str.h
+  commitFile g3 A src\app\main.c
+  commitFile g3 A README.md
+  a folder closed:
+  commit g3 9feccfd Project skeleton
+  commitFolder g3 A docs depth=2
+  commitFile g3 A docs\guide.md
+  commitFolder g3 A src\app depth=2
+  commitFolder g3 A src\app\util depth=3 collapsed
+  commitFile g3 A src\app\main.c
+  commitFile g3 A README.md
+## a commit's files as a list
+  commit g3 9feccfd Project skeleton
+  commitFile g3 A README.md
+  commitFile g3 A docs\guide.md
+  commitFile g3 A src\app\main.c
+  commitFile g3 A src\app\util\str.c
+  commitFile g3 A src\app\util\str.h
+  commit g3 02a21b9 Rename the guide
+  commitFile g3 R docs\manual.md
+## diff of a file in a commit
+  0.0 *(preview)app.ini @ e8e43aa kind=diff lang=ini
+  rows=2 hunks=1 added=1 removed=1
+  [app]\nport=8080
+  kind=none can=
+## menu of a commit
+  checkout | 签出此提交 (分离 HEAD)...
+  --------
+  branch | 从此提交新建分支...
+  tag | 新建标签...
+  --------
+  cherry-pick | 拣选到当前分支 (Cherry-pick) - 已包含在当前分支中 [grayed]
+  revert | 还原此提交 (Revert)...
+   | 将当前分支重置到此提交 [>]
+    reset soft | 软重置 (--soft)：保留更改并暂存...
+    reset mixed | 混合重置 (--mixed)：保留更改，不暂存...
+    reset hard | 硬重置 (--hard)：丢弃所有本地更改...
+   | 整理提交 - 已推送到远程，改写它需要强制推送 [grayed] [>]
+    reword | 修改提交消息... - 已推送到远程，改写它需要强制推送 [grayed]
+    squash | 合并到上一个提交... - 已推送到远程，改写它需要强制推送 [grayed]
+    moveup | 上移 (与上一个提交交换)... - 已推送到远程，改写它需要强制推送 [grayed]
+    movedown | 下移 (与下一个提交交换)... - 已推送到远程，改写它需要强制推送 [grayed]
+    split | 拆分此提交... - 已推送到远程，改写它需要强制推送 [grayed]
+    --------
+    drop | 丢弃此提交... - 已推送到远程，改写它需要强制推送 [grayed]
+  --------
+  delete-tag v1.1 | 删除标签 v1.1...
+  --------
+  delete-remote-branch origin/main | 删除远程分支 origin/main - 这是当前分支的上游 [grayed]
+  push-tag v1.1 | 推送标签 v1.1 到 origin...
+  delete-remote-tag v1.1 | 从 origin 删除标签 v1.1...
+  --------
+  compare origin/main | 与 origin/main 比较当前分支
+  compare v1.1 | 与 v1.1 比较当前分支
+  --------
+  show | 查看提交的全部更改
+  copy-hash | 复制提交哈希
+  copy-message | 复制提交消息
+  --------
+  allbranches | 显示所有分支
+## compare with a branch, including the working tree
+  ok
+  ref=wip mode=worktree status=ok busy=0 collapsed=0 repo=<run>\history
+  title=与 wip 比较 · 4 个文件 +5 −1
+  info=领先 4 个提交，落后 1 个 · 含未提交的更改
+  tip=比较“main”与“wip”：从共同祖先 (合并基础 b9f9584) 到工作区，包括已暂存、未暂存和未跟踪的更改。 main 领先 4 个提交 (只在 main 上)，落后 1 个 (只在 wip 上)。 4 个文件，+5 −1 行。
+  base=b9f9584 head=d4e33c2 branch=main ahead=4 behind=1 files=4 loaded=4 add=5 del=1
+  R +0 -0 docs\manual.md <- docs\guide.md
+  A +1 -0 untracked new.txt
+  M +3 -0 README.md
+  M +1 -1 src\app\main.c
+## compare with a branch, committed only
+  committed
+  ref=wip mode=committed status=ok busy=0 collapsed=0 repo=<run>\history
+  title=与 wip 比较 · 3 个文件 +3 −1
+  info=领先 4 个提交，落后 1 个 · 仅已提交
+  tip=比较“main”与“wip”：从共同祖先 (合并基础 b9f9584) 到 HEAD 的已提交更改 (不含未提交的更改)。 main 领先 4 个提交 (只在 main 上)，落后 1 个 (只在 wip 上)。 3 个文件，+3 −1 行。
+  base=b9f9584 head=d4e33c2 branch=main ahead=4 behind=1 files=3 loaded=3 add=3 del=1
+  R +0 -0 docs\manual.md <- docs\guide.md
+  M +2 -0 README.md
+  M +1 -1 src\app\main.c
+  ok
+  0.0 *README.md (wip ↔ HEAD) kind=diff lang=markdown
+  hunks=1 added=2 removed=0
+  ok
+  off
+## make a stash
+  asks: [储藏更改] / Static: 说明 (可留空)，未跟踪的文件也会一并储藏: / Button: 确定 / Button: 取消
+  stash@{0} On main: 两个文件
+  stash@{1} On main: try port 9090
+
+## stash list, apply
+  > On main: 两个文件 | stash@{0} |
+    On main: try port 9090 | stash@{1} |
+  ok at once
+  diff --git a/conf/app.ini b/conf/app.ini
+  index 12f1ffe..a3a8225 100644
+  --- a/conf/app.ini
+  +++ b/conf/app.ini
+  @@ -2 +2 @@
+  -port=8080
+  +port=9090
+  stash@{0} On main: 两个文件
+  stash@{1} On main: try port 9090
+## stash pop
+  ok at once
+  status=已恢复储藏的更改并删除该储藏。
+   M README.md
+   M conf/app.ini
+  ?? new.txt
+  stash@{0} On main: try port 9090
+## drop a stash (asks)
+  asks: Button: 确定 / Button: 取消 / Static: 删除储藏 "On main: try port 9090"？此操作无法撤销。
+  status=已删除储藏。
+
+## ends
+  ended: 0

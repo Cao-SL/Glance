@@ -10,6 +10,7 @@ namespace lang::index {
 struct OpenDoc {
   wstring path;
   std::shared_ptr<const string> text;
+  std::shared_ptr<const Unit> bodies;  // of this text, when it was parsed already (else Bodies() does it)
 };
 
 class IndexWorkspace : public Workspace {

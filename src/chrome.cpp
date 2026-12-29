@@ -57,14 +57,21 @@ static const struct {
                  {ic::Scm, L"源代码管理 (Ctrl+Shift+G)"},
                  {ic::Checklist, L"变更审阅 (Ctrl+Shift+R)"},
                  {(wchar_t)0xEB86 /* list-tree */, L"大纲 (Shift+Alt+O)"},
-                 {ic::Diff, L"比较文件夹"}};  // (only while a folder comparison exists)
+                 {ic::Diff, L"比较文件夹"},  // (only while a folder comparison exists)
+                 {(wchar_t)0xEB36 /* references */, L"引用与层次 (Shift+F12)"}};  // (only once something was looked up)
 
-int ActivityBar::Count() const { return (int)std::size(kActItems) - (folderCompare ? 0 : 1); }
+std::vector<int> ActivityBar::Items() const {
+  std::vector<int> v;
+  for (int i = 0; i < (int)std::size(kActItems); i++)
+    if ((i != 5 || folderCompare) && (i != 6 || references)) v.push_back(i);
+  return v;
+}
 
 int ActivityBar::HitItem(float x, float y) {
   if (x < 0 || x >= W()) return -1;
+  const auto items = Items();
   int i = (int)(y / 48);
-  if (i >= 0 && i < Count()) return i;
+  if (i >= 0 && i < (int)items.size()) return items[i];
   if (y >= H() - 48) return 100;  // settings/menu
   return -1;
 }
@@ -72,9 +79,10 @@ int ActivityBar::HitItem(float x, float y) {
 void ActivityBar::Paint(Canvas& c) {
   c.Fill(0, 0, W(), H(), g_theme.actBg);
   c.Fill(W() - 1, 0, 1, H(), g_theme.border);
-  for (int i = 0; i < Count(); i++) {
+  float y = -48;
+  for (int i : Items()) {
     bool sel = sidebarVisible && i == selected;
-    float y = i * 48.f;
+    y += 48;
     if (sel) c.Fill(0, y, 2, 48, g_theme.accent);
     D2D1_COLOR_F col = (sel || hover_ == i) ? g_theme.fg : g_theme.fgMuted;
     c.Icon(kActItems[i].icon, W() / 2, y + 24, col, gfx::Role::IconLarge);

@@ -1,0 +1,125 @@
+## a file renamed in the index
+  2 change g1 <run>\gitdetails\c\same.txt
+  4 change g1 <run>\gitdetails\src\gamma.txt
+  6 change g2 <run>\gitdetails\cr.txt
+  7 change g2 <run>\gitdetails\d.txt
+  8 change g2 <run>\gitdetails\plain.txt
+  (preview)beta.txt → gamma.txt (已暂存)
+  src/beta.txt (HEAD) | src/gamma.txt (暂存区)
+  hunks=2 added=2 removed=2
+  (preview)a/same.txt → c/same.txt (已暂存)
+  a/same.txt (HEAD) | c/same.txt (暂存区)
+  hunks=1 added=1 removed=1
+## unstage a change block and a line of a renamed file
+  ok busy=1
+  rename from src/beta.txt
+  rename to src/gamma.txt
+  @@ -11 +11 @@ line number 10 of the text
+  -line number 11 of the text
+  +line number eleven of the text
+  rows=10-10 side=1
+  ok busy=1
+  rename from src/beta.txt
+  rename to src/gamma.txt
+  (preview)beta.txt → gamma.txt (已暂存)
+  src/beta.txt (HEAD) | src/gamma.txt (暂存区)
+  hunks=0 added=0 removed=0
+## a file renamed in the working tree (git add -N)
+  (preview)b.txt → d.txt (工作区)
+  b.txt (暂存区) | d.txt (工作区)
+  hunks=2 added=2 removed=2
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃此更改块吗？ /  / d.txt：第 1 行将还原为暂存区中的版本。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  line number 1 of the third text
+  ok busy=1
+  line number eight of the third text
+   D b.txt
+  A  d.txt
+## the title follows the change
+  (preview)same.txt (已暂存)
+  c/same.txt (HEAD) | c/same.txt (暂存区)
+  hunks=1 added=12 removed=0
+## a file renamed in a commit
+  (preview)alpha.txt → beta.txt @ b90aca3
+  src/alpha.txt (b90aca3 之前) | src/beta.txt (b90aca3)
+  hunks=1 added=1 removed=1
+  ok
+  committed
+  ok
+  alpha.txt → beta.txt (start ↔ HEAD)
+  src/alpha.txt (start · 合并基础 82186ca) | src/beta.txt (HEAD e50b0c4)
+  hunks=1 added=1 removed=1
+## the history of a renamed file
+  ok at once
+  (preview)alpha.txt → beta.txt @ b90aca3
+  src/alpha.txt (b90aca3 之前) | src/beta.txt (b90aca3)
+  hunks=1 added=1 removed=1
+  ok at once
+  alpha.txt → beta.txt (start ↔ 当前)
+  src/alpha.txt (start) | src/beta.txt (当前)
+  hunks=1 added=1 removed=1
+## stage while the index version is read
+  ok base=1 waiting=1
+  status=已暂存：1 行新增，1 行删除。
+  --- a/plain.txt
+  +++ b/plain.txt
+  @@ -2 +2 @@ plain 1
+  -plain 2
+  +plain two
+## the action is done where it was asked for
+  ok base=1 waiting=1
+  --- a/plain.txt
+  +++ b/plain.txt
+  @@ -2 +2 @@ plain 1
+  -plain 2
+  +plain two
+  @@ -5 +5 @@ plain 4
+  -plain 5
+  +plain five
+  cursor=0: line=1 col=1 sel=0
+## revert and go to a change while it is read
+  ok base=1 waiting=1
+  base=2 dirty=1 busy=0 sel=0 onChange=0 blocks=0
+  ok base=1 waiting=1
+  base=2 dirty=1 busy=0 sel=0 onChange=0 blocks=0
+  ok base=1 waiting=1
+  status=更改 1 / 1
+## not after the document changed
+  ok base=1 waiting=1
+  status=“plain.txt”在读取 Git 版本时已更改或已切换到其他文件，未执行任何操作，请重试。
+  plain 1\nplain two\nplain 3\nplain 4\nplain five\nplain 6\nplain 7\nplain 8\nplain nine\nx
+## a slow reading is announced
+  ok
+  ok base=1 waiting=1
+  status=正在读取此文件的 Git 版本，读取完成后继续…
+  status=已暂存：1 行新增，1 行删除。
+## the reason when there is no index version
+  status=此文件未被 Git 跟踪，没有可比较的版本。
+  status=此文件不在 Git 仓库中，没有可比较的版本。
+## markers and blame count a lone CR as the editor does
+  3~ 4~ 6-
+  base=2 dirty=0 busy=0 sel=0 onChange=1 blocks=1 [a=1-2 b=1-2 1*/1*]
+  lines=6 doclines=7
+  line 1: 82186ca All the files
+  line 2: 82186ca All the files
+  line 3: 0000000 Version of cr.txt from cr.txt
+  line 4: 0000000 Version of cr.txt from cr.txt
+  line 5: e50b0c4 A lone CR more
+  line 6: 82186ca All the files
+## stage and revert lines below a lone CR
+  --- a/cr.txt
+  +++ b/cr.txt
+  @@ -2 +2 @@ one\rtwo
+  -three\rfour
+  +three\rFOUR
+  one\rtwo\nthree\rFOUR\nFIVE\nsix\nseven\n
+  (preview)cr.txt (工作区)
+  cr.txt (暂存区) | cr.txt (工作区)
+  hunks=1 added=0 removed=1
+  cursor=0: line=6 col=1 sel=0
+## ends
+  ended: 0
+## a renamed file as unified text
+  0.0 *(preview)beta.txt → gamma.txt (已暂存) kind=diff lang=diff
+  diff --git a/src/beta.txt b/src/gamma.txt\nsimilarity index 81%\nrename from src/beta.txt\nrename to src/gamma.txt\nindex 56cb6ee..ef44555 100644\n--- a/src/beta.txt\n+++ b/src/gamma.txt\n@@ -1,5 +1,5 @@\n line number 1 of the text\n-line number 2 of the text\n+line number two of the text\n line number 3 of the text\n line number 4 of the text\n line number 5 of the text\n@@ -8,5 +8,5 @@ line number 7 of the text\n line number 8 of the text\n line number 9 of the text\n line number 10 of the text\n-line number 11 of the text\n+line number eleven of the text\n line number 12 of the text\n
+## ends again
+  ended: 0

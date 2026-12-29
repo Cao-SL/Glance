@@ -4,10 +4,15 @@
 #pragma once
 #include "doc.h"
 #include "findbar.h"
+#include "hovertip.h"
 #include "hunk.h"
 #include "linediff.h"
 #include "pane.h"
 #include "sci.h"
+
+namespace lang::service {
+struct DocState;
+}
 
 // Actions some comparisons offer besides the view's own (local history: restore the version shown). The first is a
 // button in the header, all of them are in the context menu. Set by their owner (lhist::Install); called with the
@@ -81,6 +86,17 @@ class DiffView : public Pane {
   void UnstageLines() { RunLines(kUnstage); }
   void DiscardLines() { RunLines(kDiscard); }
 
+  // Language navigation (diffnav.cpp), as in the editor: Ctrl+hover, Ctrl+click, hover tips, and these for the name at
+  // the caret. A question is about the text of the side it is asked in (lang::service, DocState::aside), whatever the
+  // file on disk says by now; what is found in the same file is shown here, in that text.
+  bool GoTo(int what);  // what: lang::service::Jump
+  void FindReferences();
+  // Shows an answer: l.path "" is a place in the version definitions were last asked about in, the path of the version
+  // references were asked about in a place there. False when this text does not have it.
+  bool GoToLoc(const sym::Location& l);
+  bool CaretPlace(int& side, int& line, int& col) const;  // the version (0 old, 1 new), 1-based line and UTF-16 column
+  void GoToPlace(int side, int line, int col, int len);   // selects it, scrolled into view
+
  protected:
   void Paint(Canvas& c) override;
   void Resized() override;
@@ -93,6 +109,7 @@ class DiffView : public Pane {
   void FocusChanged(bool f) override;
   HCURSOR CursorAt(float x, float y) override;
   void Timer(UINT_PTR id) override;
+  LRESULT Message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) override;
 
  private:
   enum Kind : uint8_t { Same, Del, Add, Mod };
@@ -296,7 +313,46 @@ class DiffView : public Pane {
   int RowForLine(int side, int line) const;
   void SelectWord(int row, int side, int col);
   void SetCurHunkFromRow(int row);
-  void ShowMenu(int hunk);  // hunk: the change under the mouse (its actions are offered), -1 none
+  // language navigation (diffnav.cpp)
+  struct At {                    // a point of the text
+    int row = -1, col16 = 0;     // -1: none
+    int side = 0;                // display column (inline: 0)
+    int ver = 0, line = 0;       // the version (0 old, 1 new) and its line
+    int a = 0, b = 0;            // the name there (a == b: none)
+    bool member = false;         // it follows "." or "->"
+    bool SameName(const At& o) const { return row == o.row && side == o.side && a == o.a && b == o.b; }
+  };
+  uint64_t sideVer_[2] = {};     // a new number whenever a side's text changes
+  std::shared_ptr<const sym::DocSymbols> syms_[2];  // the names of a side, once something was looked up by name
+  bool ident_[256] = {};         // the lexer styles that are names (EnsurePalette)
+  At link_, probed_;             // the name underlined; the one last looked at for that
+  At tipAt_;                     // the name whose tip is up or asked for
+  float hoverX_ = -1, hoverY_ = -1;
+  HoverTip tip_;
+  bool Locate(int row, int side, int col, At& at) const;  // false: no text there
+  bool AtCaret(At& at) const;
+  bool AtPoint(float x, float y, At& at);  // only on a character
+  wstring SidePath(int ver) const;
+  const Lang* SideLang(int ver) const;
+  std::vector<lang::service::DocState> SideDocs(int ver) const;
+  uint32_t ByteAt(int ver, int line, int col16) const;
+  wstring Word(const At& at) const;
+  bool IsName(const At& at) const;  // by its colouring: not a keyword, not in a comment
+  bool JumpFrom(const At& at, int what);
+  bool JumpByName(const At& at, bool candidates);
+  void ReferencesFrom(const At& at);
+  void Names(const At& at, DWORD waitMs, std::function<void(std::vector<sym::Location>)> done);
+  void HoverMove(float x, float y, unsigned mods);
+  void ProbeLink(float x, float y);
+  void SetLink(const At& at);
+  bool HoverStill() const;
+  void AskTip(const At& at);
+  void NameTip(const At& at);
+  void PutTip(const At& at, int col16, const string& text);
+  void HideHover();   // the tip, and what would show one
+  void ClearHover() { SetLink({}), probed_ = {}, HideHover(); }
+  wstring NavRemote(const wstring& op, const wstring& arg);  // test hooks
+  void ShowMenu(int hunk, const At& at);  // hunk: the change under the mouse (its actions are offered), -1 none
   void Changed();
   // painting helpers
   void PaintHeader(Canvas& c);

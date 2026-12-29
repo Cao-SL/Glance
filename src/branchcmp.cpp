@@ -102,6 +102,9 @@ std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const 
   if (auto f = Split(Trim(Widen(cnt.out)), L'\t'); cnt.ok() && f.size() >= 2) {
     c->behind = _wtoi(f[0].c_str());  // left: only on the ref
     c->ahead = _wtoi(f[1].c_str());   // right: only on HEAD
+  } else {  // (0 and 0 would say that both are the same commit)
+    c->message = Trim(Widen(cnt.err));
+    return fail(kCmpFailed, c->message);
   }
   wstring range = committed ? c->base + L" " + c->head : c->base;
   // the raw entries (status, modes: submodules) first, then the line counts, in one call
@@ -617,7 +620,7 @@ void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
   }
   if (f.binary) return g_wb->Notify(L"“" + name + L"”是二进制文件，无法显示文本差异。", 1);
   const wstring before = Slash(f.orig.empty() ? f.path : f.orig), after = Slash(f.path);
-  const wstring title = name + L" (" + ref + L" ↔ " + (committed ? L"HEAD" : L"工作区") + L")";
+  const wstring title = git::RenameTitle(f.orig, f.path) + L" (" + ref + L" ↔ " + (committed ? L"HEAD" : L"工作区") + L")";
   const wstring leftLabel = before + L" (" + ref + L" · 合并基础 " + base.substr(0, 7) + L")";
   const wstring rightLabel = after + (committed ? L" (HEAD " + head.substr(0, 7) + L")" : wstring(L" (工作区)"));
   const wstring key = L"cmp:" + Lower(top) + L"|" + ref + (committed ? L"|c|" : L"|w|") + Lower(after);

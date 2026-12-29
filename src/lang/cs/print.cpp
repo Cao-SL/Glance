@@ -208,6 +208,50 @@ static string Modifiers(const Decl& d, bool inInterface, bool type) {
   return s;
 }
 
+// Is the setter of a property "init"? The Unit does not say which of the two it is: the text does.
+static bool InitOnly(Binder& b, Sym x) {
+  if (x.s->lib) {
+    const auto details = x.s->lib->Details(x.s->libId);
+    return x.d < details.size() && details[x.d].flags & net::D_InitOnly;
+  }
+  if (x->flags & F_Implicit) {  // a parameter of a record
+    const TypeSym* t = b.EnclosingType(x);
+    return t && t->flags & F_Record && (t->kind != DeclKind::Struct || t->flags & F_Readonly);
+  }
+  const auto text = b.Cur() && b.Cur()->file == x.s->file ? b.Cur()->text : b.Ws()->Bodies(x.s->file).text;
+  const Span at = x->body;
+  if (!text || at.end() > text->size()) return false;
+  const sv t = sv(*text).substr(at.pos, at.len);
+  auto word = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '@' || (unsigned char)c >= 0x80; };
+  int depth = 0;
+  bool value = false;  // behind the => of an accessor
+  for (size_t i = 0; i < t.size(); i++) {
+    const char c = t[i];
+    if (c == '/' && i + 1 < t.size() && (t[i + 1] == '/' || t[i + 1] == '*')) {
+      const bool line = t[i + 1] == '/';
+      const size_t z = t.find(line ? "\n" : "*/", i + 2);
+      if (z == t.npos) return false;
+      i = z + (line ? 0 : 1);
+    } else if (c == '"' || c == '\'') {
+      for (i++; i < t.size() && t[i] != c && t[i] != '\n'; i++) i += t[i] == '\\';
+    } else if (c == '{' || c == '(' || c == '[') {
+      depth++;
+    } else if (c == '}' || c == ')' || c == ']') {
+      depth--;
+    } else if (depth == 1 && c == ';') {
+      value = false;
+    } else if (depth == 1 && c == '=') {
+      value = true;
+    } else if (word(c)) {
+      size_t z = i + 1;
+      while (z < t.size() && word(t[z])) z++;
+      if (depth == 1 && !value && t.substr(i, z - i) == "init") return true;
+      i = z - 1;
+    }
+  }
+  return false;
+}
+
 // The declaration in C# syntax, on one line: "public T? Repo<T>.Find(int id)", "(local) decimal total".
 string Binder::Describe(const MemberRef& m, TyP type, const std::vector<TyP>* targs) {
   const Decl& d = *m.s;
@@ -262,10 +306,10 @@ string Binder::Describe(const MemberRef& m, TyP type, const std::vector<TyP>* ta
       if (name == "operator") return mods + (d.flags & F_Optional ? "implicit" : "explicit") + " operator " + TypeText(s, d.type) + Signature(*this, m, nullptr, true);
       return mods + TypeText(s, d.type) + " " + owner + "operator " + name + Signature(*this, m, nullptr, true);
     case DeclKind::Method: return mods + written() + " " + owner + name + Signature(*this, m, targs, true);
-    case DeclKind::Indexer: return mods + written() + " " + owner + "this" + Signature(*this, m, nullptr, true) + (d.flags & F_Setter ? " { get; set; }" : " { get; }");
-    case DeclKind::Property: {
-      string acc = d.flags & F_Getter && d.flags & F_Setter ? " { get; set; }" : d.flags & F_Setter ? " { set; }" : " { get; }";
-      return mods + written() + " " + owner + name + acc;
+    case DeclKind::Indexer: case DeclKind::Property: {
+      const string set = !(d.flags & F_Setter) ? "" : InitOnly(*this, m.s) ? "init; " : "set; ";
+      const string acc = string(" { ") + (d.flags & F_Getter || set.empty() ? "get; " : "") + set + "}";
+      return mods + written() + " " + owner + (d.kind == DeclKind::Indexer ? "this" + Signature(*this, m, nullptr, true) : name) + acc;
     }
     case DeclKind::Event: return mods + "event " + written() + " " + owner + name;
     default: return mods + written() + " " + owner + name;

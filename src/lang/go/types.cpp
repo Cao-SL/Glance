@@ -237,9 +237,11 @@ Val Binder::BindType(const View* v, TypeId id) {
   const Type& t = u.types[id];
   if (t.kind == TypeKind::Name) return NameAt(v, u.Str(t.name), t.name, t.nameSpan.pos);
   if (t.kind != TypeKind::Qualified || u.types[t.a].kind != TypeKind::Name) return {};
+  if (v->src == cBuiltin_) return CType(v, string(u.Str(u.types[t.a].name)) + "." + string(u.Str(t.name)));
   const Val p = NameAt(v, u.Str(u.types[t.a].name), u.types[t.a].name, u.types[t.a].nameSpan.pos);
   if (p.k != VK::Package) return {};
   const sv module = u.Str(u.imports[p.import].module), name = u.Str(t.name);
+  if (module == "C") return CName(v, name);
   Pkg* q = Imported(v, p.import);
   std::vector<Sym> found;
   if (q) InPackage(*q, name, nullptr, found);
@@ -512,7 +514,7 @@ const Env* ReceiverEnv(Binder& b, Sym method, const Ty* type) {
   for (size_t i = 0; i < tp.size() && i < type->args.size(); i++) to.push_back({tp[i], type->args[i]});
   return b.MakeEnv(std::move(to));
 }
-bool SamePackage(Src* a, Src* b) { return !a || a == b || (a->dir.size() == b->dir.size() && IEq(a->dir, b->dir) && a->Package() == b->Package()); }
+bool SamePackage(Src* a, Src* b) { return !a || a == b || b->c || (a->dir.size() == b->dir.size() && IEq(a->dir, b->dir) && a->Package() == b->Package()); }
 }  // namespace
 
 bool Binder::Lookup(const Ty* t, sv name, Src* from, Sel& out) {

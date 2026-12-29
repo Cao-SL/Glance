@@ -831,6 +831,8 @@ void Ctx::Resolve0(EH call, Call& out) {
   }
   if (const T a = Apparent(ct); Y(a).k == K::Union) {  // one of several functions: what it is for each of them
     std::set<std::pair<uint64_t, uint64_t>> seen;
+    std::vector<Sig> all;
+    bool open = false;
     for (T m : std::vector<T>(Y(a).args)) {
       std::vector<Sig> sigs;
       Sigs(m, ctor, sigs);
@@ -839,7 +841,11 @@ void Ctx::Resolve0(EH call, Call& out) {
       Call c;
       Resolve1(call, m, ctor, c);
       out.sigs.insert(out.sigs.end(), c.sigs.begin(), c.sigs.end());
+      open = open || !c.open.empty();
+      const auto& v = c.open.empty() ? c.sigs : c.open;
+      all.insert(all.end(), v.begin(), v.end());
     }
+    if (open) out.open = std::move(all);
     return;
   }
   Resolve1(call, ct, ctor, out);
@@ -936,7 +942,12 @@ void Ctx::Resolve1(EH call, T ct, bool ctor, Call& out) {
     }
     fit.push_back(s);
   }
-  if (fit.empty()) fit = sigs;  // the call is wrong: all of them are candidates
+  if (fit.empty()) {  // the call is wrong, or not all there yet: all of them are candidates
+    fit = sigs;
+    for (auto& s : sigs)
+      if (const auto ps = Params(s); n <= ps.size() || (!ps.empty() && ps.back().rest)) out.open.push_back(s);
+    if (out.open.empty()) out.open = sigs;
+  }
 
   // `sensitive`: with the functions among the arguments, whose parameters get their types from here
   auto infer = [&](Sig& s, bool sensitive) {

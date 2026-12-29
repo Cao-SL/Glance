@@ -3,6 +3,7 @@
 #include "gfx.h"
 #include "lang/core/index.h"
 #include "languages.h"
+#include "textio.h"
 
 namespace sym {
 
@@ -2195,6 +2196,8 @@ std::vector<Symbol> Extract(const Lang* lang, std::string_view text) {
 
 // ---------------------------------------------------------------- document symbols
 void DocSymbols::Build(const Lang* lang, std::string_view text) {
+  string lf;
+  if (FindLoneCr(text) != text.npos) lf = text, LoneCrToLf(lf), text = lf;  // (the lines are the editor's)
   syms = Extract(lang, text);
   byName.clear();
   for (int i = 0; i < (int)syms.size(); i++) byName[syms[i].name].push_back(i);

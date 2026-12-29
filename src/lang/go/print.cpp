@@ -26,7 +26,7 @@ string Binder::ShowWritten(const View* v, TypeId id, Src* from, int depth) {
   switch (t.kind) {
     case TypeKind::Name: {
       string s = name;
-      if (!Same(v->src, from) && v->src->id != kNone && v->src->Package() != "builtin") {  // a name of its package needs the package in front of it now
+      if (!Same(v->src, from) && v->src->id != kNone && !v->src->c && v->src->Package() != "builtin") {  // a name of its package needs the package in front of it now
         const Val r = NameAt(v, name, t.name, t.nameSpan.pos);
         if (r.k == VK::Type && r.sym && !FromUniverse(r.sym) && r.sym.D().parent == 0 && !Same(r.sym.v->src, from)) s = string(r.sym.v->src->Package()) + "." + name;
       }
@@ -212,6 +212,8 @@ string Binder::ShowSym(Sym s, Src* from, const Ty* type) {
   int64_t n;
   if (ConstOf(s, n)) {
     r += " = " + std::to_string(n);
+  } else if (s.v->src->c) {
+    if (const string& t = s.v->src->c->text; !t.empty()) r += " = " + (t.size() > 80 ? t.substr(0, 80) + "..." : t);
   } else if (const Sym f = InFull(s); f && f.D().init) {
     const Span at = f.v->u->exprs[f.D().init].span;
     const sv text = sv(*f.v->src->parsed.text).substr(at.pos, at.len);
@@ -239,7 +241,9 @@ string Binder::Label(Sym s, Src* from) {
     case DeclKind::Struct: return r + " struct";
     case DeclKind::Interface: return r + " interface";
     case DeclKind::TypeAlias: return r + (d.flags & F_Sealed ? " " : " = ") + ShowWritten(s.v, d.type, from);
-    default: return d.type ? r + " " + ShowWritten(s.v, d.type, from) : r;
+    default:
+      if (int64_t n; s.v->src->c && IsConst(d)) return r + " = " + (ConstOf(s, n) ? std::to_string(n) : s.v->src->c->text.substr(0, 80));
+      return d.type ? r + " " + ShowWritten(s.v, d.type, from) : r;
   }
 }
 

@@ -10,7 +10,9 @@ namespace {
 
 bool ReadText(const wstring& path, string& text) {
   string raw;
-  return ReadAll(path, raw, 64ull << 20) && DecodeText(raw, text);
+  if (!ReadAll(path, raw, 64ull << 20) || !DecodeText(raw, text)) return false;
+  LoneCrToLf(text);  // (as the indexer reads it: lines as the editor counts them)
+  return true;
 }
 
 // Stubs of library files (lib.*.d.ts, node_modules): parsed once per version of the file, shared by every workspace
@@ -74,8 +76,12 @@ namespace {
 class IndexWs final : public IndexWorkspace {
  public:
   IndexWs(std::shared_ptr<const Snapshot> snap, std::vector<OpenDoc> docs) : snap_(std::move(snap)) {
-    for (auto& d : docs)
-      if (d.text) docs_[Lower(NormPath(d.path))] = std::move(d.text);
+    for (auto& d : docs) {
+      if (!d.text) continue;
+      const wstring key = Lower(NormPath(d.path));
+      if (d.bodies) parsed_[key] = {std::move(d.bodies), d.text};
+      docs_[key] = std::move(d.text);
+    }
   }
 
   const wstring& Root() const override { return snap_->Root(); }
@@ -139,6 +145,7 @@ class IndexWs final : public IndexWorkspace {
         if (c.first == file) return c.second;
       f = files_[file];
     }
+    if (auto it = parsed_.find(f.key); it != parsed_.end()) return it->second;
     std::shared_ptr<const string> text = TextOf(file);
     if (!text) return {};
     auto unit = std::make_shared<Unit>();
@@ -231,6 +238,7 @@ class IndexWs final : public IndexWorkspace {
 
   std::shared_ptr<const Snapshot> snap_;
   std::unordered_map<wstring, std::shared_ptr<const string>> docs_;  // the text of open documents, by lower-case path
+  std::unordered_map<wstring, Parsed> parsed_;  // of those, the ones that came with their bodies
   mutable std::mutex mu_;
   mutable std::deque<File> files_;
   mutable std::unordered_map<wstring, FileId> byPath_;

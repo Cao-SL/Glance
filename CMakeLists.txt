@@ -21,9 +21,9 @@ add_library(scintilla STATIC ${SCI_SRC}
 target_include_directories(scintilla PUBLIC ${TP}/scintilla/include PRIVATE ${TP}/scintilla/src)
 target_compile_options(scintilla PRIVATE /W0)
 
-# ---- Lexilla (lexers for 100+ languages) ----
+# ---- Lexilla (lexers) ----
 file(GLOB LEX_SRC ${TP}/lexilla/lexlib/*.cxx ${TP}/lexilla/lexers/*.cxx)
-add_library(lexilla STATIC ${LEX_SRC} ${TP}/lexilla/src/Lexilla.cxx)
+add_library(lexilla STATIC ${LEX_SRC})  # (its list of lexers is src/lexers.cpp)
 target_include_directories(lexilla PUBLIC ${TP}/lexilla/include ${TP}/lexilla/lexlib)
 target_link_libraries(lexilla PUBLIC scintilla)
 target_compile_definitions(lexilla PUBLIC LEXILLA_NO_EXPORT)
@@ -65,6 +65,14 @@ target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
 target_link_options(glance PRIVATE /MANIFEST:NO)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(glance PRIVATE /O2)
+  # The user interface is built for size: most of the code, run once per click or frame. What goes through whole files,
+  # repositories or workspaces stays with /O2, as do src/lang, Scintilla and the lexers.
+  file(GLOB UI_SRC ${CMAKE_SOURCE_DIR}/src/*.cpp)
+  foreach(hot base csv diffview editor_lang files foldercmp format gfx hugedoc hunk jsonl lexstyle linediff logview markdown
+      outline patch search symbols textio texttools)
+    list(REMOVE_ITEM UI_SRC ${CMAKE_SOURCE_DIR}/src/${hot}.cpp)
+  endforeach()
+  set_source_files_properties(${UI_SRC} PROPERTIES COMPILE_OPTIONS /O1)
   # PDB is written next to the exe (not shipped); crash.log stacks are symbolized from it when present.
   target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()

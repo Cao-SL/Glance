@@ -24,7 +24,7 @@ const Info* Check::File(FileId f) {
   if (fresh) {
     if (ws.FrontendOf(f) == RustFrontend())
       if (auto u = ws.Stub(f)) {
-        auto in = store->InfoOf(ws.PathOf(f), u, nullptr);
+        auto in = store->InfoOf(PathOf(f), u, nullptr);
         return (files_[f] = in).get();
       }
     return nullptr;
@@ -37,10 +37,11 @@ sv Check::NameOf(const Item& i) {
   if (i.k != Item::Decl) return {};
   if (i.d == kNone) {
     const Home& h = HomeOf(i.f);
-    if (h.parent && h.decl == kNone) return IEq(PathName(PathParent(ws.PathOf(i.f))), L"de") ? "de" : "ser";  // (see InModule)
+    if (h.parent && h.decl == kNone) return IEq(PathName(PathParent(PathOf(i.f))), L"de") ? "de" : "ser";  // (see InModule)
     if (h.parent) {
-      const Info* p = File(h.parent.f);
-      return p ? sv(p->S(p->u->decls[h.decl].name)) : sv();
+      const Item m = ModOf(h);
+      const Info* p = File(m.f);
+      return p && m.d < p->u->decls.size() ? sv(p->S(p->u->decls[m.d].name)) : sv();
     }
     auto c = project->Get(h.crate);
     return c ? sv(c->name) : sv();
@@ -84,7 +85,7 @@ const Check::Home& Check::HomeOf(FileId f) {
     if (!fresh) return it->second;
   }
   Home h;
-  const wstring path = ws.PathOf(f), dir = PathParent(path), name = PathName(path);
+  const wstring path = PathOf(f), dir = PathParent(path), name = PathName(path);
   const std::vector<uint32_t> crates = project->CratesOf(path);
   for (uint32_t c : crates)
     if (IEq(project->Get(c)->root, path)) {
@@ -157,6 +158,7 @@ Item Check::ModuleOf(FileId f, DeclId d) {
   if (!in) return {};
   for (; d != kNone; d = in->u->decls[d].parent)
     if (IsMod(in->u->decls[d])) return {Item::Decl, f, d};
+  if (IsMade(f)) return HomeOf(f).parent;  // what a macro makes stands in the module of its call
   return {Item::Decl, f, kNone};
 }
 
@@ -168,17 +170,17 @@ Item Check::ParentModule(const Item& m) {
   return ModuleOf(m.f, D(m).parent);
 }
 Item Check::Included(FileId f, uint32_t import) {
-  auto [it, fresh] = moduleFiles_.try_emplace(1ull << 63 | (uint64_t)f << 32 | import);
+  auto [it, fresh] = moduleFiles_.try_emplace(1ull << 62 | (uint64_t)f << 32 | import);
   if (fresh) {
     const Item r = FindIncluded(f, import);
-    moduleFiles_[1ull << 63 | (uint64_t)f << 32 | import] = r;
+    moduleFiles_[1ull << 62 | (uint64_t)f << 32 | import] = r;  // (bit 63: the files of macros)
     return r;
   }
   return it->second;
 }
 Item Check::FindIncluded(FileId f, uint32_t import) {
   const Info* in = File(f);
-  const wstring path = IncludePath(*in, import, ws.PathOf(f));
+  const wstring path = IncludePath(*in, import, PathOf(f));
   if (!project->Exists(path)) return {};
   const FileId to = ws.FileAt(path);
   if (to == kNone || to == f || !File(to)) return {};
@@ -210,15 +212,17 @@ Item Check::ModuleFile(const Item& mod) {
   return it->second ? it->second : mod;
 }
 Item Check::FindModuleFile(const Item& mod) {
+  // (mod x; that a macro makes stands beside the file of the call; one called in mod y { } is left alone)
+  if (IsMade(mod.f) && ModuleOf(mod.f, kNone).d != kNone) return mod;
   const Info& in = *File(mod.f);
   bool byPath = false;
   const bool beside = HomeOf(mod.f).dirMod;
-  for (auto& m : ModuleFiles(in, mod.d, ws.PathOf(mod.f), beside, byPath)) {
+  for (auto& m : ModuleFiles(in, mod.d, PathOf(mod.f), beside, byPath)) {
     if (!project->Exists(m)) continue;
     const FileId f = ws.FileAt(m);
     if (f == kNone) continue;
     Home& h = homes_[f];
-    if (!h.done) h = {CrateOf(mod.f), ModuleOf(mod.f, D(mod).parent), mod.d, byPath || IEq(PathName(m), L"mod.rs"), true};
+    if (!h.done) h = {CrateOf(mod.f), ModuleOf(mod.f, D(mod).parent), mod.d, byPath || IEq(PathName(m), L"mod.rs"), true, false, IsMade(mod.f) ? mod.f : kNone};
     return {Item::Decl, f, kNone};
   }
   return mod;
@@ -406,6 +410,11 @@ Item Check::Child(const Item& of, sv name, uint8_t ns) {
     if (on == Tri::Yes) return i;
     if (!off || on > offOn) off = i, offOn = on;
   }
+  if (!off && !in->calls.empty() && of.d != kNone && IsImpl(in->u->decls[of.d]))
+    EachMade(of, h, MacroDef::Any, [&](FileId f) {
+      if (const Item i = MadeImpl(f)) off = Child(i, name, ns);
+      return !off;
+    });
   return off;
 }
 
@@ -462,10 +471,11 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
   }
   for (auto& i : r) i = ModuleFile(i);
   // named imports
+  const Item self = IsMade(m.f) ? ModuleOf(m.f, m.d) : m;
   const bool inside = [&] {  // from is in m
     Item p = from;
     for (int n = 0; p && n < 30; n++, p = ParentModule(p))
-      if (p == m) return true;
+      if (p == self) return true;
     return !from;
   }();
   const uint32_t mine = CrateOf(m.f);
@@ -490,6 +500,15 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
     for (uint32_t k : in->includes)
       if (in->u->imports[k].scope == m.d && LiveImport(m.f, k))
         if (const Item i = Included(m.f, k)) InModule(i, name, ns, from, r, depth + 1);
+  if (ns & (N_Type | N_Value) && !in->calls.empty() && std::all_of(r.begin(), r.end(), [](auto& i) { return i.k == Item::Use; })) {  // what macros make here
+    Items g;  // (serde: pub use serde_derive::Serialize is the derive only, the trait comes from a macro)
+    EachMade(m, h, MacroDef::Any & ~MacroDef::Impl, [&](FileId f) {
+      InModule({Item::Decl, f, kNone}, name, ns, from, g, depth + 1);
+      return !Stop();
+    });
+    if (std::any_of(g.begin(), g.end(), [](auto& i) { return i.k != Item::Use; })) r = std::move(g);
+    else if (r.empty()) r = std::move(g);
+  }
   // the macros of the whole crate that are exported
   auto exported = [&] {
     if (!(ns & N_Macro && r.empty() && m.d == kNone && !HomeOf(m.f).parent)) return;
@@ -598,12 +617,12 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
       Put(r, i);
     }
   }
-  if (r.empty() && ns & N_Type)
-    if (auto c = project->Get(mine); c && c->std && m.d == kNone) Put(r, MadeByCore(name, ws.PathOf(m.f)));
+  if (r.empty() && ns & N_Type && !IsMade(m.f))
+    if (auto c = project->Get(mine); c && c->std && m.d == kNone) Put(r, MadeByCore(name, PathOf(m.f)));
   if (!std) exported();
   // The roots of serde and serde_core are the body of a macro. Everybody uses them, so what is in it is said here.
   if (r.empty() && m.d == kNone)
-    if (auto c = project->Get(mine); c && c->pkg && (c->name == "serde" || c->name == "serde_core") && IEq(c->root, ws.PathOf(m.f))) {
+    if (auto c = project->Get(mine); c && c->pkg && (c->name == "serde" || c->name == "serde_core") && IEq(c->root, PathOf(m.f))) {
       if (c->name == "serde") {
         if (const uint32_t o = project->Extern(mine, "serde_core"); o != kNone) InModule(RootOf(o), name, ns, {}, r, depth + 1);
       } else if (ns & N_Type) {
@@ -618,7 +637,7 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
         }
       }
     }
-  if (r.empty() && m.d == kNone)
+  if (r.empty() && m.d == kNone && !IsMade(m.f))
     if (const Home up = HomeOf(m.f); up.included) InModule(up.parent, name, ns, from, r, depth + 1);
   busyModules_.erase(key);
   if (!Stop() && (circles_ == circles || busyModules_.empty())) memo_[key] = r;  // (inside a circle the answer may be a part of it)
@@ -688,7 +707,7 @@ void Check::Visible(const Item& scope, sv name, uint8_t ns, uint32_t pos, Items&
   if (!in) return;
   const uint32_t h = Hash(Plain(name));
   const Item module = ModuleOf(scope.f, scope.d);
-  for (DeclId d = scope.d; d != module.d; d = in->u->decls[d].parent) {
+  for (DeclId d = scope.d; d != kNone && !(d == module.d && scope.f == module.f); d = in->u->decls[d].parent) {
     const Decl& x = in->u->decls[d];
     const auto [b, e] = in->Kids(d);
     if (IsBlock(x)) {
@@ -808,8 +827,9 @@ Item Check::FindMacro(sv name, const Item& scope, uint32_t pos) {
     }
     const Home& home = HomeOf(f);
     if (!home.parent) break;
+    const Item m = ModOf(home);
     f = home.parent.f;
-    if (const Info* p = File(f)) pos = home.decl == kNone ? kNone - 1 : p->u->decls[home.decl].span.pos;
+    if (const Info* p = File(f)) pos = !m ? kNone - 1 : IsMade(m.f) ? p->u->imports[MadeBy(m.f).import].span.pos : p->u->decls[m.d].span.pos;
   }
   Items v;
   Visible(scope, name, N_Macro, pos, v);
@@ -919,6 +939,12 @@ bool Check::Resolve(const Path& p, const Item& scope, uint8_t ns, uint32_t pos, 
       if (cur.empty()) External(scope.f, name, cur);
     } else if (name == "crate") {
       cur = {CrateRoot(scope.f)};
+    } else if (name.starts_with(kCratePrefix) && IsMade(scope.f)) {  // $crate
+      const auto& srcs = MadeBy(scope.f).x->srcs;
+      const size_t k = strtoul(string(name.substr(kCratePrefix.size())).c_str(), nullptr, 10);
+      const FileId f = k < srcs.size() ? ws.FileAt(srcs[k]) : kNone;
+      if (f == kNone) return false;
+      cur = {CrateRoot(f)};
     } else if (name == "super") {
       cur = {ParentModule(module)};
     } else if (name == "self" && (last || !(ns & N_Value))) {
@@ -1072,7 +1098,7 @@ Item Check::Known(const char* path) {
   return known_[path] = at.k == Item::Use ? Item() : at;
 }
 
-void Check::Everything(const Item& m0, const Item& from, const std::function<void(sv, const Item&)>& each, int depth) {
+void Check::Everything(const Item& m0, const Item& from, const std::function<void(sv, const Item&)>& each, int depth, uint32_t what) {
   if (!m0 || depth > 12 || Stop()) return;
   const Item m = ModuleFile(m0);
   const Info* in = File(m.f);
@@ -1081,8 +1107,9 @@ void Check::Everything(const Item& m0, const Item& from, const std::function<voi
   if (!busyModules_.insert(key).second) return void(circles_++);
   const bool sameCrate = CrateOf(from.f) == CrateOf(m.f);
   bool inside = false;
+  const Item self = IsMade(m.f) ? ModuleOf(m.f, m.d) : m;
   Item p = from;
-  for (int n = 0; p && n < 30 && !inside; n++, p = ParentModule(p)) inside = p == m;
+  for (int n = 0; p && n < 30 && !inside; n++, p = ParentModule(p)) inside = p == self;
   const auto [b, e] = in->Kids(m.d);
   for (auto k = b; k != e; ++k) {
     const Decl& x = in->u->decls[*k];
@@ -1102,7 +1129,7 @@ void Check::Everything(const Item& m0, const Item& from, const std::function<voi
     if (!Resolve(PathOfType(*in->u, u.type), {Item::Decl, m.f, m.d}, N_Type, u.span.pos, t, 1)) continue;
     for (const Item& i : t.items) {
       if (IsModule(i)) {
-        Everything(i, m, each, depth + 1);
+        Everything(i, self, each, depth + 1, what);
       } else if (Is(i, DeclKind::Enum)) {
         const Info* o = File(i.f);
         const auto [vb, ve] = o->Kids(i.d);
@@ -1111,6 +1138,15 @@ void Check::Everything(const Item& m0, const Item& from, const std::function<voi
       }
     }
   }
+  if (!in->calls.empty())
+    EachMade(m, 0, what & ~MacroDef::Impl, [&](FileId f) {
+      const bool wrapped = MadeBy(f).wrapped;
+      Everything({Item::Decl, f, kNone}, from, [&](sv name, const Item& i) {
+        if (wrapped && i.k == Item::Decl && i.f == f && Child(m, name, N_All)) return;
+        each(name, i);
+      }, depth + 1, what);
+      return !Stop();
+    });
   busyModules_.erase(key);
 }
 

@@ -562,7 +562,7 @@ class Python : public Semantics {
       if (names != l.npos) {
         std::string_view m = l.substr(0, names);
         while (!m.empty() && m.back() == ' ') m.remove_suffix(1);
-        c.Exports(c.Resolve(k.f, m), all, false);
+        c.Exports(c.Resolve(k.f, m), all, false, 0, true);
       } else {
         if (import && l.rfind(',') != l.npos) l = l.substr(l.rfind(',') + 1);
         while (!l.empty() && l[0] == ' ') l.remove_prefix(1);

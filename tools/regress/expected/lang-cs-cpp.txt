@@ -1,0 +1,553 @@
+## C#: parsing and index
+  cs\a.cs: ok bytes=2986
+    stub:   decls=60 types=83 imports=4 idents=129 exprs=0 refs=0 errors=0
+    bodies: decls=91 types=98 imports=4 idents=129 exprs=212 refs=238 errors=0
+  cs\t.cs: ok bytes=804
+    stub:   decls=28 types=22 imports=2 idents=38 exprs=0 refs=0 errors=0
+    bodies: decls=33 types=23 imports=2 idents=38 exprs=67 refs=69 errors=0
+  files=2 decls=41
+## C#: go to definition
+  13:Total -> a.cs:10:67 | public partial record Order(int Id, string Customer, decimal Total = 0m) : IEntity, IComparable<Order>
+  13:other#2 -> a.cs:13:38 | public int CompareTo(Order? other) => Total.CompareTo(other?.Total ?? 0);
+  29:_items -> a.cs:25:47 | private readonly Dictionary<int, T> _items = [];
+  42:list -> a.cs:39:17 | var list = new List<(string, int)>();
+  45:add -> a.cs:44:32 | Func<int, int, int> add = static (a, b) => a + b;
+  46:Local -> a.cs:45:18 | int Local(int v) => add(v, 1) < Max(v, 2) ? v : nameof(Local).Length;
+  66:Open#2 -> a.cs:66:39 | public enum Status : byte { None, Open = 1 << 0, Closed = Open << 1 }
+  70:pred#2 -> a.cs:70:89 | public static IEnumerable<T> WhereNot<T>(this IEnumerable<T> src, Func<T, bool> pred) => src.Where(x => !pred(x));
+  38:Count -> a.cs:38:60 | select new { o.Id, Name = o.Customer, Count = g.Count() };
+  40:Name -> a.cs:38:40 | select new { o.Id, Name = o.Customer, Count = g.Count() };
+## C#: go to definition in the library
+  29:TryGetValue -> <library>\Dictionary`2.cs | public bool TryGetValue(TKey key, out TValue value);
+  13:CompareTo#2 -> <library>\Decimal.cs | public int CompareTo(decimal value);
+  23:IDisposable -> <library>\IDisposable.cs | public interface IDisposable
+  25:Dictionary -> <library>\Dictionary`2.cs | public class Dictionary<TKey, TValue> : ICollection<KeyValuePair<TKey, TValue>>, IEnumerable<KeyValuePair<TKey, TValue>>, IEnumerable, IDictionary<TKey, TValue>, IReadOnlyCollection<KeyValuePair<TKey, TValue>>, IReadOnlyDictionary<TKey, TValue>, ICollection, IDictionary, IDeserializationCallback, ISerializable where TKey : notnull
+  34:q -> a.cs:34:14 | var q = from o in conn.Orders
+  40:Select -> <library>\Enumerable.cs | public static IEnumerable<TResult> Select<TSource, TResult>(this IEnumerable<TSource> source, Func<TSource, TResult> selector);
+  58:SuppressFinalize -> <library>\GC.cs | public static void SuppressFinalize(object obj);
+  60:Console -> <library>\Console.cs | public static class Console
+  60:WriteLine -> <library>\Console.cs | public static void WriteLine(string? value);
+  70:Where -> <library>\Enumerable.cs | public static IEnumerable<TSource> Where<TSource>(this IEnumerable<TSource> source, Func<TSource, bool> predicate);
+## C#: references, implementations
+  25:_items -> 6 in a list: private readonly Dictionary<int, T> [_items] = []; | a.cs:25 DW ; public T this[int index] => [_items][index]; | a.cs:28 ; T? IRepo<T>.Find(int id) => [_items].TryGetValue(id, out var found) ? found : null; | a.cs:29 ; public static Repo<T> operator +(Repo<T> a, T item) { a.[_items][item.Id] = item; return a; } | a.cs:55 ; public static explicit operator int(Repo<T> r) => r.[_items].Count; | a.cs:56 ; internal void Dump() => Console.WriteLine([_items].Count < Count ? "a" : "b"); | a.cs:60
+  10:Total -> 3 in a list: …(int Id, string Customer, decimal [Total] = 0m) : IEntity, IComparable<Order> | a.cs:10 DW ; public int CompareTo(Order? other) => [Total].CompareTo(other?.Total ?? 0); | a.cs:13 ; …other) => Total.CompareTo(other?.[Total] ?? 0); | a.cs:13
+  16:IRepo -> a.cs:23:25 | public sealed class Repo<T>(IDb db, ILogger<Repo<T>> log) : IRepo<T>, IDisposable where T : class, IEntity, new()
+## C#: hover
+  29:TryGetValue -> public bool Dictionary<int, T>.TryGetValue(int key, out T value) /  / Gets the value associated with the specified key. / key: The key of the value to get. / value: When this method returns, contains the value associated with the specified key, if the key is found; otherwise, the default value for the type of the value parameter. This parameter is passed uninitialized. / Throws System.ArgumentNullException: key is null. / Returns: true if the Dictionary contains an element with the specified key; otherwise, false.
+  39:list -> (local) List<(string, int)> list
+  40:qty -> (local) var qty
+  60:WriteLine -> public static void Console.WriteLine(string? value) /  / Writes the specified string value, followed by the current line terminator, to the standard output stream. / value: The value to write. / Throws System.IO.IOException: An I/O error occurred.
+## C#: completion
+  Console. -> Beep Clear GetCursorPosition MoveBufferArea OpenStandardError OpenStandardInput OpenStandardOutput Read ReadKey ReadLine ResetColor SetBufferSize
+  list. -> Add AddRange AsReadOnly BinarySearch Clear Contains ConvertAll CopyTo EnsureCapacity Exists Find FindAll
+  Status. -> None Open Closed Format GetName GetNames GetUnderlyingType GetValues GetValuesAsUnderlyingType IsDefined Parse ToObject
+## C#: every name
+  ok files=2
+  ok refs=238 answered=211
+  1:14 System.Linq ->
+  2:7 System ->
+  3:14 System.Math ->
+  4:7 Dict -> <library>\Dictionary`2.cs Class System.Collections.Generic.Dictionary<TKey, TValue>
+  4:14 System ->
+  4:21 Collections ->
+  4:33 Generic ->
+  4:41 Dictionary -> <library>\Dictionary`2.cs Class System.Collections.Generic.Dictionary<TKey, TValue>
+  6:11 Shop -> a.cs:6:11 Namespace Shop
+  6:16 Core -> a.cs:6:16 Namespace Shop.Core
+  9:2 Serializable -> <library>\SerializableAttribute.cs Constructor System.SerializableAttribute.SerializableAttribute()
+  10:23 Order -> a.cs:10:23 Class Shop.Core.Order
+  10:33 Id -> a.cs:10:33 Param Id
+  10:44 Customer -> a.cs:10:44 Param Customer
+  10:62 Total -> a.cs:10:62 Param Total
+  10:76 IEntity ->
+  10:85 IComparable -> <library>\IComparable`1.cs Interface System.IComparable<T>
+  10:97 Order -> a.cs:10:23 Class Shop.Core.Order
+  12:21 List -> <library>\List`1.cs Class System.Collections.Generic.List<T>
+  12:26 Line ->
+  12:32 Lines -> a.cs:12:32 Property Shop.Core.Order.Lines
+  13:16 CompareTo -> a.cs:13:16 Method Shop.Core.Order.CompareTo(Order? other)
+  13:26 Order -> a.cs:10:23 Class Shop.Core.Order
+  13:33 other -> a.cs:13:33 Param other
+  13:43 Total -> a.cs:10:62 Property Shop.Core.Order.Total
+  13:49 CompareTo -> <library>\Decimal.cs Method decimal.CompareTo(decimal value)
+  13:59 other -> a.cs:13:33 Param other
+  13:66 Total -> a.cs:10:62 Property Shop.Core.Order.Total
+  16:18 IRepo -> a.cs:16:18 Interface Shop.Core.IRepo<T>
+  16:24 T -> a.cs:16:24 TypeParam T
+  16:33 T -> a.cs:16:24 TypeParam T
+  16:44 IEntity ->
+  18:5 T -> a.cs:16:24 TypeParam T
+  18:8 Find -> a.cs:18:8 Method Shop.Core.IRepo<T>.Find(int id)
+  18:17 id -> a.cs:18:17 Param id
+  19:11 EventHandler -> <library>\EventHandler`1.cs Delegate System.EventHandler<TEventArgs>
+  19:24 T -> a.cs:16:24 TypeParam T
+  19:27 Changed -> a.cs:19:27 Event Shop.Core.IRepo<T>.Changed
+  20:5 T -> a.cs:16:24 TypeParam T
+  20:16 index -> a.cs:20:16 Param index
+  23:21 Repo -> a.cs:23:21 Class Shop.Core.Repo<T>
+  23:26 T -> a.cs:23:26 TypeParam T
+  23:29 IDb ->
+  23:33 db -> a.cs:23:33 Param db
+  23:37 ILogger ->
+  23:45 Repo -> a.cs:23:21 Class Shop.Core.Repo<T>
+  23:50 T -> a.cs:23:26 TypeParam T
+  23:54 log -> a.cs:23:54 Param log
+  23:61 IRepo -> a.cs:16:18 Interface Shop.Core.IRepo<T>
+  23:67 T -> a.cs:23:26 TypeParam T
+  23:71 IDisposable -> <library>\IDisposable.cs Interface System.IDisposable
+  23:89 T -> a.cs:23:26 TypeParam T
+  23:100 IEntity ->
+  25:22 Dictionary -> <library>\Dictionary`2.cs Class System.Collections.Generic.Dictionary<TKey, TValue>
+  25:38 T -> a.cs:23:26 TypeParam T
+  25:41 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  26:23 Count -> a.cs:26:23 Property Shop.Core.Repo<T>.Count
+  27:18 EventHandler -> <library>\EventHandler`1.cs Delegate System.EventHandler<TEventArgs>
+  27:31 T -> a.cs:23:26 TypeParam T
+  27:35 Changed -> a.cs:27:35 Event Shop.Core.Repo<T>.Changed
+  28:12 T -> a.cs:23:26 TypeParam T
+  28:23 index -> a.cs:28:23 Param index
+  28:33 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  28:40 index -> a.cs:28:23 Param index
+  29:5 T -> a.cs:23:26 TypeParam T
+  29:8 IRepo -> a.cs:16:18 Interface Shop.Core.IRepo<T>
+  29:14 T -> a.cs:23:26 TypeParam T
+  29:17 Find -> a.cs:29:17 Method Shop.Core.Repo<T>.Find(int id)
+  29:26 id -> a.cs:29:26 Param id
+  29:33 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  29:40 TryGetValue -> <library>\Dictionary`2.cs Method System.Collections.Generic.Dictionary<TKey, TValue>.TryGetValue(TKey key, out TValue value)
+  29:52 id -> a.cs:29:26 Param id
+  29:64 found -> a.cs:29:64 Local found
+  29:73 found -> a.cs:29:64 Local found
+  31:18 Task -> <library>\Task`1.cs Class System.Threading.Tasks.Task<TResult>
+  31:23 IReadOnlyList -> <library>\IReadOnlyList`1.cs Interface System.Collections.Generic.IReadOnlyList<T>
+  31:45 Name -> a.cs:31:45 Field Name
+  31:55 Qty -> a.cs:31:55 Field Qty
+  31:62 TopAsync -> a.cs:31:62 Method Shop.Core.Repo<T>.TopAsync(int n, CancellationToken ct)
+  31:75 n -> a.cs:31:75 Param n
+  31:78 CancellationToken -> <library>\CancellationToken.cs Struct System.Threading.CancellationToken
+  31:96 ct -> a.cs:31:96 Param ct
+  33:25 conn -> a.cs:33:25 Local conn
+  33:38 db -> a.cs:23:33 Param db
+  33:41 OpenAsync ->
+  33:51 ct -> a.cs:31:96 Param ct
+  34:13 q -> a.cs:34:13 Local q
+  34:22 o -> a.cs:34:22 Local o
+  34:27 conn -> a.cs:33:25 Local conn
+  34:32 Orders ->
+  35:23 o -> a.cs:34:22 Local o
+  35:25 Total ->
+  36:22 c -> a.cs:36:22 Local c
+  36:27 conn -> a.cs:33:25 Local conn
+  36:32 Customers ->
+  36:45 o -> a.cs:34:22 Local o
+  36:47 Customer ->
+  36:63 c -> a.cs:36:22 Local c
+  36:65 Name ->
+  36:75 g -> a.cs:36:75 Local g
+  37:25 o -> a.cs:34:22 Local o
+  37:27 Total ->
+  38:30 o -> a.cs:34:22 Local o
+  38:32 Id ->
+  38:36 Name -> a.cs:38:36 Property Name
+  38:43 o -> a.cs:34:22 Local o
+  38:45 Customer ->
+  38:55 Count -> a.cs:38:55 Property Count
+  38:63 g -> a.cs:36:75 Local g
+  38:65 Count ->
+  39:13 list -> a.cs:39:13 Local list
+  39:24 List -> <library>\List`1.cs Constructor System.Collections.Generic.List<T>.List()
+  40:23 name -> a.cs:40:23 Local name
+  40:29 qty -> a.cs:40:29 Local qty
+  40:37 q -> a.cs:34:13 Local q
+  40:39 Select -> <library>\Enumerable.cs Method System.Linq.Enumerable.Select<TSource, TResult>(this IEnumerable<TSource> source, Func<TSource, TResult> selector)
+  40:46 x -> a.cs:40:46 Param x
+  40:52 x -> a.cs:40:46 Param x
+  40:54 Name -> a.cs:38:36 Property Name
+  40:60 x -> a.cs:40:46 Param x
+  40:62 Count -> a.cs:38:55 Property Count
+  40:70 Take -> <library>\Enumerable.cs Method System.Linq.Enumerable.Take<TSource>(this IEnumerable<TSource> source, int count)
+  40:75 n -> a.cs:31:75 Param n
+  41:13 list -> a.cs:39:13 Local list
+  41:18 Add -> <library>\List`1.cs Method System.Collections.Generic.List<T>.Add(T item)
+  41:23 name -> a.cs:40:23 Local name
+  41:29 qty -> a.cs:40:29 Local qty
+  42:13 list -> a.cs:39:13 Local list
+  42:26 first -> a.cs:42:26 Local first
+  42:39 Item2 -> a.cs:39:38 Field Item2
+  42:52 last -> a.cs:42:52 Local last
+  42:61 first -> a.cs:42:26 Local first
+  42:67 Item1 -> a.cs:39:30 Field Item1
+  42:83 s -> a.cs:42:83 Local s
+  43:13 log -> a.cs:23:54 Param log
+  43:17 Info ->
+  43:29 s -> a.cs:42:83 Local s
+  43:37 last -> a.cs:42:52 Local last
+  43:42 Item2 -> a.cs:39:38 Field Item2
+  43:66 n -> a.cs:31:75 Param n
+  44:9 Func -> <library>\Func`3.cs Delegate System.Func<T1, T2, TResult>
+  44:29 add -> a.cs:44:29 Local add
+  44:43 a -> a.cs:44:43 Param a
+  44:46 b -> a.cs:44:46 Param b
+  44:52 a -> a.cs:44:43 Param a
+  44:56 b -> a.cs:44:46 Param b
+  45:13 Local -> a.cs:45:13 Function Local(int v)
+  45:23 v -> a.cs:45:23 Param v
+  45:29 add -> a.cs:44:29 Local add
+  45:33 v -> a.cs:45:23 Param v
+  45:41 Max -> <library>\Math.cs Method System.Math.Max(int val1, int val2)
+  45:45 v -> a.cs:45:23 Param v
+  45:53 v -> a.cs:45:23 Param v
+  45:64 Local -> a.cs:45:13 Function Local(int v)
+  45:71 Length -> <library>\String.cs Property string.Length
+  46:13 kind -> a.cs:46:13 Local kind
+  46:20 n -> a.cs:31:75 Param n
+  46:66 _ ->
+  46:73 Local -> a.cs:45:13 Function Local(int v)
+  46:79 n -> a.cs:31:75 Param n
+  46:97 _ ->
+  47:13 raw -> a.cs:47:13 Local raw
+  50:13 copy -> a.cs:50:13 Local copy
+  51:9 Changed -> a.cs:27:35 Event Shop.Core.Repo<T>.Changed
+  51:18 Invoke -> <library>\EventHandler`1.cs Delegate System.EventHandler<TEventArgs>
+  51:35 T -> a.cs:23:26 TypeParam T
+  51:39 Id ->
+  52:16 list -> a.cs:39:13 Local list
+  55:19 Repo -> a.cs:23:21 Class Shop.Core.Repo<T>
+  55:24 T -> a.cs:23:26 TypeParam T
+  55:38 Repo -> a.cs:23:21 Class Shop.Core.Repo<T>
+  55:43 T -> a.cs:23:26 TypeParam T
+  55:46 a -> a.cs:55:46 Param a
+  55:49 T -> a.cs:23:26 TypeParam T
+  55:51 item -> a.cs:55:51 Param item
+  55:59 a -> a.cs:55:46 Param a
+  55:61 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  55:68 item -> a.cs:55:51 Param item
+  55:73 Id ->
+  55:79 item -> a.cs:55:51 Param item
+  55:92 a -> a.cs:55:46 Param a
+  56:41 Repo -> a.cs:23:21 Class Shop.Core.Repo<T>
+  56:46 T -> a.cs:23:26 TypeParam T
+  56:49 r -> a.cs:56:49 Param r
+  56:55 r -> a.cs:56:49 Param r
+  56:57 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  56:64 Count -> <library>\Dictionary`2.cs Property System.Collections.Generic.Dictionary<TKey, TValue>.Count
+  57:6 Repo -> a.cs:57:6 Destructor Shop.Core.Repo<T>.~Repo()
+  57:15 Dispose -> a.cs:58:17 Method Shop.Core.Repo<T>.Dispose()
+  58:17 Dispose -> a.cs:58:17 Method Shop.Core.Repo<T>.Dispose()
+  58:29 GC -> <library>\GC.cs Class System.GC
+  58:32 SuppressFinalize -> <library>\GC.cs Method System.GC.SuppressFinalize(object obj)
+  60:19 Dump -> a.cs:60:19 Method Shop.Core.Repo<T>.Dump()
+  60:29 Console -> <library>\Console.cs Class System.Console
+  60:37 WriteLine -> <library>\Console.cs Method System.Console.WriteLine(string? value)
+  60:47 _items -> a.cs:25:41 Field Shop.Core.Repo<T>._items
+  60:54 Count -> <library>\Dictionary`2.cs Property System.Collections.Generic.Dictionary<TKey, TValue>.Count
+  60:62 Count -> a.cs:26:23 Property Shop.Core.Repo<T>.Count
+  62:19 Dump -> a.cs:62:19 Method Shop.Core.Repo<T>.Dump()
+  66:13 Status -> a.cs:66:13 Enum Shop.Core.Status
+  66:29 None -> a.cs:66:29 EnumMember Shop.Core.Status.None
+  66:35 Open -> a.cs:66:35 EnumMember Shop.Core.Status.Open
+  66:50 Closed -> a.cs:66:50 EnumMember Shop.Core.Status.Closed
+  66:59 Open -> a.cs:66:35 EnumMember Shop.Core.Status.Open
+  67:17 TOut -> a.cs:67:41 TypeParam TOut
+  67:22 Mapper -> a.cs:67:22 Delegate Shop.Core.Mapper<TIn, TOut>
+  67:32 TIn -> a.cs:67:32 TypeParam TIn
+  67:41 TOut -> a.cs:67:41 TypeParam TOut
+  67:47 TIn -> a.cs:67:32 TypeParam TIn
+  67:51 value -> a.cs:67:51 Param value
+  68:21 Ext -> a.cs:68:21 Class Shop.Core.Ext
+  70:19 IEnumerable -> <library>\IEnumerable`1.cs Interface System.Collections.Generic.IEnumerable<T>
+  70:31 T -> a.cs:70:43 TypeParam T
+  70:34 WhereNot -> a.cs:70:34 Method Shop.Core.Ext.WhereNot<T>(this IEnumerable<T> src, Func<T, bool> pred)
+  70:43 T -> a.cs:70:43 TypeParam T
+  70:51 IEnumerable -> <library>\IEnumerable`1.cs Interface System.Collections.Generic.IEnumerable<T>
+  70:63 T -> a.cs:70:43 TypeParam T
+  70:66 src -> a.cs:70:66 Param src
+  70:71 Func -> <library>\Func`2.cs Delegate System.Func<T, TResult>
+  70:76 T -> a.cs:70:43 TypeParam T
+  70:85 pred -> a.cs:70:85 Param pred
+  70:94 src -> a.cs:70:66 Param src
+  70:98 Where -> <library>\Enumerable.cs Method System.Linq.Enumerable.Where<TSource>(this IEnumerable<TSource> source, Func<TSource, bool> predicate)
+  70:104 x -> a.cs:70:104 Param x
+  70:110 pred -> a.cs:70:85 Param pred
+  70:115 x -> a.cs:70:104 Param x
+  71:30 Sum -> a.cs:71:30 Method Shop.Core.Ext.Sum(int* p, int n)
+  71:39 p -> a.cs:71:39 Param p
+  71:46 n -> a.cs:71:46 Param n
+  71:55 s -> a.cs:71:55 Local s
+  71:71 i -> a.cs:71:71 Local i
+  71:78 i -> a.cs:71:71 Local i
+  71:82 n -> a.cs:71:46 Param n
+  71:85 i -> a.cs:71:71 Local i
+  71:90 s -> a.cs:71:55 Local s
+  71:95 p -> a.cs:71:39 Param p
+  71:97 i -> a.cs:71:71 Local i
+  71:108 s -> a.cs:71:55 Local s
+## C#: records, init, elements of tuples
+  20:A -> public int Rec.A { get; init; }
+  20:A#2 -> public int Mut.A { get; set; }
+  20:A#3 -> public int Fix.A { get; init; }
+  20:Once -> public int Props.Once { get; init; }
+  20:Often -> public int Props.Often { get; set; }
+  20:Body -> public int Props.Body { get; init; }
+  21:Item1 -> (tuple element) int Item1
+  23:Item3 -> (tuple element) string name
+  21:Item1 -> 1 in a list: n += Pair().[Item1]; | t.cs:21
+  ok files=2
+  ok refs=69 answered=66
+  1:7 System ->
+  2:7 System.Collections.Generic ->
+  4:11 Demo -> t.cs:4:11 Namespace Demo
+  6:15 Rec -> t.cs:6:15 Class Demo.Rec
+  6:23 A -> t.cs:6:23 Param A
+  6:33 B -> t.cs:6:33 Param B
+  7:22 Mut -> t.cs:7:22 Struct Demo.Mut
+  7:30 A -> t.cs:7:30 Param A
+  8:31 Fix -> t.cs:8:31 Struct Demo.Fix
+  8:39 A -> t.cs:8:39 Param A
+  10:14 Props -> t.cs:10:14 Class Demo.Props
+  11:14 Once -> t.cs:11:14 Property Demo.Props.Once
+  12:14 Often -> t.cs:12:14 Property Demo.Props.Often
+  13:14 Body -> t.cs:13:14 Property Demo.Props.Body
+  16:21 Tuples -> t.cs:16:21 Class Demo.Tuples
+  17:24 Pair -> t.cs:17:24 Method Demo.Tuples.Pair()
+  19:21 Use -> t.cs:19:21 Method Demo.Tuples.Use(Rec r, Mut m, Fix f, Props p, List<(string, int)> list, ValueTuple<int, string> v)
+  19:25 Rec -> t.cs:6:15 Class Demo.Rec
+  19:29 r -> t.cs:19:29 Param r
+  19:32 Mut -> t.cs:7:22 Struct Demo.Mut
+  19:36 m -> t.cs:19:36 Param m
+  19:39 Fix -> t.cs:8:31 Struct Demo.Fix
+  19:43 f -> t.cs:19:43 Param f
+  19:46 Props -> t.cs:10:14 Class Demo.Props
+  19:52 p -> t.cs:19:52 Param p
+  19:55 List -> <library>\List`1.cs Class System.Collections.Generic.List<T>
+  19:75 list -> t.cs:19:75 Param list
+  19:81 ValueTuple ->
+  19:105 v -> t.cs:19:105 Param v
+  20:9 n -> t.cs:20:9 Local n
+  20:13 r -> t.cs:19:29 Param r
+  20:15 A -> t.cs:6:23 Property Demo.Rec.A
+  20:19 m -> t.cs:19:36 Param m
+  20:21 A -> t.cs:7:30 Property Demo.Mut.A
+  20:25 f -> t.cs:19:43 Param f
+  20:27 A -> t.cs:8:39 Property Demo.Fix.A
+  20:31 p -> t.cs:19:52 Param p
+  20:33 Once -> t.cs:11:14 Property Demo.Props.Once
+  20:40 p -> t.cs:19:52 Param p
+  20:42 Often -> t.cs:12:14 Property Demo.Props.Often
+  20:50 p -> t.cs:19:52 Param p
+  20:52 Body -> t.cs:13:14 Property Demo.Props.Body
+  21:5 n -> t.cs:20:9 Local n
+  21:10 Pair -> t.cs:17:24 Method Demo.Tuples.Pair()
+  21:17 Item1 -> t.cs:17:11 Field Item1
+  22:9 made -> t.cs:22:9 Local made
+  22:17 n -> t.cs:20:9 Local n
+  22:23 name -> t.cs:22:23 Field name
+  23:5 n -> t.cs:20:9 Local n
+  23:10 made -> t.cs:22:9 Local made
+  23:15 Item2 -> t.cs:22:20 Field Item2
+  23:23 made -> t.cs:22:9 Local made
+  23:28 Item3 -> t.cs:22:23 Field name
+  23:34 Length -> <library>\String.cs Property string.Length
+  24:18 e -> t.cs:24:18 Local e
+  24:23 list -> t.cs:19:75 Param list
+  24:29 n -> t.cs:20:9 Local n
+  24:34 e -> t.cs:24:18 Local e
+  24:36 Item2 -> t.cs:19:69 Field Item2
+  25:9 list -> t.cs:19:75 Param list
+  25:20 Item2 -> t.cs:19:69 Field Item2
+  25:35 n -> t.cs:20:9 Local n
+  26:9 deep -> t.cs:26:9 Local deep
+  27:12 n -> t.cs:20:9 Local n
+  27:16 deep -> t.cs:26:9 Local deep
+  27:21 Item2 -> t.cs:26:20 Field Item2
+  27:27 Item1 -> t.cs:26:21 Field Item1
+  27:35 v -> t.cs:19:105 Param v
+  27:37 Item1 -> <library>\ValueTuple`2.cs Field System.ValueTuple<T1, T2>.Item1
+## C++: parsing and index
+  cpp\a.cpp: ok bytes=1026
+    stub:   decls=28 types=32 imports=3 idents=33 exprs=0 refs=0 errors=0
+    bodies: decls=35 types=41 imports=3 idents=33 exprs=63 refs=93 errors=0
+  cpp\a.h: ok bytes=34
+    stub:   decls=1 types=0 imports=0 idents=2 exprs=0 refs=0 errors=0
+    bodies: decls=1 types=0 imports=0 idents=2 exprs=0 refs=1 errors=0
+  cpp\lib.cpp: ok bytes=385
+    stub:   decls=10 types=12 imports=4 idents=14 exprs=0 refs=0 errors=0
+    bodies: decls=13 types=14 imports=4 idents=14 exprs=35 refs=35 errors=0
+  files=3 decls=27
+## C++: go to definition
+  3:a.h -> a.h:1:1 | #pragma once
+  10:Make -> a.cpp:13:16 | Item Item::Make(int id) {
+  13:Make -> a.cpp:10:19 | static Item Make(int id);
+  15:id -> a.cpp:7:9 | int id = 0;
+  21:items_ -> a.cpp:29:27 | std::vector<Item> items_;
+  35:Make -> a.cpp:13:16 | Item Item::Make(int id) {
+  36:Find -> a.cpp:22:19 | const Item* Find(int id) const {
+  37:Total -> a.cpp:9:12 | int Total() const { return id * 2; }
+  38:MAX_ITEMS -> a.h:2:18 | #define MAX_ITEMS 16
+  52:Twice -> a.cpp:50:8 | T Twice(T v) { return v + v; }
+  52:Area -> a.cpp:43:22 | virtual double Area() const = 0;
+## C++: go to definition in the library
+  1:string -> <library>\string | // string standard header
+  8:string -> <library>\xstring | _EXPORT_STD using string  = basic_string<char, char_traits<char>, allocator<char>>;
+  21:push_back -> <library>\vector | _CONSTEXPR20 void push_back(const _Ty& _Val) { // insert element at end, provide strong guarantee
+  29:vector -> <library>\vector | class vector { // varying size array of values
+  54:size -> <library>\xstring | _NODISCARD _CONSTEXPR20 size_type size() const noexcept {
+## C++: references, implementations, types
+  7:id -> 4 in a list: int [id] = 0; | a.cpp:7 D ; int Total() const { return [id] * 2; } | a.cpp:9 ; it.[id] = id; | a.cpp:15 W ; if (it.[id] == id) return &it; | a.cpp:24
+  43:Area -> 3 in a list: virtual double [Area]() const = 0; | a.cpp:43 D ; double [Area]() const override { return 3.14 * r * r; } | a.cpp:47 D ; auto d = Twice(s.[Area]()); | a.cpp:52
+  43:Area -> a.cpp:47:14 | double Area() const override { return 3.14 * r * r; }
+  41:Shape -> a.cpp:45:14 | struct Circle : Shape {
+  36:found -> a.cpp:6:12 | struct Item {
+## C++: hover
+  37:Total -> int app::Item::Total() const
+  38:MAX_ITEMS -> #define MAX_ITEMS 16
+  52:d -> (local) double d
+  54:size -> size_type std::basic_string::size() const noexcept
+## C++: completion
+  found-> -> id name Total Make
+  found->name. -> assign append insert replace npos append_range assign_range insert_range erase clear replace_with_range begin
+  repo. -> Add Find
+  app:: -> Item Repo
+## C++: every name
+  ok files=3
+  ok refs=93 answered=93
+  1:10 <string> -> <library>\string Namespace string
+  2:10 <vector> -> <library>\vector Namespace vector
+  3:10 "a.h" -> a.h:1:1 Namespace a.h
+  5:11 app -> a.cpp:5:11 Namespace app
+  6:8 Item -> a.cpp:6:8 Struct app::Item
+  7:7 id -> a.cpp:7:7 Field app::Item::id
+  8:3 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  8:8 string -> <library>\xstring TypeAlias std::string
+  8:15 name -> a.cpp:8:15 Field app::Item::name
+  9:7 Total -> a.cpp:9:7 Method app::Item::Total() const
+  9:30 id -> a.cpp:7:7 Field app::Item::id
+  10:10 Item -> a.cpp:6:8 Struct app::Item
+  10:15 Make -> a.cpp:13:12 Method app::Item::Make(int id)
+  10:24 id -> a.cpp:10:24 Param id
+  13:1 Item -> a.cpp:6:8 Struct app::Item
+  13:6 Item -> a.cpp:6:8 Struct app::Item
+  13:12 Make -> a.cpp:10:15 Method app::Item::Make(int id)
+  13:21 id -> a.cpp:13:21 Param id
+  14:3 Item -> a.cpp:6:8 Struct app::Item
+  14:8 it -> a.cpp:14:8 Local it
+  15:3 it -> a.cpp:14:8 Local it
+  15:6 id -> a.cpp:7:7 Field app::Item::id
+  15:11 id -> a.cpp:13:21 Param id
+  16:10 it -> a.cpp:14:8 Local it
+  19:7 Repo -> a.cpp:19:7 Class app::Repo
+  21:8 Add -> a.cpp:21:8 Method app::Repo::Add(const Item& it)
+  21:18 Item -> a.cpp:6:8 Struct app::Item
+  21:24 it -> a.cpp:21:24 Param it
+  21:30 items_ -> a.cpp:29:21 Field app::Repo::items_
+  21:37 push_back -> <library>\vector Method std::vector::push_back(const _Ty& _Val)
+  21:47 it -> a.cpp:21:24 Param it
+  22:9 Item -> a.cpp:6:8 Struct app::Item
+  22:15 Find -> a.cpp:22:15 Method app::Repo::Find(int id) const
+  22:24 id -> a.cpp:22:24 Param id
+  23:16 it -> a.cpp:23:16 Local it
+  23:21 items_ -> a.cpp:29:21 Field app::Repo::items_
+  24:11 it -> a.cpp:23:16 Local it
+  24:14 id -> a.cpp:7:7 Field app::Item::id
+  24:20 id -> a.cpp:22:24 Param id
+  24:32 it -> a.cpp:23:16 Local it
+  29:3 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  29:8 vector -> <library>\vector Class std::vector
+  29:15 Item -> a.cpp:6:8 Struct app::Item
+  29:21 items_ -> a.cpp:29:21 Field app::Repo::items_
+  33:5 main -> a.cpp:33:5 Function main()
+  34:3 app -> a.cpp:5:11 Namespace app
+  34:8 Repo -> a.cpp:19:7 Class app::Repo
+  34:13 repo -> a.cpp:34:13 Local repo
+  35:3 repo -> a.cpp:34:13 Local repo
+  35:8 Add -> a.cpp:21:8 Method app::Repo::Add(const Item& it)
+  35:12 app -> a.cpp:5:11 Namespace app
+  35:17 Item -> a.cpp:6:8 Struct app::Item
+  35:23 Make -> a.cpp:13:12 Method app::Item::Make(int id)
+  36:9 app -> a.cpp:5:11 Namespace app
+  36:14 Item -> a.cpp:6:8 Struct app::Item
+  36:20 found -> a.cpp:36:20 Local found
+  36:28 repo -> a.cpp:34:13 Local repo
+  36:33 Find -> a.cpp:22:15 Method app::Repo::Find(int id) const
+  37:7 n -> a.cpp:37:7 Local n
+  37:11 found -> a.cpp:36:20 Local found
+  37:19 found -> a.cpp:36:20 Local found
+  37:26 Total -> a.cpp:9:7 Method app::Item::Total() const
+  38:10 n -> a.cpp:37:7 Local n
+  38:14 MAX_ITEMS -> a.h:2:9 Macro MAX_ITEMS
+  41:8 Shape -> a.cpp:41:8 Struct Shape
+  42:11 ~Shape -> a.cpp:42:11 Destructor Shape::~Shape()
+  43:18 Area -> a.cpp:43:18 Method Shape::Area() const
+  45:8 Circle -> a.cpp:45:8 Struct Circle
+  45:17 Shape -> a.cpp:41:8 Struct Shape
+  46:10 r -> a.cpp:46:10 Field Circle::r
+  47:10 Area -> a.cpp:47:10 Method Circle::Area() const
+  47:48 r -> a.cpp:46:10 Field Circle::r
+  47:52 r -> a.cpp:46:10 Field Circle::r
+  49:17 T -> a.cpp:49:17 TypeParam T
+  50:1 T -> a.cpp:49:17 TypeParam T
+  50:3 Twice -> a.cpp:50:3 Function Twice(T v)
+  50:9 T -> a.cpp:49:17 TypeParam T
+  50:11 v -> a.cpp:50:11 Param v
+  50:23 v -> a.cpp:50:11 Param v
+  50:27 v -> a.cpp:50:11 Param v
+  51:8 Use -> a.cpp:51:8 Function Use(const Shape& s)
+  51:18 Shape -> a.cpp:41:8 Struct Shape
+  51:25 s -> a.cpp:51:25 Param s
+  52:8 d -> a.cpp:52:8 Local d
+  52:12 Twice -> a.cpp:50:3 Function Twice(T v)
+  52:18 s -> a.cpp:51:25 Param s
+  52:20 Area -> a.cpp:43:18 Method Shape::Area() const
+  53:3 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  53:8 string -> <library>\xstring TypeAlias std::string
+  53:15 text -> a.cpp:53:15 Local text
+  54:10 d -> a.cpp:52:8 Local d
+  54:14 text -> a.cpp:53:15 Local text
+  54:19 size -> <library>\xstring Method std::basic_string::size() const
+## C++: namespaces of the library, overloads in several headers
+  4:std -> 3 in a list: std | <library>\stddef.h ; std | <library>\crtdbg.h ; std | <library>\vcruntime_new.h |
+  4:string_literals -> <library>\xstring | inline namespace string_literals {
+  6:max -> <library>\utility | (max) (const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND)
+  8:max -> <library>\xutility | _NODISCARD constexpr _Ty(max)(initializer_list<_Ty> _Ilist) {
+  10:max -> 3 in a list: std::max(initializer_list<_Ty> _Ilist) | <library>\xutility ; std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND, _Pr _Pred) | <library>\utility ; std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND) | <library>\utility |
+  4:string_literals -> namespace std::string_literals
+  6:max -> template <class _Ty> _NODISCARD _Post_equal_to_(_Left < _Right ? _Right : _Left) constexpr const _Ty& ( std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND) noexcept(noexcept(_Left < _Right))
+  ok files=3
+  ok refs=35 answered=35
+  1:10 <algorithm> -> <library>\algorithm Namespace algorithm
+  2:10 <memory> -> <library>\memory Namespace memory
+  3:10 <string> -> <library>\string Namespace string
+  4:17 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  4:22 string_literals -> <library>\xstring Namespace std::string_literals
+  5:5 Two -> lib.cpp:5:5 Function Two(int a, int b)
+  5:13 a -> lib.cpp:5:13 Param a
+  5:20 b -> lib.cpp:5:20 Param b
+  5:32 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  5:37 max -> <library>\utility Function std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND)
+  5:41 a -> lib.cpp:5:13 Param a
+  5:44 b -> lib.cpp:5:20 Param b
+  6:5 Lit -> lib.cpp:6:5 Function Lit()
+  6:20 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  6:25 max -> <library>\utility Function std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND)
+  7:5 Pred -> lib.cpp:7:5 Function Pred()
+  7:21 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  7:26 min -> <library>\utility Function std::min(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND, _Pr _Pred)
+  7:43 x -> lib.cpp:7:43 Param x
+  7:50 y -> lib.cpp:7:50 Param y
+  7:62 x -> lib.cpp:7:43 Param x
+  7:66 y -> lib.cpp:7:50 Param y
+  8:5 List -> lib.cpp:8:5 Function List()
+  8:21 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  8:26 max -> <library>\xutility Function std::max(initializer_list<_Ty> _Ilist)
+  9:5 Mixed -> lib.cpp:9:5 Function Mixed(int a, long b)
+  9:15 a -> lib.cpp:9:15 Param a
+  9:23 b -> lib.cpp:9:23 Param b
+  9:35 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  9:40 max -> <library>\utility Function std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND)
+  9:44 a -> lib.cpp:9:15 Param a
+  9:47 b -> lib.cpp:9:23 Param b
+  10:5 Open -> lib.cpp:10:5 Function Open()
+  10:21 std -> <library>\stddef.h Namespace std | <library>\crtdbg.h Namespace std | <library>\vcruntime_new.h Namespace std
+  10:26 max -> <library>\xutility Function std::max(initializer_list<_Ty> _Ilist) | <library>\utility Function std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND, _Pr _Pred) | <library>\utility Function std::max(const _Ty& _Left _MSVC_LIFETIMEBOUND, const _Ty& _Right _MSVC_LIFETIMEBOUND)
+## ends
+  ended: 0

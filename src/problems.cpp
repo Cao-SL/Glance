@@ -5,6 +5,7 @@
 #include <unordered_set>
 
 #include "terminal.h"  // ResolveOutputPath
+#include "textio.h"
 
 namespace problems {
 
@@ -645,6 +646,7 @@ struct Parser::Impl {
     size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0 && data.size() < (8 << 20)) data.append(buf, n);
     fclose(f);
+    LoneCrToLf(data);  // (Python and the editor end a line at a lone \r too)
     string needle = "def " + Narrow(name) + "(";
     size_t at = data.find(needle);
     while (at != string::npos && at > 0 && data[at - 1] != ' ' && data[at - 1] != '\t' && data[at - 1] != '\n')

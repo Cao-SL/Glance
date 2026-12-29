@@ -210,6 +210,8 @@ Val Binder::BindMember(const View* v, ExprId e) {
     const bool second = name == "1";
     const bool ok = (a.kind == ExprKind::Index && a.op != Op::Range) || a.kind == ExprKind::Cast || (a.kind == ExprKind::Unary && u.Str(a.name) == "<-");
     const Ty* t = TypeOf(v, x.a);
+    if (a.kind == ExprKind::Call)  // r, err := C.f()
+      if (const Val f = Bind(v, a.a); f.k == VK::Value && f.sym && f.sym.v->src->c) return Value(second ? ValOf(universeAt_["error"]).t : t->k == TK::Tuple ? CName(v, "void").t : t);
     if (t->k == TK::Tuple) {
       const size_t i = (size_t)atoi(string(name).c_str());
       return Value(i < t->args.size() ? t->args[i] : unknown_);
@@ -220,7 +222,7 @@ Val Binder::BindMember(const View* v, ExprId e) {
   const Val a = Bind(v, x.a);
   if (a.k == VK::Package) {
     const sv module = u.Str(u.imports[a.import].module);
-    if (module == "C") return {};
+    if (module == "C") return CName(v, name);
     std::vector<Sym> found;
     if (Pkg* p = Imported(v, a.import)) InPackage(*p, name, nullptr, found);
     if (module == "unsafe") {
@@ -554,6 +556,10 @@ const Ty* Binder::Infer(const Ty* fn, const std::vector<const Ty*>& explicitly, 
 bool Binder::ConstOf(Sym s, int64_t& out, int depth) {
   auto [it, fresh] = consts_.try_emplace(s);
   if (!fresh) return it->second ? (out = *it->second, true) : false;
+  if (const auto& c = s.v->src->c) {
+    if (s.d == 1) it->second = c->value;
+    return it->second ? (out = *it->second, true) : false;
+  }
   const Sym f = InFull(s);
   if (!f || !IsConst(f.D()) || !f.D().init) return false;
   if (!ConstInt(f.v, f.D().init, out, f.D().paramIndex, depth + 1)) return false;

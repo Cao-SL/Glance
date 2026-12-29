@@ -32,6 +32,7 @@ class ActivityBar : public Pane {
   int selected = 0;
   bool sidebarVisible = true;
   int scmBadge = 0, reviewBadge = 0;
+  bool references = false;     // something was looked up: the item of SideView::References is shown (refsview.h)
   bool folderCompare = false;  // a folder comparison exists: its item (SideView::FolderCompare) is shown (foldercmp.h)
   std::function<void(int)> onSelect;
   std::function<void(float x, float y)> onMenu;  // DIPs, screen-relative handled by owner
@@ -49,7 +50,7 @@ class ActivityBar : public Pane {
  private:
   int hover_ = -1;
   int HitItem(float x, float y);
-  int Count() const;
+  std::vector<int> Items() const;  // the items shown, from the top
 };
 
 struct StatusItem {

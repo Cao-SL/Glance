@@ -1466,6 +1466,18 @@ void ExplorerView::Rename(Node* n) {
   RenameTo(n, name);
 }
 
+bool ExplorerView::RenameFile(const wstring& path, const wstring& name) {
+  if (Node* n = Find(path, false)) return RenameTo(n, name);
+  // (its folder was never opened in the tree)
+  const wstring target = PathJoin(PathParent(path), name);
+  if (!MoveFileExW(path.c_str(), target.c_str(), 0)) {
+    g_wb->Notify(L"重命名失败: " + LastErrorText(), 2);
+    return false;
+  }
+  RetargetDocs(path, target);
+  return true;
+}
+
 bool ExplorerView::RenameTo(Node* n, wstring name) {
   name = Trim(name);
   if (name.empty() || name == n->name) return false;

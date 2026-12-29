@@ -171,7 +171,9 @@ class Ctx {
   void In(uint32_t f, bool body, DeclId scope, Atom a, uint32_t pos, bool localsOnly, std::vector<Ent>& out, std::vector<uint32_t>* imports);
   void Follow(uint32_t f, bool body, uint32_t import, std::vector<Ent>& out, int depth = 0);
   void Export(uint32_t mod, std::string_view name, std::vector<Ent>& out, int depth = 0);
-  void Exports(uint32_t mod, std::vector<std::pair<string, Ent>>& out, bool star, int depth = 0);
+  // offer: for a list to choose from: without what a module only imports for itself.
+  void Exports(uint32_t mod, std::vector<std::pair<string, Ent>>& out, bool star, int depth = 0, bool offer = false);
+  bool Private(uint32_t f, uint32_t import, const std::vector<Ent>& to);  // it is only there for the module itself
   void Names(uint32_t f, uint32_t pos, std::vector<std::pair<string, Ent>>& out);  // every visible one
   void Source(const Ent& e, std::vector<Ent>& out);  // the same thing in the .py when `e` is in a stub, else e
   void Tidy(std::vector<Ent>& v);  // without duplicates, and without what only stands in for a missing import

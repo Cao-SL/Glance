@@ -110,6 +110,7 @@ struct Par {
 
 struct Call {
   std::vector<Sig> sigs;  // the ones that fit; one: it is certain
+  std::vector<Sig> open;  // none takes that many arguments: the ones that take more, or all; `sigs` is a guess among them then
   bool done = false;
 };
 

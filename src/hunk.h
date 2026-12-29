@@ -40,6 +40,7 @@ struct Request {
   Op op = Op::Stage;
   wstring path;  // the file (absolute)
   wstring top;   // its repository root
+  wstring from;  // the file was renamed: its old path (absolute), which the old (left) side is stored under; else ""
   // The texts the diff was computed from (UTF-8, as the comparison shows them): Stage / Discard: index -> working
   // file; Unstage: HEAD -> index.
   string left, right;

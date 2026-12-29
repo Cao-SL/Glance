@@ -15,17 +15,20 @@ class ScmView;
 class ReviewView;
 class OutlineView;
 class FolderCompareView;
+class RefsView;
 class TerminalPanel;
 class FsWatcher;
 
-// FolderCompare: an activity bar item only while a folder comparison exists (foldercmp.h)
-enum class SideView { Explorer = 0, Search = 1, Scm = 2, Review = 3, Outline = 4, FolderCompare = 5 };
+// FolderCompare: an activity bar item only while a folder comparison exists (foldercmp.h); References: only once
+// something was looked up (refsview.h). Neither is restored at the next start.
+enum class SideView { Explorer = 0, Search = 1, Scm = 2, Review = 3, Outline = 4, FolderCompare = 5, References = 6 };
 
 class Workbench {
  public:
   HWND hwnd = nullptr;
   float dpi = 96;
   wstring root;  // workspace folder, "" when none
+  bool GitKnown() const { return gitKnown_ || root.empty(); }  // the repositories of the folder have been read
 
   Workbench();
   ~Workbench();
@@ -79,6 +82,7 @@ class Workbench {
   bool BackgroundWorkBlocks(const wchar_t* what);  // a file operation / replace is running: says so, true
   void RefreshBufferCompares();  // comparisons against an unsaved buffer follow its edits (timer)
   void WatchBufferCompares();    // starts that timer (a comparison with a diffSource was opened)
+  void NameGitDiff(Doc* d, const wstring& path, bool staged);  // title and labels, with both names of a renamed file
   bool GitSides(const wstring& path, bool staged, string& left, string& right);
   // The same reading, worked out here (the repository's state) and done by the returned function on any thread (a
   // repository on a network path); null when the change cannot be shown side by side (merge conflict, no repository)
@@ -130,6 +134,10 @@ class Workbench {
   void GoToLocs(const std::vector<lang::service::Loc>& locs, const wstring& word, const DocPtr& cur,
                 const wchar_t* what = L"的定义");
   void FindReferences();
+  // The places that refer to `word` in the references view (none: every whole-word occurrence, in the search view).
+  // `from`: the document they were asked for in.
+  void ShowReferences(const wstring& word, std::vector<lang::service::Loc> refs, bool more, const DocPtr& from);
+  void ForgetReferences();
   void PushNav();      // remember the current position (before a jump)
   void NavGo(int dir); // -1 back, +1 forward
 
@@ -171,6 +179,7 @@ class Workbench {
   ReviewView* reviewView = nullptr;
   OutlineView* outline = nullptr;
   FolderCompareView* folderCmp = nullptr;
+  RefsView* refs = nullptr;
   TerminalPanel* terminal = nullptr;
   StatusBar* status = nullptr;
   ActivityBar* activity = nullptr;
@@ -217,6 +226,7 @@ class Workbench {
   void BackupWrite();
   int activeGroup_ = 0;
   SideView side_ = SideView::Explorer;
+  bool closing_ = false;  // the window is being destroyed: nothing new is begun
   bool sidebarOn_ = true, panelOn_ = false, panelMax_ = false;
   std::unique_ptr<Sash> sideSash_, panelSash_, groupSash_;
   float groupSplit_ = 0.5f;
@@ -254,6 +264,7 @@ class Workbench {
     std::weak_ptr<Doc> doc;
     wstring path;
     int line = 0, col = 0;
+    int side = -1;  // a comparison: the version the line is of (0 old, 1 new)
   };
   std::vector<NavPos> navBack_, navFwd_;
   bool CurrentNav(NavPos& p) const;

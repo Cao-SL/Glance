@@ -1,0 +1,11 @@
+classDiagram
+  class Shape {
+    <<interface>>
+    +area() double
+  }
+  class Circle {
+    -double r
+    +area() double
+  }
+  Shape <|.. Circle
+  Circle "1" --> "*" Point : uses

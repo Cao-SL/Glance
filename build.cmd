@@ -26,6 +26,20 @@ call "%VCVARS%" >nul || exit /b 1
 :build
 set BUILD_DIR=%~dp0build\%CONFIG%
 if not "%2"=="" set BUILD_DIR=%~dp0build\%2
-cmake -S "%~dp0." -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% >nul || exit /b 1
-cmake --build "%BUILD_DIR%" || exit /b 1
+rem cl prints its "including file" notes in the console code page; ninja records headers only when the notes look as they
+rem did at configure time. Always UTF-8 therefore, and a folder configured before this (no marker) starts over: with lost
+rem records a changed header does not rebuild its users (0.7.0 was linked from stale objects that way).
+for /f "tokens=2 delims=:" %%c in ('chcp') do set "OLDCP=%%c"
+chcp 65001 >nul
+set FRESH=
+if exist "%BUILD_DIR%\CMakeCache.txt" if not exist "%BUILD_DIR%\utf8-deps" set FRESH=--fresh
+cmake %FRESH% -S "%~dp0." -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% >nul || goto :failed
+echo.> "%BUILD_DIR%\utf8-deps"
+cmake --build "%BUILD_DIR%" || goto :failed
+if defined OLDCP chcp %OLDCP% >nul
 echo Built: %BUILD_DIR%\glance.exe
+exit /b 0
+
+:failed
+if defined OLDCP chcp %OLDCP% >nul
+exit /b 1

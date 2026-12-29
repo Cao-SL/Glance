@@ -897,7 +897,8 @@ void Binder::FindMembers(TyP t, sv name, DeclId from, int flags, Found& out) {
         bool named = i < t->names.size() && t->names[i] == name;
         if (!named && !(name.size() > 4 && name.starts_with("Item") && name.substr(4) == std::to_string(i + 1))) continue;
         out.placeType = t->args[i];
-        if (i < t->places.size() && t->places[i].len && t->src) out.places.push_back({t->src, t->places[i], t->names[i], t->args[i]});
+        if (i < t->places.size() && t->places[i].len && t->src)
+          out.places.push_back({t->src, t->places[i], i < t->names.size() && !t->names[i].empty() ? t->names[i] : Keep(string(name)), t->args[i]});
         return;
       }
       auto& vt = FindTypes(cur_->view, "System", "ValueTuple", (int)t->args.size());

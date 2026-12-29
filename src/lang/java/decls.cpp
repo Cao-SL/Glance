@@ -161,6 +161,7 @@ void Parser::ParseImport() {
   if (Is(T_Semi)) Next();
   else Error();
   m.span = Between(start, PrevEnd());
+  if (u_.atoms[toks_[a].aux] == "lombok") lombok_ = true;
   if (bodies_) {
     const uint32_t id = (uint32_t)u_.imports.size();
     if (!m.moduleSpan.empty()) u_.refs.push_back({m.moduleSpan, RefKind::Import, id});
@@ -228,6 +229,7 @@ void Parser::ParseModule(uint32_t start, Span doc) {
 // ---------------------------------------------------------------- modifiers and annotations
 void Parser::ParseAnnotation() {  // at '@'
   if (T(1).kw == K_Override && T(2).kind != T_Dot && parent_ != kNone) overrides_ = true;
+  if (!annDepth_ && T(1).kind == T_Ident) NoteAnnotation();
   Within(
       [&] {
         i_ += 2;
@@ -237,6 +239,7 @@ void Parser::ParseAnnotation() {  // at '@'
       },
       [&] {
         const ExprId e = New(ExprKind::Attribute, Cur().pos);
+        annDepth_++;
         Next();
         // (the name only: a '<' cannot follow)
         TypeId t = 0;
@@ -281,6 +284,7 @@ void Parser::ParseAnnotation() {  // at '@'
           E(e).args = l;
         }
         last_ = End(e);
+        annDepth_--;
       });
 }
 
@@ -325,6 +329,7 @@ bool Parser::IsModifier(uint32_t i) const {
 
 Parser::Mods Parser::ParseModifiers() {
   Mods m;
+  m.anns = (uint32_t)anns_.size();
   overrides_ = false;
   for (;;) {
     if (Is(T_At)) {
@@ -347,6 +352,7 @@ Parser::Mods Parser::ParseModifiers() {
     Next();
   }
   if (overrides_) m.flags |= F_Override;
+  m.annCount = (uint32_t)anns_.size() - m.anns;
   return m;
 }
 
@@ -431,6 +437,7 @@ void Parser::ParseTypeDecl(uint8_t kw, uint32_t start, Span doc, Mods m, const T
     NoteLocal(d);
   }
   if (!in && !(flags & F_Local)) lastType_ = d;
+  Note(d, m);
   TypeCtx c{d, D(d).name, kind, kw == K_record};
   Next();
   parent_ = d;
@@ -533,6 +540,14 @@ void Parser::ParseRecordHeader(TypeCtx& c) {  // at '('
   for (DeclKind k : {DeclKind::Field, DeclKind::Method})
     for (DeclId p = first; p < last; p++) {
       if (D(p).kind != DeclKind::Param || D(p).parent != ctor || !D(p).name) continue;
+      if (lombok_ && k == DeclKind::Field)
+        for (size_t i = noted_.size(); i--;)
+          if (noted_[i].decl == p) {
+            LomNoted n = noted_[i];
+            n.decl = (DeclId)u_.decls.size();
+            noted_.push_back(n);
+            break;
+          }
       const DeclId d = NewDecl(k, F_Implicit | (k == DeclKind::Field ? F_Private | F_Readonly : F_Getter), kNone, D(p).span.pos);
       Decl &x = D(d), &from = D(p);
       x.name = from.name, x.nameSpan = from.nameSpan, x.span = from.span, x.type = from.type;
@@ -627,7 +642,7 @@ void Parser::ParseMember(TypeCtx& c, bool file) {
     } else if (Is(T_Ident) && fn == kNone) {
       if (iface) flags |= F_Static | F_Readonly;
       if ((flags & (F_Static | F_Readonly)) == (F_Static | F_Readonly)) flags |= F_Const;
-      ParseFields(in, flags, type, start, doc);
+      ParseFields(in, flags, type, start, doc, m);
       parent_ = outer;
       return;
     } else {
@@ -642,13 +657,14 @@ void Parser::ParseMember(TypeCtx& c, bool file) {
     }
   }
   if (iface && D(fn).flags & F_Internal) D(fn).flags &= ~F_Internal;
+  if (m.annCount) Note(fn, m);
   const DeclId firstParam = (DeclId)u_.decls.size();
   if (Eat(T_LParen)) ParseParams();
   FunctionRest(fn, firstParam);
   parent_ = outer;
 }
 
-void Parser::ParseFields(const TypeCtx&, uint32_t flags, TypeId type, uint32_t start, Span doc) {
+void Parser::ParseFields(const TypeCtx&, uint32_t flags, TypeId type, uint32_t start, Span doc, const Mods& m) {
   for (;;) {
     if (!Is(T_Ident)) {
       Error();
@@ -659,6 +675,7 @@ void Parser::ParseFields(const TypeCtx&, uint32_t flags, TypeId type, uint32_t s
     Next();
     const TypeId t = Is(T_LBracket) ? ParseDims(type) : type;
     D(d).type = t;
+    Note(d, m, Is(T_Eq));
     if (Eat(T_Eq)) {
       Within([&] { SkipInit(true); },
              [&] {
@@ -684,6 +701,8 @@ void Parser::ParseParams(ExprId lambda) {
   while (!AtEnd() && !Is(T_RParen)) {
     const uint32_t at = i_, start = Cur().pos;
     uint32_t flags = F_Local;
+    Mods m;
+    m.anns = (uint32_t)anns_.size();
     while (Is(T_At) || Reserved(Cur(), K_final)) {
       if (Is(T_At)) {
         if (T(1).kind != T_Ident) break;
@@ -693,6 +712,7 @@ void Parser::ParseParams(ExprId lambda) {
         Next();
       }
     }
+    m.annCount = (uint32_t)anns_.size() - m.anns;
     TypeId type = 0;
     const bool inferred = lambda && (IsKw(K_var) || T(1).kind == T_Comma || T(1).kind == T_RParen);
     if (inferred) {
@@ -712,6 +732,7 @@ void Parser::ParseParams(ExprId lambda) {
       if (Is(T_LBracket)) type = ParseDims(type);
       D(d).type = type, D(d).paramIndex = n++;
       if (inferred) D(d).lambda = lambda;
+      if (m.annCount) Note(d, m);
       EndDecl(d);
     } else if (Reserved(Cur(), K_this)) {  // the receiver: f(Outer this)
       Next();

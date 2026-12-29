@@ -36,6 +36,25 @@ StatePtr RepoFor(const wstring& path) {
   return best;
 }
 
+wstring RenamedFrom(const State& s, const wstring& path, bool staged) {
+  for (auto& c : s.changes)
+    if (wchar_t l = staged ? c.x : c.y; (l == L'R' || l == L'C') && !c.orig.empty() && IEq(c.path, path)) return c.orig;
+  return {};
+}
+
+wstring RenameTitle(const wstring& from, const wstring& path) {
+  wstring a = PathName(from), b = PathName(path);
+  if (from.empty() || IEq(from, path)) return b;
+  if (a == b) {  // moved: from the first folder that differs
+    size_t n = 0;
+    for (size_t i = 0; i < std::min(from.size(), path.size()) && towlower(from[i]) == towlower(path[i]); i++)
+      if (from[i] == L'\\' || from[i] == L'/') n = i + 1;
+    a = from.substr(n), b = path.substr(n);
+    for (auto* s : {&a, &b}) std::replace(s->begin(), s->end(), L'\\', L'/');
+  }
+  return a + L" → " + b;
+}
+
 bool Select(const wstring& top) {
   if (IEq(top, s_current->top)) return false;
   for (auto& r : s_repos)
@@ -1589,7 +1608,7 @@ void ScmView::OpenCommitFile(const LogCommit& c, const LogFile& f) {
   };
   wstring args = L"show --diff-merges=first-parent --format= -M " + c.hash + L" -- " + QuoteArg(slash(f.path));
   if (!f.orig.empty()) args += L" " + QuoteArg(slash(f.orig));
-  wstring title = PathName(f.path) + L" @ " + c.abbrev;
+  wstring title = git::RenameTitle(f.orig, f.path) + L" @ " + c.abbrev;
   wstring tip = f.path + L" — " + c.abbrev + L" " + c.subject;
   wstring top = state_->top;
   auto unified = [top, args, title, tip, path = f.path, abbrev = c.abbrev] {

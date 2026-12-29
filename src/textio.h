@@ -28,6 +28,19 @@ bool DecodeText(const string& bytes, string& utf8);
 // Converts UTF-8 text to bytes in the given format (BOM added if needed).
 string FromUtf8(std::string_view s, const TextFormat& f);
 
+// The editor (Scintilla) ends a line at \r\n, at \n and at a \r that no \n follows. Code that looks for \n only sees the
+// same lines in a copy whose lone \r's are \n's; the length stays, so offsets hold for both.
+template <class V>
+size_t FindLoneCr(const V& s, size_t at = 0) {  // V: a string or string_view of either width; npos: none
+  for (; (at = s.find((typename V::value_type)'\r', at)) != V::npos; at++)
+    if (at + 1 == s.size() || s[at + 1] != '\n') break;
+  return at;
+}
+template <class S>
+void LoneCrToLf(S& s) {
+  for (size_t p = 0; (p = FindLoneCr(s, p)) != S::npos; p++) s[p] = '\n';
+}
+
 bool ReadAll(const wstring& path, string& out, uint64_t maxBytes = UINT64_MAX);
 uint64_t FileSize(const wstring& path);
 uint64_t FileTime(const wstring& path);  // last write time (FILETIME as uint64), 0 if missing

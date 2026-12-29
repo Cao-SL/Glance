@@ -711,10 +711,16 @@ T Check::Typed(ExprId e) {
         return MakeRef(t, n == "mut");
       }
       if (x.op == Op::Not || x.op == Op::Arith) {
-        if (t && t->k == TK::Ref) t = Shallow(t->a);
-        if (t && t->k == TK::Adt) {
-          const T o = Assoc(t, Known(x.op == Op::Not ? "core::ops::Not" : "core::ops::Neg"), "Output");
-          return o && o->k != TK::Proj ? o : nullptr;
+        const Item tr = Known(x.op == Op::Not ? "core::ops::Not" : "core::ops::Neg");
+        if (t && t->k == TK::Ref) {  // impl Neg for &T
+          const T of = Shallow(t->a);
+          if (of && of->k == TK::Adt)
+            if (const T o = Assoc(t, tr, "Output"); o && o->k != TK::Proj) return o;
+          t = of;
+        }
+        if (t && (t->k == TK::Adt || t->k == TK::Param)) {
+          const T o = Assoc(t, tr, "Output");
+          return o && (o->k != TK::Proj || t->k == TK::Param) ? o : nullptr;
         }
       }
       return t;

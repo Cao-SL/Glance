@@ -694,6 +694,11 @@ void Finish(Built& b, Mode m) {
 }
 
 std::shared_ptr<Built> Compute(Mode m, const Lang* lang, const string& text, std::shared_ptr<const sym::DocSymbols> syms) {
+  if (FindLoneCr(text) != text.npos) {  // (the lines are the editor's)
+    string lf = text;
+    LoneCrToLf(lf);
+    return Compute(m, lang, lf, std::move(syms));
+  }
   auto b = std::make_shared<Built>();
   switch (m) {
     case Mode::Code:

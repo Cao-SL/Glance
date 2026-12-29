@@ -27,6 +27,7 @@ void Add(Items& v, const Item& i) {
 class Asker {
  public:
   Asker(const Workspace& ws, FileId f, const std::atomic<bool>* cancel) : c(ws, f, cancel), ok(ws.FrontendOf(f) == RustFrontend() && c.Ready()) {}
+  Asker(const Workspace& ws, const Check::Call& call, const std::atomic<bool>* cancel) : c(ws, call.f, call.at, cancel), ok(c.Ready()) {}
   Check c;
   const bool ok;
   std::vector<TypeId> holder;  // of a Named type: the type it is an argument of
@@ -269,6 +270,152 @@ class Asker {
     return a;
   }
 
+  // ---- operators, ? and .await: they have no Ref
+  struct Oper {
+    ExprId e = 0;
+    Span at;
+  };
+  Oper OperAt(uint32_t pos) const {
+    const Unit& u = *c.B().u;
+    const sv text = *c.B().text;
+    Oper r;
+    if (pos > text.size()) return r;
+    auto is = [](char ch) { return strchr("+-*/%^&|=<>!?", ch) != nullptr && ch; };
+    const bool here = pos < text.size() && (is(text[pos]) || text[pos] == '['), before = pos && (is(text[pos - 1]) || text[pos - 1] == '[');
+    auto word = [&](uint32_t p) { return p < text.size() && (isalnum((unsigned char)text[p]) || text[p] == '_'); };
+    if (!here && !before && !word(pos) && !(pos && word(pos - 1))) return r;
+    auto take = [&](ExprId e, uint32_t p, uint32_t n) {
+      if (pos < p || pos > p + n || (r.e && (r.at.pos == pos || p != pos))) return;  // (between two: the one that starts here)
+      r.e = e, r.at = {p, n};
+    };
+    for (ExprId e = 1; e < u.exprs.size(); e++) {
+      const Expr& x = u.exprs[e];
+      if (!x.span.len || pos < x.span.pos || pos > x.span.end()) continue;
+      switch (x.kind) {
+        case ExprKind::Binary: case ExprKind::Assign: {
+          if (x.op == Op::Range || x.op == Op::None || !x.a || !x.b) break;
+          uint32_t p = u.exprs[x.a].span.end();
+          const uint32_t z = u.exprs[x.b].span.pos;
+          while (p < z) {  // (parentheses belong to no expression)
+            if (text[p] == '/' && p + 1 < z && text[p + 1] == '/') {
+              while (p < z && text[p] != '\n') p++;
+            } else if (text[p] == '/' && p + 1 < z && text[p + 1] == '*') {
+              const size_t q = text.find("*/", p + 2);
+              p = q == sv::npos ? z : (uint32_t)q + 2;
+            } else if (is(text[p])) {
+              break;
+            } else {
+              p++;
+            }
+          }
+          uint32_t n = 0;
+          static constexpr sv kOps[] = {"<<=", ">>=", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "+", "-", "*", "/", "%", "^", "&", "|", "<", ">"};
+          for (sv o : kOps)
+            if (!n && p < z && text.substr(p, o.size()) == o) n = (uint32_t)o.size();
+          if (n) take(e, p, n);
+          break;
+        }
+        case ExprKind::Unary:
+          if (x.op == kTry) take(e, x.span.end() - 1, 1);
+          else if (x.op == Op::Arith || x.op == Op::Not) take(e, x.span.pos, 1);
+          break;
+        case ExprKind::Element:
+          if (x.op == kDeref) take(e, x.span.pos, 1);
+          break;
+        case ExprKind::Await:
+          if (x.span.len > 5 && text.substr(x.span.end() - 5, 5) == "await") take(e, x.span.end() - 5, 5);
+          break;
+        case ExprKind::Index: {
+          uint32_t p = u.exprs[x.a].span.end();
+          while (p < x.span.end() && text[p] != '[') p++;
+          if (p < x.span.end()) take(e, p, 1);
+          break;
+        }
+        default: break;
+      }
+    }
+    return r;
+  }
+
+  Answer OfOper(const Oper& o, bool types) {
+    Answer a;
+    const Unit& u = *c.B().u;
+    const Expr x = u.exprs[o.e];
+    const sv op = sv(*c.B().text).substr(o.at.pos, o.at.len);
+    ScopeOf(o.at.pos);
+    if (types && x.kind != ExprKind::Assign) a.type = c.Closed(o.e);
+    T l = x.a ? c.Closed(x.a) : nullptr, r = x.b ? c.Closed(x.b) : nullptr;
+    auto both = [&] {  // &a == &b compares a and b
+      while (l && r && l->k == TK::Ref && r->k == TK::Ref) l = c.Shallow(l->a), r = c.Shallow(r->a);
+    };
+    auto number = [](T t) { return t && ((t->k == TK::Prim && t->n >= P_i8) || (t->k == TK::Var && t->lit)); };
+    auto plain = [&](T t) {
+      const T v = t && t->k == TK::Ref ? c.Shallow(t->a) : t;
+      return number(v) ? v : t;
+    };
+    struct Of {
+      sv op;
+      const char *trait, *method;
+      sv instead;
+    };
+    static constexpr Of kBinary[] = {{"+", "core::ops::Add", "add"}, {"-", "core::ops::Sub", "sub"}, {"*", "core::ops::Mul", "mul"}, {"/", "core::ops::Div", "div"}, {"%", "core::ops::Rem", "rem"},
+                                     {"&", "core::ops::BitAnd", "bitand"}, {"|", "core::ops::BitOr", "bitor"}, {"^", "core::ops::BitXor", "bitxor"}, {"<<", "core::ops::Shl", "shl"},
+                                     {">>", "core::ops::Shr", "shr"}, {"==", "core::cmp::PartialEq", "eq"}, {"!=", "core::cmp::PartialEq", "ne", "eq"},
+                                     {"<", "core::cmp::PartialOrd", "lt", "partial_cmp"}, {">", "core::cmp::PartialOrd", "gt", "partial_cmp"}, {"<=", "core::cmp::PartialOrd", "le", "partial_cmp"},
+                                     {">=", "core::cmp::PartialOrd", "ge", "partial_cmp"}, {"+=", "core::ops::AddAssign", "add_assign"}, {"-=", "core::ops::SubAssign", "sub_assign"},
+                                     {"*=", "core::ops::MulAssign", "mul_assign"}, {"/=", "core::ops::DivAssign", "div_assign"}, {"%=", "core::ops::RemAssign", "rem_assign"},
+                                     {"&=", "core::ops::BitAndAssign", "bitand_assign"}, {"|=", "core::ops::BitOrAssign", "bitor_assign"}, {"^=", "core::ops::BitXorAssign", "bitxor_assign"},
+                                     {"<<=", "core::ops::ShlAssign", "shl_assign"}, {">>=", "core::ops::ShrAssign", "shr_assign"}};
+    switch (x.kind) {
+      case ExprKind::Binary: case ExprKind::Assign:
+        if (x.kind == ExprKind::Binary && (op == "==" || op == "!=" || op[0] == '<' || op[0] == '>') && op != "<<" && op != ">>") both();
+        if (r && r->k == TK::Var && r->lit) {  // n + 1
+          if (op.starts_with("<<") || op.starts_with(">>")) r = c.MakePrim(P_i32);
+          else if (const T v = plain(l); number(v) && v->k == TK::Prim) r = v;
+        }
+        for (auto& k : kBinary)
+          if (k.op == op) Add(a.items, c.Operator(k.trait, k.method, l, r ? r : c.Fresh(), k.instead));
+        break;
+      case ExprKind::Unary:
+        if (x.op == kTry) Add(a.items, c.Operator("core::ops::Try", "branch", l, nullptr));
+        else Add(a.items, x.op == Op::Not ? c.Operator("core::ops::Not", "not", plain(l), nullptr) : c.Operator("core::ops::Neg", "neg", plain(l), nullptr));
+        break;
+      case ExprKind::Element:
+        if (l && l->k != TK::Ref && l->k != TK::Ptr) Add(a.items, c.Operator("core::ops::Deref", "deref", l, nullptr));
+        break;
+      case ExprKind::Await: {
+        const Item f = c.Known("core::future::Future");
+        Bound b;
+        b.trait = f;
+        if (l && f && c.Implements(l, b) == Tri::Yes) Add(a.items, c.Operator("core::future::Future", "poll", l, nullptr));
+        else if (l) Add(a.items, c.Operator("core::future::IntoFuture", "into_future", l, nullptr));
+        break;
+      }
+      case ExprKind::Index: {
+        std::vector<T> steps;
+        const T i = x.args.count ? c.Closed(u.lists[x.args.first]) : nullptr;
+        c.Steps(l, steps);
+        const Item tr = c.Known("core::ops::Index");
+        for (T s : steps) {
+          if (!tr || s->k == TK::Ref || s->k == TK::Var) continue;
+          Bound b;
+          b.trait = tr, b.args = {i ? i : c.Fresh()};
+          Tri is = Tri::No;
+          c.Trial([&] {
+            is = c.Implements(s, b);
+            return false;
+          });
+          if (is == Tri::No) continue;
+          Add(a.items, c.Operator("core::ops::Index", "index", s, i ? i : c.Fresh()));
+          break;
+        }
+        break;
+      }
+      default: break;
+    }
+    return a;
+  }
+
   // ---- answers
   Target At(const Item& i, bool members = false) {
     Target t;
@@ -276,14 +423,14 @@ class Asker {
       t.label = t.ident = kPrims[i.d], t.kind = DeclKind::Struct;
       return t;
     }
-    t.file = i.f;
+    const Check::Spot at = c.SpotOf(i);
+    t.file = at.f;
     if (i.d == kNone) {
       t.kind = DeclKind::Namespace;
     } else {
       const Info& in = *c.File(i.f);
       const Decl& d = in.u->decls[i.d];
-      t.name = d.nameSpan, t.whole = d.span, t.kind = d.kind, t.flags = d.flags;
-      if (IsImpl(d) && d.type) t.name = in.u->types[d.type].nameSpan.len ? in.u->types[d.type].nameSpan : Span{in.u->types[d.type].span.pos, 0};
+      t.name = at.name, t.whole = at.whole, t.kind = d.kind, t.flags = d.flags;
     }
     t.label = members ? string() : c.Label(i);
     if (members) t.ident = string(c.NameOf(i));
@@ -316,23 +463,155 @@ struct Place {
 };
 Place PlaceOf(Check& c, const Item& i) {
   if (i.d == kNone) return {i.f, 0, true};
+  if (IsMade(i.f)) {
+    const Check::Spot s = c.SpotOf(i);
+    return {s.f, s.name.pos, false};
+  }
   const Decl& d = c.D(i);
   return {i.f, d.nameSpan.len ? d.nameSpan.pos : d.span.pos, false};
+}
+
+// ---------------------------------------------------------------- names in what macros give
+// A name in the definition of a macro, or in what a call in a module or impl is given, has no Ref: it means what it is
+// in the places the macro is called from. A declaration there is one of each call, and they are looked at in the
+// Check of the question. For any other name each call is a body of its own, with an Asker of its own.
+constexpr size_t kMaxMade = 300, kMaxBodies = 60;  // calls that are looked at; those with their bodies
+
+struct InMacro {
+  Span token;
+  wstring path;
+  std::vector<Check::Call> calls;
+  bool all = true;    // no call was left out
+  Items decls;        // the declarations with this name, none of them local
+};
+
+bool WordChar(char ch) { return isalnum((unsigned char)ch) || ch == '_' || (unsigned char)ch >= 0x80; }
+
+Span WordAt(const string& t, uint32_t pos) {
+  if (pos < t.size() && t[pos] == '$') pos++;
+  uint32_t b = std::min<uint32_t>(pos, (uint32_t)t.size()), e = b;
+  while (b && WordChar(t[b - 1])) b--;
+  while (e < t.size() && WordChar(t[e])) e++;
+  if (b >= 2 && t[b - 1] == '#' && t[b - 2] == 'r' && (b == 2 || !WordChar(t[b - 3]))) b -= 2;
+  return b == e || isdigit((unsigned char)t[b]) ? Span{} : Span{b, e - b};
+}
+
+bool FindMacroPlace(Asker& a, uint32_t pos, InMacro& m) {
+  Check& c = a.c;
+  const Info& in = c.B();
+  Item macro;
+  uint32_t call = kNone;
+  for (DeclId d : in.macros)
+    if (const Decl& x = in.u->decls[d]; x.body.len && x.body.has(pos) && !(x.flags & F_ByPath)) macro = {Item::Decl, c.body(), d};
+  if (!macro)
+    for (uint32_t k : in.calls)
+      if (const Import& x = in.u->imports[k]; x.span.has(pos) && pos >= x.moduleSpan.end()) call = x.moduleSpan.pos;
+  if (!macro && call == kNone) return false;
+  m.token = WordAt(*in.text, pos);
+  if (!m.token.len) return false;
+  m.path = c.PathOf(c.body());
+  if (const Item called = c.MacroNamed(c.body(), m.token)) return m.decls.push_back(called), true;
+  if (macro) m.all = c.CallsOf(macro, kMaxMade, m.calls);
+  else m.calls.push_back({c.body(), call});
+  return !m.calls.empty();
+}
+
+// The Refs of an expansion that came from there.
+std::vector<const Ref*> RefsFrom(Asker& b, const InMacro& m) {
+  std::vector<uint32_t> ats;
+  b.c.MadeBy(b.c.body()).x->Find(m.path, m.token.pos, ats);
+  std::vector<const Ref*> v;
+  for (uint32_t at : ats)
+    if (const Ref* r = RefAt(*b.c.B().u, at); r && r->span.pos == at && v.size() < 16) v.push_back(r);
+  return v;
+}
+
+bool IsLocal(Asker& b, const Ref& r) { return r.kind == RefKind::Decl && b.c.B().u->decls[r.id].flags & F_Local; }
+
+void FindDecls(Asker& a, InMacro& m) {
+  Check& c = a.c;
+  for (auto& k : m.calls) {
+    c.MoreSteps();
+    if (c.Stop()) return;
+    const uint32_t import = c.ImportAt(k.f, k.at);
+    const FileId f = import == kNone ? kNone : c.Made(k.f, import);
+    if (f == kNone) continue;
+    std::vector<uint32_t> ats;
+    c.MadeBy(f).x->Find(m.path, m.token.pos, ats);
+    const Unit& u = *c.File(f)->u;
+    for (DeclId d = 0; d < u.decls.size() && !ats.empty(); d++)
+      if (const Decl& x = u.decls[d]; x.name && x.nameSpan.len && !(x.flags & F_Local) && std::binary_search(ats.begin(), ats.end(), x.nameSpan.pos)) Add(m.decls, IsMod(x) ? c.ModuleFile({Item::Decl, f, d}) : Item{Item::Decl, f, d});
+  }
+}
+
+// `each` gets what the name is in every place it has in every call, until it says false. When it is a declaration (and `decls`), m.decls has
+// them all instead.
+void InCalls(const Query& q, Asker& a, InMacro& m, bool decls, bool types, const std::function<bool(Asker&, const Ref&, const Answer&)>& each) {
+  size_t n = 0;
+  for (auto& k : m.calls) {
+    if (q.cancel && *q.cancel) return;
+    if (n++ >= kMaxBodies) return void(m.all = false);
+    Asker b(*q.ws, k, q.cancel);
+    if (!b.ok) continue;
+    const auto refs = RefsFrom(b, m);
+    if (refs.empty()) continue;
+    const Ref* best = refs[0];
+    for (const Ref* r : refs)  // (what is given to a macro can be a name and uses of it)
+      if (r->kind == RefKind::Decl) best = best->kind == RefKind::Decl ? best : r;
+    if (decls && best->kind == RefKind::Decl && !IsLocal(b, *best)) return FindDecls(a, m);
+    for (const Ref* r : refs) {
+      if (best->kind == RefKind::Decl && r->kind != RefKind::Decl) continue;
+      b.c.MoreSteps();
+      if (!each(b, *r, b.Look(*r, types))) return;
+    }
+  }
+}
+
+// One target for each place.
+void Merge(std::vector<Target>& out, std::vector<Target> v) {
+  for (auto& t : v)
+    if (std::none_of(out.begin(), out.end(), [&](auto& o) { return o.file == t.file && (t.file == kNone ? o.label == t.label : o.name.pos == t.name.pos && o.name.len == t.name.len); })) out.push_back(std::move(t));
 }
 
 class RustSema final : public Semantics {
  public:
   void Definition(const Query& q, std::vector<Target>& out) const override {
     Asker a(*q.ws, q.file, q.cancel);
-    const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
-    if (r) a.Out(a.Look(*r, false).items, out);
+    if (!a.ok) return;
+    const Ref* r = RefAt(*a.c.B().u, q.pos);
+    if (r) return a.Out(a.Look(*r, false).items, out);
+    if (const Asker::Oper o = a.OperAt(q.pos); o.e) return a.Out(a.OfOper(o, false).items, out);
+    InMacro m;
+    if (!FindMacroPlace(a, q.pos, m)) return;
+    std::vector<Target> v;
+    InCalls(q, a, m, true, false, [&](Asker& b, const Ref&, const Answer& x) {
+      b.Out(x.items, v);
+      Merge(out, std::move(v)), v.clear();
+      return out.size() < 200;
+    });
+    for (auto& i : m.decls) {
+      std::vector<Target> one;
+      a.Out({i}, one);
+      Merge(out, std::move(one));
+    }
   }
 
   void TypeDefinition(const Query& q, std::vector<Target>& out) const override {
     Asker a(*q.ws, q.file, q.cancel);
     const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
-    if (!r) return;
-    const Answer x = a.Look(*r, true);
+    const Asker::Oper o = a.ok && !r ? a.OperAt(q.pos) : Asker::Oper();
+    if (r || o.e) return TypeOf(a, r ? a.Look(*r, true) : a.OfOper(o, true), r != nullptr, out);
+    InMacro m;
+    if (!a.ok || !FindMacroPlace(a, q.pos, m)) return;
+    InCalls(q, a, m, false, true, [&](Asker& b, const Ref&, const Answer& x) {
+      std::vector<Target> v;
+      TypeOf(b, x, true, v);
+      Merge(out, std::move(v));
+      return true;
+    });
+  }
+
+  static void TypeOf(Asker& a, const Answer& x, bool r, std::vector<Target>& out) {
     T type = a.c.Shallow(x.type);
     if (type && (type->k == TK::FnDef || type->k == TK::Closure || type->k == TK::Fn)) {  // of a function: of its result
       std::vector<T> ps;
@@ -340,7 +619,7 @@ class RustSema final : public Semantics {
       type = a.c.FnParts(type, ps, ret) ? ret : nullptr;
     }
     Item i = a.HeadItem(type);
-    if (!i && x.items.size() == 1 && x.items[0].k == Item::Decl && x.items[0].d != kNone) {
+    if (!i && r && x.items.size() == 1 && x.items[0].k == Item::Decl && x.items[0].d != kNone) {
       const DeclKind k = a.c.D(x.items[0]).kind;
       if (k == DeclKind::Struct || k == DeclKind::Enum || k == DeclKind::Interface || k == DeclKind::TypeParam) i = x.items[0];
       if (k == DeclKind::EnumMember) i = {Item::Decl, x.items[0].f, a.c.D(x.items[0]).parent};
@@ -352,12 +631,58 @@ class RustSema final : public Semantics {
   bool Hover(const Query& q, HoverInfo& out) const override {
     Asker a(*q.ws, q.file, q.cancel);
     const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
-    if (!r) return false;
+    if (a.ok && (!r || q.pos == r->span.end()))
+      if (const Asker::Oper o = a.OperAt(q.pos); o.e && (!r || o.at.pos == q.pos)) {
+        const Answer x = a.OfOper(o, true);
+        const string t = a.c.Print(x.type);
+        if ((!x.type || t == "_") && x.items.empty()) return false;
+        out.token = o.at;
+        const string op(sv(*a.c.B().text).substr(o.at.pos, o.at.len));
+        out.text = "(" + string(op == "await" ? "" : "operator ") + (op == "[" ? "[]" : op) + ")" + (x.type && t != "_" ? " " + t : string());
+        for (auto& i : x.items) out.text += "\n" + a.c.HoverText(i, nullptr);
+        if (!x.items.empty()) out.doc = a.c.DocOf(x.items[0]);
+        return !a.c.Stop();
+      }
+    if (!r) return a.ok && HoverInMacro(q, a, out);
     const Answer x = a.Look(*r, true);
     out.token = r->span;
+    return HoverOf(a, x, q.file, out);
+  }
+
+  // Several declarations: the first few and how many there are.
+  static bool HoverInMacro(const Query& q, Asker& a, HoverInfo& out) {
+    InMacro m;
+    if (!FindMacroPlace(a, q.pos, m)) return false;
+    std::vector<string> texts;
+    auto add = [&](Asker& b, const Answer& x) {
+      HoverInfo h;
+      if (!HoverOf(b, x, b.c.body(), h)) return;
+      if (out.doc.empty()) out.doc = h.doc;
+      if (std::find(texts.begin(), texts.end(), h.text) == texts.end()) texts.push_back(h.text);
+    };
+    InCalls(q, a, m, true, true, [&](Asker& b, const Ref&, const Answer& x) {
+      add(b, x);
+      return true;
+    });
+    const size_t decls = m.decls.size();
+    for (size_t k = 0; k < decls && k < 3; k++) {
+      Answer x;
+      x.items.push_back(m.decls[k]);
+      a.c.MoreSteps();
+      add(a, x);
+    }
+    if (texts.empty()) return false;
+    out.token = m.token;
+    for (size_t k = 0; k < texts.size() && k < 3; k++) out.text += (k ? "\n" : "") + texts[k];
+    if (decls > 1) out.text += "\n(macro) " + std::to_string(decls) + (m.all ? "" : "+") + " declarations";
+    else if (texts.size() > 3) out.text += "\n(macro) " + std::to_string(texts.size()) + (m.all ? "" : "+") + " different ones";
+    return !(q.cancel && *q.cancel);
+  }
+
+  static bool HoverOf(Asker& a, const Answer& x, FileId file, HoverInfo& out) {
     size_t n = 0;
     for (auto& i : x.items) {
-      const string s = a.c.HoverText(i, x.items.size() == 1 || i.f == q.file ? x.type : nullptr);
+      const string s = a.c.HoverText(i, x.items.size() == 1 || i.f == file ? x.type : nullptr);
       if (s.empty()) continue;
       if (!out.text.empty()) out.text += "\n";
       out.text += s;
@@ -371,26 +696,100 @@ class RustSema final : public Semantics {
 
   void References(const Query& q, const std::function<bool(const Occurrence&)>& found) const override {
     std::vector<Place> places;
+    std::vector<Occurrence> made;  // declarations whose name is in a macro: no Ref is there
     std::vector<string> names;
     bool local = true;
+    std::vector<Check::Call> within;  // for what is local to what a macro makes: only there
     {
       Asker a(*q.ws, q.file, q.cancel);
-      const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
-      if (!r) return;
-      const Answer x = a.Look(*r, false);
-      if (!x.sure) return;
-      for (auto& i : x.items) {
-        if (i.k != Item::Decl) continue;
-        const Item c = i;
-        places.push_back(PlaceOf(a.c, c));
-        const string n(Plain(a.c.NameOf(c)));
-        if (!n.empty() && std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
-        local &= c.f == q.file && c.d != kNone && a.c.D(c).flags & F_Local && !IsBlock(a.c.D(c));
+      if (!a.ok) return;
+      auto take = [&](Asker& a, const Items& items) {
+        for (auto& c : items) {
+          if (c.k != Item::Decl) continue;
+          places.push_back(PlaceOf(a.c, c));
+          if (IsMade(c.f)) {
+            const Check::Spot s = a.c.SpotOf(c);
+            Occurrence o;
+            o.file = s.f, o.span = s.name, o.isDecl = true;
+            if (s.name.len && std::none_of(made.begin(), made.end(), [&](auto& m) { return m.file == o.file && m.span.pos == o.span.pos; })) made.push_back(o);
+          }
+          const string n(Plain(a.c.NameOf(c)));
+          if (!n.empty() && std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
+          local &= c.f == a.c.body() && c.d != kNone && a.c.D(c).flags & F_Local && !IsBlock(a.c.D(c));
+        }
+      };
+      if (const Ref* r = RefAt(*a.c.B().u, q.pos)) {
+        const Answer x = a.Look(*r, false);
+        if (!x.sure) return;
+        take(a, x.items);
+      } else {
+        InMacro m;
+        if (!FindMacroPlace(a, q.pos, m)) return;
+        std::vector<std::vector<Place>> of;
+        InCalls(q, a, m, true, false, [&](Asker& b, const Ref& r, const Answer& x) {
+          if (r.kind == RefKind::Decl) return take(b, x.items), true;
+          auto& v = of.emplace_back();
+          for (auto& i : x.items)
+            if (i.k == Item::Decl)
+              if (const Place p = PlaceOf(b.c, i); std::find(v.begin(), v.end(), p) == v.end()) v.push_back(p);
+          if (!x.sure) v.clear();
+          if (of.size() == 1) take(b, x.items);
+          return true;
+        });
+        // a use that means something else from call to call is none of them
+        for (auto& v : of)
+          if (v.empty() || v.size() != of[0].size() || std::any_of(v.begin(), v.end(), [&](auto& p) { return std::find(of[0].begin(), of[0].end(), p) == of[0].end(); })) return;
+        take(a, m.decls);
+        if (local) within = m.calls;
       }
       if (places.empty()) return;
+      std::sort(places.begin(), places.end(), [](auto& a, auto& b) { return a.f != b.f ? a.f < b.f : a.pos < b.pos; });
+      places.erase(std::unique(places.begin(), places.end()), places.end());
     }
+    std::unordered_set<uint64_t> told;  // of what is written in macros and their calls: each place once
+    auto first = [&](FileId f, uint32_t pos) { return told.insert((uint64_t)f << 32 | pos).second; };
     std::vector<FileId> done;
     bool more = true;
+    auto matches = [&](Asker& a, const Items& v) {
+      for (auto& i : v)
+        if (i.k == Item::Decl && (std::find(places.begin(), places.end(), PlaceOf(a.c, i)) != places.end() ||
+                                  std::find(places.begin(), places.end(), PlaceOf(a.c, a.Canon(i))) != places.end())) return true;  // (what implements the member of a trait counts for that one)
+      return false;
+    };
+    auto writes = [](Asker& a, const Ref& r) {
+      const Unit& u = *a.c.B().u;
+      const ExprId p = r.kind == RefKind::Expr ? a.c.B().parent[r.id] : 0;
+      return p && u.exprs[p].kind == ExprKind::Assign && u.exprs[p].a == r.id;
+    };
+    // The names in what a call makes: they are written in the macro or in the call.
+    std::unordered_set<uint64_t> expanded;
+    size_t bytes = 0;
+    auto expand = [&](const Check::Call& k) {
+      if (!more || (q.cancel && *q.cancel) || expanded.size() >= kMaxMade || bytes > (24u << 20) || !expanded.insert((uint64_t)k.f << 32 | k.at).second) return;
+      Asker b(*q.ws, k, q.cancel);
+      if (!b.ok) return;
+      const Check::Virtual by = b.c.MadeBy(b.c.body());
+      const string& text = *b.c.B().text;
+      bytes += text.size();
+      std::vector<FileId> files(by.x->srcs.size(), kNone);
+      for (auto& r : b.c.B().u->refs) {
+        if (q.cancel && *q.cancel) return;
+        const sv n = Plain(Cut(text, r.span.pos, r.span.len));
+        if (std::find(names.begin(), names.end(), n) == names.end()) continue;
+        const auto* run = by.x->At(r.span.pos);
+        if (!run || !run->src || run->src >= files.size() || (run->src == 1 && by.wrapped)) continue;
+        FileId& f = files[run->src];
+        if (f == kNone) f = run->src == 1 ? k.f : q.ws->FileAt(by.x->srcs[run->src]);
+        if (f == kNone || told.count((uint64_t)f << 32 | run->pos)) continue;
+        b.c.MoreSteps();
+        if (!matches(b, b.Look(r, false).items)) continue;
+        first(f, run->pos);
+        Occurrence o;
+        o.file = f, o.span = {run->pos, r.span.len}, o.write = writes(b, r);
+        o.isDecl = r.kind == RefKind::Decl || std::find(places.begin(), places.end(), Place{f, run->pos, false}) != places.end();
+        if (!found(o)) return void(more = false);
+      }
+    };
     auto file = [&](FileId f) {
       if (!more || (q.cancel && *q.cancel) || std::find(done.begin(), done.end(), f) != done.end()) return;
       done.push_back(f);
@@ -399,39 +798,56 @@ class RustSema final : public Semantics {
       const Unit& u = *a.c.B().u;
       std::vector<sv> here(names.begin(), names.end());
       auto wanted = [&](sv s) { return std::find(here.begin(), here.end(), Plain(s)) != here.end(); };
-      auto matches = [&](const Items& v) {
-        for (auto& i : v)
-          if (i.k == Item::Decl && (std::find(places.begin(), places.end(), PlaceOf(a.c, i)) != places.end() ||
-                                    std::find(places.begin(), places.end(), PlaceOf(a.c, a.Canon(i))) != places.end())) return true;  // (what implements the member of a trait counts for that one)
-        return false;
-      };
       for (uint32_t k = 0; k < u.imports.size(); k++) {  // use a as b
         const Import& m = u.imports[k];
         if (!m.name || m.alias == m.name || !m.aliasSpan.len || !wanted(u.Str(m.name))) continue;
         Items v;
         for (uint8_t ns : {N_Type, N_Value, N_Macro}) a.c.UseTarget(f, k, ns, v);
-        if (!matches(v)) continue;
+        if (!matches(a, v)) continue;
         const sv n = Plain(u.Str(m.alias));
         here.push_back(n);
         if (m.kind == ImportKind::Reexport && std::find(names.begin(), names.end(), n) == names.end()) later_.push_back(string(n));
       }
       const sv text = *a.c.B().text;
+      for (auto& o : made)
+        if (o.file == f && std::none_of(u.refs.begin(), u.refs.end(), [&](auto& r) { return r.span.pos == o.span.pos; }) && first(f, o.span.pos) && !found(o)) return void(more = false);
       for (auto& r : u.refs) {
         if (q.cancel && *q.cancel) return;
         if (!wanted(text.substr(r.span.pos, r.span.len))) continue;
         a.c.MoreSteps();
-        if (!matches(a.Look(r, false).items)) continue;
+        if (!matches(a, a.Look(r, false).items)) continue;
         Occurrence o;
-        o.file = f, o.span = r.span, o.isDecl = r.kind == RefKind::Decl;
-        if (r.kind == RefKind::Expr) {
-          const ExprId p = a.c.B().parent[r.id];
-          o.write = p && u.exprs[p].kind == ExprKind::Assign && u.exprs[p].a == r.id;
-        }
+        o.file = f, o.span = r.span, o.isDecl = r.kind == RefKind::Decl, o.write = writes(a, r);
         if (!found(o)) return void(more = false);
       }
+      if ((a.c.B().macros.empty() && a.c.B().calls.empty()) || !PathUnder(a.c.PathOf(f), q.ws->Root())) return;
+      std::vector<Check::Call> calls;
+      for (uint32_t k : a.c.B().calls)
+        if (std::any_of(here.begin(), here.end(), [&](sv n) { return a.c.Mentions(f, k, n); })) calls.push_back({f, a.c.B().u->imports[k].moduleSpan.pos});
+      for (DeclId d : a.c.B().macros)
+        if (const auto m = a.c.DefOf({Item::Decl, f, d}); m && std::any_of(here.begin(), here.end(), [&](sv n) { return m->Has(Hash(n)); })) {
+          a.c.MoreSteps();
+          a.c.CallsOf({Item::Decl, f, d}, kMaxMade, calls);
+          const Span body = u.decls[d].body;  // the macros it calls
+          for (sv n : here)
+            for (size_t p = body.pos; (p = a.c.B().text->find(n, p)) != string::npos && p < body.end(); p += n.size()) {
+              const Span w = WordAt(*a.c.B().text, (uint32_t)p);
+              if (w.end() != p + n.size() || told.count((uint64_t)f << 32 | w.pos)) continue;
+              const Item called = a.c.MacroNamed(f, w);
+              if (!called || !matches(a, {called}) || !first(f, w.pos)) continue;
+              Occurrence o;
+              o.file = f, o.span = w;
+              if (!found(o)) return void(more = false);
+            }
+        }
+      for (auto& k : calls) expand(k);
     };
     std::vector<string>& later = later_;
     later.clear();
+    if (!within.empty()) {
+      for (auto& k : within) expand(k);
+      return;
+    }
     file(q.file);
     if (local) return;
     for (auto& p : places) file(p.f);
@@ -448,10 +864,27 @@ class RustSema final : public Semantics {
 
   void Implementations(const Query& q, bool up, std::vector<Target>& out) const override {
     Asker a(*q.ws, q.file, q.cancel);
+    if (!a.ok) return;
+    if (const Ref* r = RefAt(*a.c.B().u, q.pos)) return ImplementationsOf(q, a, a.Look(*r, false), up, out);
+    InMacro m;
+    if (!FindMacroPlace(a, q.pos, m)) return;
+    auto add = [&](Asker& b, const Answer& x) {
+      std::vector<Target> v;
+      ImplementationsOf(q, b, x, up, v);
+      Merge(out, std::move(v));
+      return out.size() < 5000;
+    };
+    InCalls(q, a, m, true, false, [&](Asker& b, const Ref&, const Answer& x) { return add(b, x); });
+    for (auto& i : m.decls) {
+      Answer x;
+      x.items.push_back(i);
+      a.c.MoreSteps();
+      if ((q.cancel && *q.cancel) || !add(a, x)) return;
+    }
+  }
+
+  static void ImplementationsOf(const Query& q, Asker& a, const Answer& x, bool up, std::vector<Target>& out) {
     Check& c = a.c;
-    const Ref* r = a.ok ? RefAt(*c.B().u, q.pos) : nullptr;
-    if (!r) return;
-    const Answer x = a.Look(*r, false);
     if (x.items.empty() || x.items[0].k != Item::Decl || x.items[0].d == kNone) return;
     const Item i = x.items[0];
     const Decl d = c.D(i);
@@ -460,7 +893,17 @@ class RustSema final : public Semantics {
       // (all of them: also those of the crates the item is from)
       std::vector<FileId> files;
       q.ws->FilesMentioning(c.NameOf(def), RustFrontend(), files);
-      if (std::find(files.begin(), files.end(), def.f) == files.end()) files.push_back(def.f);
+      const FileId home = IsMade(def.f) ? c.MadeBy(def.f).f : def.f;
+      if (std::find(files.begin(), files.end(), home) == files.end()) files.push_back(home);
+      for (size_t k = 0, n = files.size(); k < n && k < 2000; k++)  // and those that call a macro which says impl Trait for $t
+        if (const Info* in = c.File(files[k]); in && !in->macros.empty())
+          for (DeclId m : in->macros)
+            if (const auto x = c.DefOf({Item::Decl, files[k], m}); x && x->gives & MacroDef::Impl && x->Has(hash ? hash : head)) {
+              std::vector<FileId> more;
+              q.ws->FilesMentioning(x->name, RustFrontend(), more);
+              for (FileId g : more)
+                if (std::find(files.begin(), files.end(), g) == files.end()) files.push_back(g);
+            }
       if (auto k = c.project->Get(c.CrateOf(def.f)); k && !PathUnder(k->root, q.ws->Root()))
         if (auto ix = c.store->IndexOf(*k, q.cancel))
           for (auto& m : ix->impls)
@@ -474,6 +917,19 @@ class RustSema final : public Semantics {
         if (!in || c.Stop() || out.size() > 5000) continue;
         for (auto& m : in->impls)
           if (hash ? m.trait == hash : m.head == head) f({Item::Decl, g, m.d});
+        for (uint32_t k : in->calls) {
+          if (in->u->imports[k].scope != kNone && IsImpl(in->u->decls[in->u->imports[k].scope])) continue;
+          if (!c.MayGive(g, k, hash ? hash : head, MacroDef::Impl) || !c.LiveImport(g, k)) continue;
+          const FileId v = c.Made(g, k);
+          const Info* o = v == kNone ? nullptr : c.File(v);
+          for (size_t j = 0; o && j < o->impls.size(); j++) {
+            const Item it{Item::Decl, v, o->impls[j].d};
+            if ((hash ? o->impls[j].trait != hash : o->impls[j].head != head)) continue;
+            if (c.MadeBy(v).wrapped)
+              if (const auto* r = c.MadeBy(v).x->At(o->u->decls[it.d].span.pos); !r || r->src == 1) continue;
+            f(it);
+          }
+        }
       }
     };
     if (d.kind == DeclKind::Interface || (d.parent != kNone && c.Is({Item::Decl, i.f, d.parent}, DeclKind::Interface))) {
@@ -531,7 +987,7 @@ class RustSema final : public Semantics {
     const Item scope = a.ScopeOf(p ? p - 1 : 0), module = c.ModuleOf(scope.f, scope.d);
     const uint32_t crate = c.CrateOf(q.file);
     auto put = [&](sv name, const Item& i, bool shadow = true) {
-      if (out.size() >= limit || i.k != Item::Decl || name.empty() || name == "_" || (shadow && !have.insert(string(name)).second)) return;
+      if (out.size() >= limit || i.k != Item::Decl || name.empty() || name == "_" || (IsMade(i.f) && name.starts_with("__const_")) || (shadow && !have.insert(string(name)).second)) return;
       Target t = a.At(i, true);
       t.ident = name, t.label = c.Label(i);
       out.push_back(std::move(t));
@@ -554,24 +1010,100 @@ class RustSema final : public Semantics {
       else if (c.Shallow(t)) steps.push_back(c.Shallow(t));
       Items traits;
       c.InScope(scope, {}, traits);
+      auto seenStd = [&](const Item& tr) {
+        auto k = c.project->Get(c.CrateOf(tr.f));
+        return k && k->std;
+      };
+      // What the way to a step allows: its value can be taken, it can be changed, or only looked at.
+      enum Way { Own, Change, Look } way = Own;
+      T last = nullptr;
+      const Item mut = methods ? c.Known("core::ops::DerefMut") : Item();
       for (T s : steps) {
         if (c.Stop()) break;
-        if (s->k == TK::Tuple && methods) continue;
+        const bool holderOwn = way == Own;
+        if (last) {
+          if (last->k == TK::Ref) {
+            way = last->lit && way != Look ? Change : Look;
+          } else if (last->k == TK::Adt || last->k == TK::Param || last->k == TK::Opaque || last->k == TK::Proj) {
+            if (way == Own && !(last->k == TK::Adt && c.NameOf(last->def) == "Box")) way = Change;
+            Bound b;
+            b.trait = mut;
+            if (way == Change && mut && c.Implements(last, b) == Tri::No) way = Look;
+          }
+        }
+        const T holder = last;
+        last = s;
+        bool copy = way == Own;
+        if (methods && !copy) {
+          Bound b;
+          b.trait = c.Known("core::marker::Copy");
+          copy = b.trait && c.Implements(s, b) == Tri::Yes;
+        }
+        auto allowed = [&](const Item& m) {
+          const Info& o = *c.File(m.f);
+          switch (KindOfSelf(o, m.d)) {
+            case S_Value: return copy;
+            case S_Ref: return true;
+            case S_Mut: return way != Look;
+            case S_Other: {  // self: Box<Self>, Pin<&mut Self>, &mut &Self: only on such a one
+              const auto [b, e] = o.Kids(m.d);
+              for (auto k = b; k != e; ++k) {
+                const Decl& p = o.u->decls[*k];
+                if (p.kind != DeclKind::Param) continue;
+                TypeId t = p.type;
+                int refs = 0;
+                bool mut = false;  // (the inner one)
+                for (; t && o.u->types[t].kind == TypeKind::Ref; t = o.u->types[t].a) refs++, mut = o.u->types[t].name != 0;
+                const sv n = o.S(o.u->types[t].name);
+                if (n == "Self") return refs < 2 || (holder && holder->k == TK::Ref && (holder->lit != 0) == mut);
+                return (refs || holderOwn) && holder && holder->k == TK::Adt && c.NameOf(holder->def) == n;
+              }
+              return false;
+            }
+            default: return false;
+          }
+        };
         if (methods && s->k == TK::Adt && c.Is(s->def, DeclKind::Struct)) {
           const Info& o = *c.File(s->def.f);
           const auto [b, e] = o.Kids(s->def.d);
           for (auto f = b; f != e; ++f)
             if (o.u->decls[*f].kind == DeclKind::Field && seen({Item::Decl, s->def.f, *f})) put(o.S(o.u->decls[*f].name), {Item::Decl, s->def.f, *f});
         }
-        auto from = [&](const Item& of, bool all) {
-          const Info& o = *c.File(of.f);
-          const auto [b, e] = o.Kids(of.d);
-          for (auto f = b; f != e; ++f) {
-            const Decl& d = o.u->decls[*f];
-            if (d.kind != DeclKind::Method && !(!methods && (d.kind == DeclKind::Field || d.kind == DeclKind::TypeAlias))) continue;
-            if (methods && d.flags & F_Static) continue;
-            if (all || seen({Item::Decl, of.f, *f})) put(o.S(d.name), {Item::Decl, of.f, *f});
-          }
+        // Its own bounds: Option<T>::as_deref needs T: Deref, Iterator::rev needs Self: DoubleEndedIterator.
+        auto holds = [&](const Item& m, Subst sub) {
+          std::vector<Pred> ps;
+          c.PredsOf(m, ps);
+          if (ps.empty()) return true;
+          std::vector<DeclId> own;
+          c.TypeChildren(m, own);
+          for (DeclId d : own) sub.v.push_back({{Item::Decl, m.f, d}, c.Fresh()});
+          bool ok = true;
+          c.Trial([&] {
+            for (auto& p : ps) {
+              const T t = c.Shallow(c.Apply(p.t, sub));
+              if (!t || c.Vague(t)) continue;
+              Bound q = p.b;
+              for (T& a : q.args) a = c.Apply(a, sub);
+              for (auto& [n, a] : q.assoc) a = c.Apply(a, sub);
+              if (c.Implements(t, q, nullptr, 1) == Tri::No) return ok = false;
+            }
+            return false;
+          });
+          return ok;
+        };
+        auto from = [&](const Item& of, bool all, const Subst& sub = {}) {
+          c.EachMember(of, [&](const Item& m) {
+            const Decl& d = c.D(m);
+            if (d.kind != DeclKind::Method && !(!methods && (d.kind == DeclKind::Field || d.kind == DeclKind::TypeAlias))) return;
+            if (methods && (!allowed(m) || c.NameOf(m).starts_with("__") || (c.NameOf(m) == "drop" && c.NameOf(of) == "Drop"))) return;
+            if (!all && !seen(m)) return;
+            if (methods && !have.count(string(c.NameOf(m))) && !sub.v.empty()) {
+              Subst s2 = sub;
+              c.Also(m, of, s2);
+              if (!holds(m, std::move(s2))) return;
+            }
+            put(c.NameOf(m), m);
+          });
         };
         std::vector<Bound> bs;
         c.BoundsOf(s, bs);
@@ -580,7 +1112,7 @@ class RustSema final : public Semantics {
           c.ImplsFor(0, c.HeadOf(s), {}, s, [&](const Item& i) {
             Subst sub;
             Tri sure = Tri::Yes;
-            if (c.Trial([&] { return c.FitImpl(i, s, nullptr, sub, sure, 1); })) from(i, false);
+            if (c.Trial([&] { return c.FitImpl(i, s, nullptr, sub, sure, 1); }, true)) from(i, false, sub);
             return !c.Stop();
           });
         for (auto& tr : traits) {
@@ -596,7 +1128,22 @@ class RustSema final : public Semantics {
           T of = s;
           while (of && of->k == TK::Ref) of = c.Shallow(of->a);
           if (is == Tri::Maybe && of && of->k == TK::Prim && (c.NameOf(tr) == "IntoIterator" || c.NameOf(tr) == "Extend")) continue;
-          if (is != Tri::No) from(tr, true);
+          if (is != Tri::No) {
+            Subst sub;
+            sub.v.push_back({tr, s});
+            for (size_t n = 0; n < ps.size() && n < b.args.size(); n++) sub.v.push_back({{Item::Decl, tr.f, ps[n]}, b.args[n]});
+            from(tr, true, sub);
+          } else if (methods && s->k != TK::Ref && (c.NameOf(tr) == "IntoIterator" || !seenStd(tr))) {  // impl Trait for &Type
+            const T by = c.MakeRef(s, false);
+            c.Trial([&] {
+              is = c.Implements(by, b);
+              return false;
+            });
+            if (is == Tri::Yes)
+              c.EachMember(tr, [&](const Item& m) {
+                if (c.D(m).kind == DeclKind::Method && KindOfSelf(*c.File(m.f), m.d) == S_Value) put(c.NameOf(m), m);
+              });
+          }
         }
       }
     };

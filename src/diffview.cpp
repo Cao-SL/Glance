@@ -7,6 +7,7 @@
 #include "chrome.h"
 #include "files.h"
 #include "hunk.h"
+#include "lang/service.h"
 #include "languages.h"
 #include "lexstyle.h"
 #include "localhistory.h"
@@ -14,7 +15,7 @@
 #include "settings.h"
 #include "workbench.h"
 
-enum { TIMER_AUTOSCROLL = 1 };
+enum { TIMER_AUTOSCROLL = 1, TIMER_HOVER = 2 };  // (2: diffnav.cpp)
 
 // Longer lines are laid out only up to this many UTF-16 units (copying still uses the whole line).
 constexpr size_t kMaxLayoutChars = 10000;
@@ -212,6 +213,8 @@ void DiffView::SetDoc(DocPtr d) {
     matches_.clear();
     curMatch_ = -1;
     ClearCaches();
+    ClearHover();
+    syms_[0].reset(), syms_[1].reset();
     Invalidate();
     return;
   }
@@ -298,6 +301,9 @@ void DiffView::Rebuild() {
   leftText_ = doc_->diffLeft;
   rightText_ = doc_->diffRight;
   version_ = doc_->diffVersion;
+  static uint64_t s_texts;
+  if (!sideVer_[0] || leftText_ != oldL) sideVer_[0] = ++s_texts, syms_[0].reset();
+  if (!sideVer_[1] || rightText_ != oldR) sideVer_[1] = ++s_texts, syms_[1].reset();
   ClassifyDoc();
   // A final line break ends the last line rather than starting an empty one, and an empty text has no lines: a
   // 2-line file reads "+2", not "+3". (A missing final newline alone then counts as an end-of-line difference.)
@@ -405,6 +411,7 @@ static std::vector<std::pair<int, int>> AlignHunk(const std::vector<std::string_
 }
 
 void DiffView::BuildRows() {
+  ClearHover();
   rows_.clear();
   hunkRows_.clear();
   int li = 0, ri = 0;
@@ -523,6 +530,7 @@ void DiffView::ApplyZoom(int zoom) {
   if (charW_ <= 0) charW_ = fontSize_ * 0.6f;
   fmt_->SetIncrementalTabStop(charW_ * tabWidth_);
   ClearCaches();
+  ClearHover();
   if (oldH > 0) scrollY_ = scrollY_ / oldH * lineH_;
   ScrollToY(scrollY_);
   ScrollToX(scrollX_);
@@ -551,6 +559,7 @@ void DiffView::ScrollToY(double y) {
   y = std::round(y * px) / px;
   if (y != scrollY_) {
     scrollY_ = y;
+    ClearHover();
     Invalidate();
   }
 }
@@ -561,6 +570,7 @@ void DiffView::ScrollToX(double x) {
   x = std::round(x * px) / px;
   if (x != scrollX_) {
     scrollX_ = x;
+    ClearHover();
     Invalidate();
   }
 }
@@ -739,9 +749,10 @@ void DiffView::EnsurePalette() {
   for (auto& p : pal_) p = {};
   synBrush_.clear();
   synStamp_++;
+  std::fill(ident_, ident_ + 256, true);
   if (!synLang_ || !hwnd) return;
   if (!palSci_.hwnd && !palSci_.Create(hwnd, WS_CHILD)) return;  // never shown: no WS_VISIBLE
-  ApplyLang(palSci_, synLang_, false, 0);
+  ApplyLang(palSci_, synLang_, false, 0, ident_);
   auto rgb = [](sptr_t cr) { return D2D1::ColorF(GetRValue(cr) / 255.f, GetGValue(cr) / 255.f, GetBValue(cr) / 255.f); };
   sptr_t baseFore = palSci_(SCI_STYLEGETFORE, STYLE_DEFAULT);
   for (int s = 0; s < 256; s++) {
@@ -1014,6 +1025,8 @@ void DiffView::SelectAll() {
 bool DiffView::OpenAtCaret() {
   if (!doc_ || doc_->diffPath.empty() || !IsFile(doc_->diffPath)) return false;
   int line = RightLineForRow(std::clamp(caret_.row, 0, std::max(0, (int)rows_.size() - 1)));
+  if (line > 0)  // (the editor also ends a line at a \r of its own, git and this view do not)
+    for (size_t p = 0, e = R_[line].data() - rightText_.data(); (p = FindLoneCr(rightText_, p)) < e; p++) line++;
   wstring path = doc_->diffPath;  // OpenFile may switch tabs; do not touch members afterwards
   g_wb->OpenFile(path, std::max(0, line) + 1);
   return true;
@@ -1068,9 +1081,19 @@ void DiffView::SelectWord(int row, int side, int col) {
   Changed();
 }
 
-void DiffView::ShowMenu(int hunk) {
+void DiffView::ShowMenu(int hunk, const At& at) {
   bool canOpen = doc_ && !doc_->diffPath.empty() && IsFile(doc_->diffPath);
   HMENU m = CreatePopupMenu();
+  if (const Lang* lang = SideLang(1); sym::Supported(lang)) {  // of the name that was clicked
+    const UINT on = MF_STRING | (at.b > at.a ? 0 : MF_GRAYED);
+    AppendMenuW(m, on, 30, L"转到定义\tF12");
+    if (lang::service::Handles(lang, SidePath(at.ver))) {
+      AppendMenuW(m, on, 31, L"转到类型定义");
+      AppendMenuW(m, on, 32, L"转到实现\tCtrl+F12");
+    }
+    AppendMenuW(m, on, 33, L"查找所有引用\tShift+F12");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  }
   AppendMenuW(m, MF_STRING | (rows_.empty() ? MF_GRAYED : 0), 1, L"复制\tCtrl+C");
   AppendMenuW(m, MF_STRING | (rows_.empty() ? MF_GRAYED : 0), 2, L"全选\tCtrl+A");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1127,6 +1150,11 @@ void DiffView::ShowMenu(int hunk) {
     case 12: case 13:
       if (doc_.get() == doc && version_ == ver) RunLines(acts[cmd - 12]);
       else if (g_wb) g_wb->Notify(L"差异已刷新，未执行任何操作。请重新选择要操作的行。", 1);
+      break;
+    case 30: case 31: case 32: case 33:
+      if (doc_.get() != doc || version_ != ver) g_wb->Notify(L"差异已刷新，未执行任何操作。请重新选择要查找的名称。", 1);
+      else if (cmd == 33) ReferencesFrom(at);
+      else JumpFrom(at, cmd - 30);
       break;
     default:
       if (cmd >= 20 && cmd < 20 + (int)extra.size() && extra[cmd - 20].run) RunOnUI([fn = extra[cmd - 20].run] { fn(); });
@@ -1364,6 +1392,10 @@ void DiffView::Paint(Canvas& c) {
           c.Fill(ox + xa, y, w, lineH_, curFindCol);
           c.Stroke(ox + xa + 0.5f, y + 0.5f, w - 1, lineH_ - 1, curFindLine);
         }
+        if (link_.row == ri && link_.side == side) {  // (as the editor's: a line just below the baseline)
+          float xa = XOfCol(ll, link_.a), xb = XOfCol(ll, link_.b), ly = y + std::round(lineH_ * 0.8f) + 2;
+          c.Fill(ox + xa, ly, xb - xa, 1, Hex(t.synLink));
+        }
         if (ll->layout) c.rt->DrawTextLayout({ox, y}, ll->layout.Get(), fg.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         c.PopClip();
       }
@@ -1393,7 +1425,7 @@ void DiffView::Paint(Canvas& c) {
 HCURSOR DiffView::CursorAt(float x, float y) {
   if (vbar_.Hit(x, y) || y < BodyTop() || y >= BodyTop() + BodyH()) return LoadCursor(nullptr, IDC_ARROW);
   int k, slot;
-  if (HitHunkBtn(x, y, k, slot)) return LoadCursor(nullptr, IDC_HAND);
+  if (HitHunkBtn(x, y, k, slot) || link_.row >= 0) return LoadCursor(nullptr, IDC_HAND);
   int side = inline_ || x < ColW() ? 0 : 1;
   float colX = inline_ ? x : x - side * ColW();
   return LoadCursor(nullptr, colX >= GutterW(side) && x < ContentW() ? IDC_IBEAM : IDC_ARROW);
@@ -1402,8 +1434,31 @@ HCURSOR DiffView::CursorAt(float x, float y) {
 void DiffView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
   Focus();
   HideTip();
+  HideHover();
   if (!doc_) return;
+  if (b == 0 && mods == MOD_CTRL_) {
+    if (dbl) return;  // (the first click went somewhere)
+    ProbeLink(x, y);
+    if (At at = link_; at.row >= 0) {
+      ClearHover();
+      selSide_ = at.side;
+      anchor_ = caret_ = {at.row, at.a};
+      SetCurHunkFromRow(at.row);
+      Changed();
+      JumpFrom(at, 0);
+      return;
+    }
+  }
   if (b == 1) {
+    ClearHover();
+    At at;
+    // the caret goes to the click, unless something is selected (the menu has actions on that)
+    if (AtPoint(x, y, at) && !HasSelection()) {
+      selSide_ = at.side;
+      anchor_ = caret_ = {at.row, at.col16};
+      Invalidate();
+      Changed();
+    }
     // the menu's hunk actions apply to the change under the mouse: make it the current one first
     int k = y >= BodyTop() && x < ContentW() ? HunkAtY(y) : -1;
     if (k >= 0 && k != curHunk_) {
@@ -1411,7 +1466,7 @@ void DiffView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
       Invalidate();
       Changed();
     }
-    ShowMenu(k);
+    ShowMenu(k, at);
     return;
   }
   if (b != 0) return;
@@ -1496,8 +1551,9 @@ void DiffView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
   Changed();
 }
 
-void DiffView::MouseMove(float x, float y, unsigned) {
+void DiffView::MouseMove(float x, float y, unsigned mods) {
   lastX_ = x, lastY_ = y;
+  HoverMove(x, y, mods);
   if (vbar_.dragging) {
     if (vbar_.Move(x, y)) ScrollToY(vbar_.pos);
     return;
@@ -1581,6 +1637,11 @@ void DiffView::MouseMove(float x, float y, unsigned) {
 }
 
 void DiffView::Timer(UINT_PTR id) {
+  if (id == TIMER_HOVER) {
+    KillTimer(hwnd, id);
+    if (At at; HoverStill() && AtPoint(hoverX_, hoverY_, at)) AskTip(at);
+    return;
+  }
   if (id != TIMER_AUTOSCROLL) return;
   if (!selecting_ || !Captured()) {
     KillTimer(hwnd, TIMER_AUTOSCROLL);
@@ -1603,6 +1664,8 @@ void DiffView::MouseUp(float, float, int, unsigned) {
 }
 
 void DiffView::MouseLeave() {
+  ClearHover();
+  hoverX_ = hoverY_ = -1;
   if (hoverBtn_ >= 0 || vbar_.hot || hhot_ || hoverHunk_ >= 0 || hoverAct_ >= 0 || xhot_) {
     hoverBtn_ = hoverHunk_ = hoverAct_ = -1;
     vbar_.hot = hhot_ = xhot_ = false;
@@ -1624,6 +1687,8 @@ void DiffView::Wheel(float n, bool horizontal, unsigned mods) {
 
 bool DiffView::KeyDown(UINT vk, unsigned mods) {
   bool ctrl = mods & MOD_CTRL_, shift = mods & MOD_SHIFT_, alt = mods & MOD_ALT_;
+  if (vk == VK_CONTROL && mods == MOD_CTRL_ && hot_ && !selecting_) ProbeLink(lastX_, lastY_);
+  else if (vk != VK_CONTROL) ClearHover();
   double page = std::max(1, VisibleRows() - 1) * (double)lineH_;
   switch (vk) {
     case VK_UP: ScrollToY(scrollY_ - lineH_); return true;
@@ -1674,6 +1739,7 @@ bool DiffView::KeyDown(UINT vk, unsigned mods) {
 
 void DiffView::FocusChanged(bool f) {
   if (f && onFocus) onFocus();
+  if (!f) ClearHover();
   Invalidate();
 }
 
@@ -1830,6 +1896,7 @@ void DiffView::RunHunk(HunkAct a, int k) {
   hunk::Request q;
   q.op = a == kStage ? hunk::Op::Stage : a == kUnstage ? hunk::Op::Unstage : hunk::Op::Discard;
   q.path = doc_->diffPath;
+  q.from = doc_->diffFrom;
   auto st = git::RepoFor(q.path);
   if (!st->repo) return g_wb->Notify(L"找不到此文件所在的 Git 仓库。", 2);
   q.top = st->top;
@@ -1953,6 +2020,7 @@ void DiffView::RunLines(HunkAct a) {
   hunk::Request q;
   q.op = a == kStage ? hunk::Op::Stage : a == kUnstage ? hunk::Op::Unstage : hunk::Op::Discard;
   q.path = doc_->diffPath;
+  q.from = doc_->diffFrom;
   auto st = git::RepoFor(q.path);
   if (!st->repo) return g_wb->Notify(L"找不到此文件所在的 Git 仓库。", 2);
   q.top = st->top;
@@ -2353,6 +2421,7 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     return s;
   }
   if (op == L"diff.info") return info();
+  if (op == L"diff.labels") return doc_->diffLeftLabel + L" | " + doc_->diffRightLabel;  // what stands above the sides
   if (op == L"diff.next" || op == L"diff.prev") {
     NextChange(op == L"diff.next" ? 1 : -1);
     return info();
@@ -2363,10 +2432,10 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     else SetInline(!inline_);
     return info();
   }
-  if (op == L"diff.click") {  // diff.click x y [dbl] [shift] [right] (DIPs, relative to the view)
+  if (op == L"diff.click") {  // diff.click x y [dbl] [shift] [ctrl] [right] (DIPs, relative to the view)
     auto v = nums();
-    if (v.size() < 2) return L"error: diff.click x y [dbl] [shift] [right]";
-    unsigned mods = has(L"shift") ? MOD_SHIFT_ : 0;
+    if (v.size() < 2) return L"error: diff.click x y [dbl] [shift] [ctrl] [right]";
+    unsigned mods = (has(L"shift") ? MOD_SHIFT_ : 0) | (has(L"ctrl") ? MOD_CTRL_ : 0);
     MouseDown(v[0], v[1], has(L"right") ? 1 : 0, mods, has(L"dbl"));
     MouseUp(v[0], v[1], 0, mods);
     return info();
@@ -2531,11 +2600,11 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     RunLines(a);
     return Format(L"ok busy=%d", hunkBusy_);
   }
-  if (op == L"diff.move") {  // diff.move x y: the mouse over a point (hover state)
+  if (op == L"diff.move") {  // diff.move x y [ctrl]: the mouse over a point (hover state)
     auto v = nums();
-    if (v.size() < 2) return L"error: diff.move x y";
-    MouseMove(v[0], v[1], 0);
+    if (v.size() < 2) return L"error: diff.move x y [ctrl]";
+    MouseMove(v[0], v[1], has(L"ctrl") ? MOD_CTRL_ : 0);
     return Format(L"hover=%d/%d", hoverHunk_, hoverAct_);
   }
-  return L"error: unknown diff op " + op;
+  return NavRemote(op, arg);
 }

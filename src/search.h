@@ -5,6 +5,27 @@
 #include "findbar.h"
 #include "pane.h"
 
+namespace renaming {
+class View;
+}
+
+// The writing half of replace in files, for whoever has the places already (rename.h): one file, one atomic write, with
+// everything the search view's replace does (every place compared first, encoding / BOM / line ends kept, the content
+// before kept in local history).
+namespace filereplace {
+struct Edit {
+  int line = 0, col = 0, len = 0;  // 1-based line, UTF-16
+  wstring text, with;              // what has to be there, and what takes its place
+};
+struct Result {
+  wstring error;     // not empty: nothing was written
+  int replaced = 0;
+};
+// Any thread. `same` gets the file's text now (UTF-8, no BOM); false: not the one the places are from, nothing is
+// written. Nothing is written either when one of the places is not what it was.
+Result Write(const wstring& path, const std::vector<Edit>& edits, const std::function<bool(const string& utf8)>& same);
+}  // namespace filereplace
+
 class SearchView : public Pane {
  public:
   SearchView();
@@ -16,7 +37,10 @@ class SearchView : public Pane {
   void Start();  // runs the current query
   void SearchWord(const wstring& word);  // whole word, case sensitive (find references)
   // A multi-file replace is running on a worker thread (UI thread only).
-  bool Replacing() const { return replacing_; }
+  bool Replacing() const;
+  // The preview of a rename (rename.h), over the whole view as long as it is there; made when asked for.
+  renaming::View* RenamePreview(bool make = true);
+  void CloseRename();
   // Asks a running replace to stop after the file it is writing (never mid-file). The worker still reports back: the
   // files done so far are reflected in the list and Replacing() turns false then.
   void CancelReplace();
@@ -52,6 +76,7 @@ class SearchView : public Pane {
 
  private:
   std::unique_ptr<TextInput> query_, replace_, include_, exclude_;
+  std::unique_ptr<renaming::View> rename_;
   FindOpts opts_;
   bool showFilters_ = false, showReplace_ = false;
   std::vector<FileResult> results_;
@@ -65,7 +90,7 @@ class SearchView : public Pane {
   wstring error_;
   std::shared_ptr<std::atomic<bool>> cancel_;
   int hover_ = -1, sel_ = -1, hoverToggle_ = -1, hoverAction_ = -1, hoverRowAct_ = -1;
-  bool hoverSum_ = false;  // over the summary line
+  int hoverSum_ = 0;  // over the summary line (1), over the outcome of the last replace (2)
   float scroll_ = 0;
   ScrollBar vbar_;
   // what the current results were searched with: replace re-matches with exactly this
@@ -79,7 +104,7 @@ class SearchView : public Pane {
   int replaceTotal_ = 0;
   std::shared_ptr<std::atomic<int>> replaceDone_;
   std::shared_ptr<std::atomic<bool>> replaceCancel_;
-  wstring status_;  // outcome of the last replace
+  wstring status_, statusTip_;  // outcome of the last replace; in full, on several lines
   bool statusBad_ = false;
 
   enum class DirtyMode { Ask, Save, Skip };

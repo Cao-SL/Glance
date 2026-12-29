@@ -122,7 +122,7 @@ class Ask : public Ctx {
     std::vector<DH> v;
     const bool make = E(call).kind == ExprKind::New || E({call.f, E(call).a}).kind == ExprKind::Base;
     bool lost = w.call.sigs.empty();
-    for (auto& s : w.call.sigs) {
+    for (auto& s : w.call.open.empty() ? w.call.sigs : w.call.open) {
       if (s.d) Put(v, s.d);
       else if (!s.cls && !s.n) lost = true;
     }

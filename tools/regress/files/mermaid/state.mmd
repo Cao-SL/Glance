@@ -1,0 +1,9 @@
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Busy : start
+  state Busy {
+    [*] --> Reading
+    Reading --> Writing
+  }
+  Busy --> Idle : stop
+  Busy --> [*]

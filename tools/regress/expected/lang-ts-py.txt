@@ -1,0 +1,277 @@
+## TypeScript: parsing and index
+  ts\lib.ts: ok bytes=221
+    stub:   decls=3 types=2 imports=0 idents=8 exprs=0 refs=0 errors=0
+    bodies: decls=3 types=3 imports=0 idents=8 exprs=37 refs=21 errors=0
+  ts\m.ts: ok bytes=161
+    stub:   decls=6 types=8 imports=0 idents=7 exprs=0 refs=0 errors=0
+    bodies: decls=8 types=8 imports=0 idents=7 exprs=8 refs=14 errors=0
+  ts\main.ts: ok bytes=239
+    stub:   decls=4 types=2 imports=2 idents=15 exprs=0 refs=0 errors=0
+    bodies: decls=10 types=2 imports=2 idents=15 exprs=27 refs=25 errors=0
+  files=3 decls=11
+## TypeScript: go to definition
+  1:pick -> m.ts:2:21 | export function pick(items: Item[], id: number): Item | undefined {
+  2:Item -> m.ts:1:22 | export interface Item { id: number; label: string }
+  3:pick -> m.ts:2:21 | export function pick(items: Item[], id: number): Item | undefined {
+  4:one -> main.ts:3:10 | const one = pick(all, 1);
+  4:label -> m.ts:1:42 | export interface Item { id: number; label: string }
+  4:toUpperCase -> <library>\lib.es5.d.ts | toUpperCase(): string;
+  5:addEventListener -> <library>\lib.dom.d.ts | addEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
+  5:log -> <library>\lib.dom.d.ts | log(...data: any[]): void;
+  6:map -> <library>\lib.es5.d.ts | map<U>(callbackfn: (value: T, index: number, array: T[]) => U, thisArg?: any): U[];
+## TypeScript: type definition, references
+  3:one -> m.ts:1:22 | export interface Item { id: number; label: string }
+  2:pick -> 3 in a list: export function [pick](items: Item[], id: number): Item | undefined { | m.ts:2 D ; import { [pick], Item } from "./m"; | main.ts:1 ; const one = [pick](all, 1); | main.ts:3
+  1:label -> 4 in a list: export interface Item { id: number; [label]: string } | m.ts:1 D ; const all: Item[] = [{ id: 1, [label]: "a" }]; | main.ts:2 ; const up = one!.[label].toUpperCase(); | main.ts:4 ; const names = all.map(i => i.[label]); | main.ts:6
+  1:id -> 3 in a list: export interface Item { [id]: number; label: string } | m.ts:1 D ; return items.find(i => i.[id] === id); | m.ts:3 ; const all: Item[] = [{ [id]: 1, label: "a" }]; | main.ts:2
+## TypeScript: hover
+  3:one -> const one: Item | undefined
+  4:toUpperCase -> (method) String.toUpperCase(): string /  / Converts all the alphabetic characters in a string to uppercase.
+  6:names -> const names: string[]
+## TypeScript: completion
+  one!. -> id label
+  up. -> toString charAt charCodeAt concat indexOf lastIndexOf localeCompare match replace search slice split
+  document. -> URL activeViewTransition alinkColor all anchors applets bgColor body characterSet charset compatMode contentType
+## TypeScript: every name
+  ok files=3
+  ok refs=25 answered=25
+  1:10 pick -> m.ts:2:17 Function function pick(items: Item[], id: number)
+  1:16 Item -> m.ts:1:18 Interface interface Item
+  1:28 "./m" -> m.ts:1:1 Namespace "m.ts"
+  2:7 all -> main.ts:2:7 Variable all
+  2:12 Item -> m.ts:1:18 Interface interface Item
+  2:24 id -> m.ts:1:25 Field Item.id
+  2:31 label -> m.ts:1:37 Field Item.label
+  3:7 one -> main.ts:3:7 Variable one
+  3:13 pick -> m.ts:2:17 Function function pick(items: Item[], id: number)
+  3:18 all -> main.ts:2:7 Variable all
+  4:7 up -> main.ts:4:7 Variable up
+  4:12 one -> main.ts:3:7 Variable one
+  4:17 label -> m.ts:1:37 Field Item.label
+  4:23 toUpperCase -> <library>\lib.es5.d.ts Method String.toUpperCase()
+  5:1 document -> <library>\lib.dom.d.ts Variable document
+  5:10 addEventListener -> <library>\lib.dom.d.ts Method Document.addEventListener(type: K, listener: (..) => any, options?: boolean | AddEventListenerOptions)
+  5:42 console -> <library>\lib.dom.d.ts Variable console
+  5:50 log -> <library>\lib.dom.d.ts Method Console.log(...data: any[])
+  5:54 up -> main.ts:4:7 Variable up
+  6:7 names -> main.ts:6:7 Variable names
+  6:15 all -> main.ts:2:7 Variable all
+  6:19 map -> <library>\lib.es5.d.ts Method Array.map(callbackfn: (..) => U, thisArg?: any)
+  6:23 i -> main.ts:6:23 Param i
+  6:28 i -> main.ts:6:23 Param i
+  6:30 label -> m.ts:1:37 Field Item.label
+  ok files=3
+  ok refs=14 answered=14
+  1:18 Item -> m.ts:1:18 Interface interface Item
+  1:25 id -> m.ts:1:25 Field Item.id
+  1:37 label -> m.ts:1:37 Field Item.label
+  2:17 pick -> m.ts:2:17 Function function pick(items: Item[], id: number)
+  2:22 items -> m.ts:2:22 Param items
+  2:29 Item -> m.ts:1:18 Interface interface Item
+  2:37 id -> m.ts:2:37 Param id
+  2:50 Item -> m.ts:1:18 Interface interface Item
+  3:10 items -> m.ts:2:22 Param items
+  3:16 find -> <library>\lib.es2015.core.d.ts Method Array.find(predicate: (..) => unknown, thisArg?: any)
+  3:21 i -> m.ts:3:21 Param i
+  3:26 i -> m.ts:3:21 Param i
+  3:28 id -> m.ts:1:25 Field Item.id
+  3:35 id -> m.ts:2:37 Param id
+## TypeScript: overloads in several files of the library
+  ok files=3
+  ok refs=21 answered=21
+  1:15 text -> lib.ts:1:15 Variable text
+  1:29 any1 -> lib.ts:1:29 Variable any1
+  2:1 text -> lib.ts:1:15 Variable text
+  2:6 replace -> <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replaceValue: string)
+  3:1 text -> lib.ts:1:15 Variable text
+  3:6 replace -> <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replaceValue: string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replaceValue: string)
+  4:1 text -> lib.ts:1:15 Variable text
+  4:6 replace -> <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replaceValue: string)
+  4:14 any1 -> lib.ts:1:29 Variable any1
+  4:20 any1 -> lib.ts:1:29 Variable any1
+  5:7 later -> lib.ts:5:7 Variable later
+  5:15 text -> lib.ts:1:15 Variable text
+  5:20 replace -> <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replaceValue: string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replacer: (..) => string) | <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replaceValue: string) | <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replacer: (..) => string)
+  6:8 concat -> <library>\lib.es5.d.ts Method Array.concat(...items: T | ConcatArray<T>[])
+  7:1 Array -> <library>\lib.es5.d.ts Interface interface Array | <library>\lib.es5.d.ts Variable Array | <library>\lib.es2015.core.d.ts Interface interface Array | <library>\lib.es2015.iterable.d.ts Interface interface Array | <library>\lib.es2015.symbol.wellknown.d.ts Interface interface Array | <library>\lib.es2016.array.include.d.ts Interface interface Array | <library>\lib.es2019.array.d.ts Interface interface Array | <library>\lib.es2022.array.d.ts Interface interface Array | <library>\lib.es2023.array.d.ts Interface interface Array
+  7:7 from -> <library>\lib.es2015.iterable.d.ts Method ArrayConstructor.from(iterable: Iterable<T> | ArrayLike<T>)
+  7:16 Set -> <library>\lib.es2015.collection.d.ts Interface interface Set | <library>\lib.es2015.collection.d.ts Variable Set | <library>\lib.es2015.iterable.d.ts Interface interface Set | <library>\lib.es2015.symbol.wellknown.d.ts Interface interface Set | <library>\lib.es2025.collection.d.ts Interface interface Set | <library>\lib.es2015.collection.d.ts Constructor SetConstructor.constructor(values?: T[] | null)
+  8:1 text -> lib.ts:1:15 Variable text
+  8:6 replace -> <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replaceValue: string) | <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replacer: (..) => string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replaceValue: string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replacer: (..) => string)
+  9:1 text -> lib.ts:1:15 Variable text
+  9:6 replace -> <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replaceValue: string) | <library>\lib.es2015.symbol.wellknown.d.ts Method String.replace(searchValue: {..}, replacer: (..) => string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replaceValue: string) | <library>\lib.es5.d.ts Method String.replace(searchValue: string | RegExp, replacer: (..) => string)
+## Python: parsing and index
+  py\main.py: ok bytes=380
+    stub:   decls=8 types=3 imports=7 idents=24 exprs=0 refs=0 errors=0
+    bodies: decls=11 types=3 imports=7 idents=24 exprs=67 refs=45 errors=0
+  py\names.py: ok bytes=122
+    stub:   decls=3 types=0 imports=9 idents=10 exprs=0 refs=0 errors=0
+    bodies: decls=3 types=0 imports=9 idents=10 exprs=15 refs=21 errors=0
+  py\pkg\__init__.py: ok bytes=34
+    stub:   decls=0 types=0 imports=3 idents=3 exprs=0 refs=0 errors=0
+    bodies: decls=0 types=0 imports=3 idents=3 exprs=0 refs=3 errors=0
+  py\pkg\api.pyi: ok bytes=134
+    stub:   decls=2 types=2 imports=7 idents=11 exprs=0 refs=0 errors=0
+    bodies: decls=2 types=2 imports=7 idents=11 exprs=1 refs=14 errors=0
+  py\pkg\plain.py: ok bytes=106
+    stub:   decls=1 types=0 imports=5 idents=7 exprs=0 refs=0 errors=0
+    bodies: decls=1 types=0 imports=5 idents=7 exprs=2 refs=8 errors=0
+  py\pkg\shapes.py: ok bytes=538
+    stub:   decls=19 types=8 imports=3 idents=20 exprs=0 refs=0 errors=0
+    bodies: decls=19 types=8 imports=3 idents=20 exprs=38 refs=48 errors=0
+  files=6 decls=24
+## Python: go to definition
+  2:Circle -> shapes.py:18:13 | class Circle(Shape):
+  3:Point -> shapes.py:28:12 | class Point:
+  6:list -> <library>\builtins.pyi | class list(MutableSequence[_T]):
+  9:area -> shapes.py:11:13 | def area(self) -> float:
+  14:Circle -> shapes.py:18:13 | class Circle(Shape):
+  15:describe -> shapes.py:14:17 | def describe(self) -> str:
+  17:name -> shapes.py:9:18 | self.name = name
+  18:join -> 3 in a list: def join(path, *paths) | <library>\ntpath.pyi ; def join(path, *paths) | <library>\ntpath.pyi ; def join(path, *paths) | <library>\ntpath.pyi |
+  19:strip -> 2 in a list: def str.strip(self, chars) | <library>\builtins.pyi ; def str.strip(self, chars) | <library>\builtins.pyi |
+  20:biggest -> main.py:6:12 | def biggest(items: list[Shape]) -> Shape:
+## Python: references, implementations
+  5:Shape -> 6 in a list: class [Shape]: | pkg\shapes.py:5 D ; class Circle([Shape]): | pkg\shapes.py:18 ; from pkg import Circle, [Shape] | main.py:2 ; def biggest(items: list[[Shape]]) -> Shape: | main.py:6 ; def biggest(items: list[Shape]) -> [Shape]: | main.py:6 ; from .shapes import [Shape], Circle | pkg\__init__.py:1
+  11:area -> 4 in a list: def [area](self) -> float: | pkg\shapes.py:11 D ; return self.name.upper() + " " + str(self.[area]()) | pkg\shapes.py:15 ; if it.[area]() > best.area(): | main.py:9 ; if it.area() > best.[area](): | main.py:9
+  5:Shape -> shapes.py:18:13 | class Circle(Shape):
+## Python: hover
+  15:describe -> def Shape.describe(self) -> str
+  19:strip -> def str.strip(self: LiteralString, chars: LiteralString | None = None) -> LiteralString / def str.strip(self, chars: str | None = None) -> str
+  20:biggest -> def biggest(items: list[Shape]) -> Shape
+  14:c -> (variable) c: Circle
+## Python: completion
+  c. -> r area name describe __init__ __doc__ __dict__ __module__ __annotations__ __class__ __new__ __setattr__
+  text. -> capitalize casefold center count encode endswith expandtabs find format format_map index isalnum
+  p. -> x y __doc__ __dict__ __module__ __annotations__ __class__ __init__ __new__ __setattr__ __delattr__ __eq__
+  os.path. -> join exists splitext
+## Python: what a module only imports is not offered, and is still found
+  os.path. -> join
+  os. -> path
+  pkg.api. -> run re Circle
+  pkg.plain. -> own Circle
+  ok files=6
+  ok refs=21 answered=21
+  1:8 os -> <library>\__init__.pyi Namespace module os
+  1:11 path -> <library>\ntpath.pyi Namespace module ntpath
+  2:8 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  2:12 api -> pkg\api.pyi:1:1 Namespace module pkg.api
+  3:8 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  3:12 plain -> pkg\plain.py:1:1 Namespace module pkg.plain
+  4:6 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  4:10 api -> pkg\api.pyi:1:1 Namespace module pkg.api
+  4:21 sys -> <library>\__init__.pyi Namespace module sys
+  5:1 a -> names.py:5:1 Variable a
+  5:5 os -> <library>\__init__.pyi Namespace module os
+  5:8 path -> <library>\__init__.pyi Variable path
+  5:13 sys -> <library>\__init__.pyi Namespace module sys
+  6:1 b -> names.py:6:1 Variable b
+  6:5 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  6:9 api -> pkg\api.pyi:1:1 Namespace module pkg.api
+  6:13 sys -> <library>\__init__.pyi Namespace module sys
+  7:1 c -> names.py:7:1 Variable c
+  7:5 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  7:9 plain -> pkg\plain.py:1:1 Namespace module pkg.plain
+  7:15 math -> <library>\__init__.pyi Namespace module math
+## Python: every name
+  ok files=6
+  ok refs=45 answered=45
+  1:8 os -> <library>\__init__.pyi Namespace module os
+  2:6 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  2:17 Circle -> pkg\shapes.py:18:7 Class class Circle
+  2:25 Shape -> pkg\shapes.py:5:7 Class class Shape
+  3:6 pkg -> pkg\__init__.py:1:1 Namespace module pkg
+  3:10 shapes -> pkg\shapes.py:1:1 Namespace module pkg.shapes
+  3:24 Point -> pkg\shapes.py:28:7 Class class Point
+  6:5 biggest -> main.py:6:5 Function def biggest(items)
+  6:13 items -> main.py:6:13 Param biggest.items
+  6:20 list -> <library>\builtins.pyi Class class list
+  6:25 Shape -> pkg\shapes.py:5:7 Class class Shape
+  6:36 Shape -> pkg\shapes.py:5:7 Class class Shape
+  7:5 best -> main.py:7:5 Local biggest.best
+  7:12 items -> main.py:6:13 Param biggest.items
+  8:9 it -> main.py:8:9 Local biggest.it
+  8:15 items -> main.py:6:13 Param biggest.items
+  9:12 it -> main.py:8:9 Local biggest.it
+  9:15 area -> pkg\shapes.py:11:9 Method def Shape.area(self)
+  9:24 best -> main.py:7:5 Local biggest.best
+  9:29 area -> pkg\shapes.py:11:9 Method def Shape.area(self)
+  10:13 best -> main.py:7:5 Local biggest.best
+  10:20 it -> main.py:8:9 Local biggest.it
+  11:12 best -> main.py:7:5 Local biggest.best
+  14:1 c -> main.py:14:1 Variable c
+  14:5 Circle -> pkg\shapes.py:18:7 Class class Circle
+  15:1 print -> <library>\builtins.pyi Function def print(*values, sep, end, file, flush) | <library>\builtins.pyi Function def print(*values, sep, end, file, flush)
+  15:7 c -> main.py:14:1 Variable c
+  15:9 describe -> pkg\shapes.py:14:9 Method def Shape.describe(self)
+  16:1 p -> main.py:16:1 Variable p
+  16:5 Point -> pkg\shapes.py:28:7 Class class Point
+  17:1 names -> main.py:17:1 Variable names
+  17:10 s -> main.py:17:21 Local s
+  17:12 name -> pkg\shapes.py:9:14 Field Shape.name
+  17:21 s -> main.py:17:21 Local s
+  17:27 c -> main.py:14:1 Variable c
+  18:1 path -> main.py:18:1 Variable path
+  18:8 os -> <library>\__init__.pyi Namespace module os
+  18:11 path -> <library>\__init__.pyi Variable path
+  18:16 join -> <library>\ntpath.pyi Function def join(path, *paths) | <library>\ntpath.pyi Function def join(path, *paths) | <library>\ntpath.pyi Function def join(path, *paths)
+  19:1 text -> main.py:19:1 Variable text
+  19:8 path -> main.py:18:1 Variable path
+  19:13 strip -> <library>\builtins.pyi Method def str.strip(self, chars) | <library>\builtins.pyi Method def str.strip(self, chars)
+  20:1 b -> main.py:20:1 Variable b
+  20:5 biggest -> main.py:6:5 Function def biggest(items)
+  20:14 c -> main.py:14:1 Variable c
+  ok files=6
+  ok refs=48 answered=48
+  1:8 math -> <library>\__init__.pyi Namespace module math
+  2:6 dataclasses -> <library>\dataclasses.pyi Namespace module dataclasses
+  2:25 dataclass -> <library>\dataclasses.pyi Function def dataclass(cls, /, *, init, repr, eq, order, unsafe_hash, frozen, match_args, kw_only, slots, weakref_slot) | <library>\dataclasses.pyi Function def dataclass(cls, /, *, init, repr, eq, order, unsafe_hash, frozen, match_args, kw_only, slots, weakref_slot)
+  5:7 Shape -> pkg\shapes.py:5:7 Class class Shape
+  8:9 __init__ -> pkg\shapes.py:8:9 Method def Shape.__init__(self, name)
+  8:18 self -> pkg\shapes.py:8:18 Param Shape.__init__.self
+  8:24 name -> pkg\shapes.py:8:24 Param Shape.__init__.name
+  8:30 str -> <library>\builtins.pyi Class class str
+  9:9 self -> pkg\shapes.py:8:18 Param Shape.__init__.self
+  9:14 name -> pkg\shapes.py:9:14 Field Shape.name
+  9:21 name -> pkg\shapes.py:8:24 Param Shape.__init__.name
+  11:9 area -> pkg\shapes.py:11:9 Method def Shape.area(self)
+  11:14 self -> pkg\shapes.py:11:14 Param Shape.area.self
+  11:23 float -> <library>\builtins.pyi Class class float
+  12:15 NotImplementedError -> <library>\builtins.pyi Class class NotImplementedError
+  14:9 describe -> pkg\shapes.py:14:9 Method def Shape.describe(self)
+  14:18 self -> pkg\shapes.py:14:18 Param Shape.describe.self
+  14:27 str -> <library>\builtins.pyi Class class str
+  15:16 self -> pkg\shapes.py:14:18 Param Shape.describe.self
+  15:21 name -> pkg\shapes.py:9:14 Field Shape.name
+  15:26 upper -> <library>\builtins.pyi Method def str.upper(self) | <library>\builtins.pyi Method def str.upper(self)
+  15:42 str -> <library>\builtins.pyi Class class str
+  15:46 self -> pkg\shapes.py:14:18 Param Shape.describe.self
+  15:51 area -> pkg\shapes.py:11:9 Method def Shape.area(self)
+  18:7 Circle -> pkg\shapes.py:18:7 Class class Circle
+  18:14 Shape -> pkg\shapes.py:5:7 Class class Shape
+  19:9 __init__ -> pkg\shapes.py:19:9 Method def Circle.__init__(self, r)
+  19:18 self -> pkg\shapes.py:19:18 Param Circle.__init__.self
+  19:24 r -> pkg\shapes.py:19:24 Param Circle.__init__.r
+  19:27 float -> <library>\builtins.pyi Class class float
+  20:9 super -> <library>\builtins.pyi Class class super
+  20:17 __init__ -> pkg\shapes.py:8:9 Method def Shape.__init__(self, name)
+  21:9 self -> pkg\shapes.py:19:18 Param Circle.__init__.self
+  21:14 r -> pkg\shapes.py:21:14 Field Circle.r
+  21:18 r -> pkg\shapes.py:19:24 Param Circle.__init__.r
+  23:9 area -> pkg\shapes.py:23:9 Method def Circle.area(self)
+  23:14 self -> pkg\shapes.py:23:14 Param Circle.area.self
+  23:23 float -> <library>\builtins.pyi Class class float
+  24:16 math -> <library>\__init__.pyi Namespace module math
+  24:21 pi -> <library>\__init__.pyi Variable pi
+  24:26 self -> pkg\shapes.py:23:14 Param Circle.area.self
+  24:31 r -> pkg\shapes.py:21:14 Field Circle.r
+  27:2 dataclass -> <library>\dataclasses.pyi Function def dataclass(cls, /, *, init, repr, eq, order, unsafe_hash, frozen, match_args, kw_only, slots, weakref_slot) | <library>\dataclasses.pyi Function def dataclass(cls, /, *, init, repr, eq, order, unsafe_hash, frozen, match_args, kw_only, slots, weakref_slot)
+  28:7 Point -> pkg\shapes.py:28:7 Class class Point
+  29:5 x -> pkg\shapes.py:29:5 Field Point.x
+  29:8 float -> <library>\builtins.pyi Class class float
+  30:5 y -> pkg\shapes.py:30:5 Field Point.y
+  30:8 float -> <library>\builtins.pyi Class class float
+## index agrees with the files
+  same files=6 listed=6 notStored=0 stale=0 different=0 malformed=0 tables=ok
+## ends
+  ended: 0

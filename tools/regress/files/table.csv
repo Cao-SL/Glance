@@ -1,0 +1,7 @@
+name,amount,city,note
+Ann,10,Berlin,"first, with a comma"
+Bob,9,Paris,"two
+lines"
+Cid,100,上海,"a ""quoted"" word"
+Dan,,Berlin,no amount
+Eve,-3.5,Rome,

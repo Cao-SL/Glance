@@ -1,0 +1,166 @@
+## outline
+  doc=doc.md status=ok rows=3 nodes=3 sort=pos follow=1 filter= sel=0 active=0 computing=0 source=editor
+  0	0	标题	Sample document	1	-	AS
+  1	1	标题	Second part	6	.
+  2	1	标题	中文标题	42	.
+## blocks of the preview
+  blocks=19 units=26 partial=0 chars=355
+  0 heading slug=sample-document | Sample document
+  1 para | A paragraph with bold, italic, code, struck and a link. 中文段落
+  2 heading slug=second-part | Second part
+  3 para | one
+  4 para | two
+  5 para | nested
+  6 para | done
+  7 para | open
+  8 para | A quotation over two lines.
+  9 table align=lrc |
+  10 code lang=js lexer=javascript tokens: // a comment=#008000 const=#0000FF answer=fg ==fg 42=#098658 ;=fg runs=9 | // a comment\nconst answer = 42;
+  11 code lang=mermaid lexer=- | flowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Go]\n  B
+  12 para | Inline math ￼ and a block:
+  13 math | ￼
+  14 para | ￼ ￼
+  15 hr |
+  16 heading slug=中文标题 | 中文标题
+  17 para center | centered
+  18 para | The word needle is here, and Needle again.
+## images, mathematics, diagrams
+  square.png ready 8x8 nat=8x8
+  missing.png missing nat=0x0 label=图片不存在: missing.png
+  formulas=2 errors=0
+  12.12 inline ok  | a^2 + b^2 = c^2
+  13.0 block ok  | \int_0^1 x^2\,dx = \frac{1}{3}
+  1 block(s), 1 cached
+  ok
+## find in the preview
+  open=1 total=2 cur=1 line=46 text=[needle]
+  cur=2 line=46 text=[Needle]
+  case=1 total=1
+  total=2 line=3 text=[中文]
+  open=0
+## copy from the preview
+  # Sample document\n\nA paragraph with **bold**, *italic*, `code`, ~~struck~~ and a [link](other.md#second-part).\n中文段落，用于检查查找。\n\n## Second part\n\n- one\n- two\n  1. nested\n- [x] done\n- [ ] open\n\n> A quotation\n> over two lines.\n\n| Name | Amount | Note |\n|:-----|-------:|:----:|\n| tea  |      3 | hot  |\n| 咖啡 |     12 | cold |\n\n```js\n// a comment\nconst answer = 42;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Go]\n  B -->|no| A\n```\n\nInline math $a^2 + b^2 = c^2$ and a block:\n\n$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$\n\n![a square](square.png) ![not there](missing.png)\n\n---\n\n## 中文标题\n\n<div align="center">centered</div>\n\nThe word needle is here, and Needle again.
+  // a comment\nconst answer = 42;
+## a link to a heading of another file
+  tab=0.0 doc.md kind=text lang=markdown enc=UTF-8 eol=LF
+  tab=0.1 预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF
+  tab=0.2 *other.md kind=text lang=markdown enc=UTF-8 eol=LF
+## Mermaid: every kind of diagram, geometry checked
+  flowchart: flowchart ok
+  sequence: sequence ok
+  class: class ok
+  state: state ok
+  er: er ok
+  pie: pie ok
+  gantt: gantt ok
+  mindmap: mindmap ok
+  timeline: timeline ok
+  journey: journey ok
+  gitgraph: gitgraph ok
+  error: error error Mermaid 语法错误: 行 2: 连线后缺少节点
+  unknown: error error 不支持的 Mermaid 图类型: quadrantChart
+## Mermaid as SVG
+  ok 已保存 SVG: <run>\out.svg
+  texts: Done | Next line | no | Read the file | Repeat | Start | Stop | Store | Valid? | Work on it | yes
+## Markdown to HTML
+  ok  ; images=2 embedded=1 linked=0 diagrams=1 diagramErrors=0 maths=2 mathImages=2 title=Sample document
+  Sample document
+
+  A paragraph with bold, italic, code, struck and a link. 中文段落，用于检查查找。
+
+  Second part
+
+  • one
+  • two
+      1. nested
+  ☑ done
+  ☐ open
+
+  A quotation over two lines.
+
+  Name	Amount	Note
+  tea	3	hot
+  咖啡	12	cold
+
+  // a comment
+  const answer = 42;
+
+  [Mermaid 图]
+
+  Inline math $a^2 + b^2 = c^2$ and a block:
+
+  $$\int_0^1 x^2\,dx = \frac{1}{3}$$
+
+  a square not there
+
+  ────────
+
+  中文标题
+
+  centered
+
+  The word needle is here, and Needle again.
+  <article class="markdown-body">
+  <h1 id="sample-document">Sample document</h1>
+  <p>A paragraph with <strong>bold</strong>, <em>italic</em>, <code>code</code>, <s>struck</s> and a <a href="other.md#second-part">link</a>.
+  中文段落，用于检查查找。</p>
+  <h2 id="second-part">Second part</h2>
+  <ul>
+  <li>one</li>
+  <li>two<ol>
+  <li>nested</li>
+  </ol>
+  </li>
+  <li class="task"><input type="checkbox" disabled checked> done</li>
+  <li class="task"><input type="checkbox" disabled> open</li>
+  </ul>
+  <blockquote>
+  <p>A quotation
+  over two lines.</p>
+  </blockquote>
+  <table>
+  <thead>
+  <tr><th>Name</th><th>Amount</th><th>Note</th></tr>
+  </thead>
+  <tbody>
+  <tr><td>tea</td><td>3</td><td>hot</td></tr>
+  <tr><td>咖啡</td><td>12</td><td>cold</td></tr>
+  </tbody>
+  </table>
+  <pre><code class="language-js"><span>// a comment
+  </span><span>const</span> answer = <span>42</span>;</code></pre>
+  <div class="mermaid" data-mermaid="flowchart LR
+    A[Start] --&gt; B{Ready?}
+    B --&gt;|yes| C[Go]
+    B --&gt;|no| A"><svg/>
+  </div>
+  <p>Inline math <img src="data:..." width height alt="a^2 + b^2 = c^2" data-tex="a^2 + b^2 = c^2"> and a block:</p>
+  <p><span><img src="data:..." width height alt="\int_0^1 x^2\,dx = \frac{1}{3}" data-tex="\int_0^1 x^2\,dx = \frac{1}{3}" data-display="1"></span></p>
+  <p><img src="data:..." alt="a square" data-md-src="square.png"> <img src="missing.png" alt="not there"></p>
+  <hr>
+  <h2 id="中文标题">中文标题</h2>
+  <div align="center">centered</div>
+  <p>The word needle is here, and Needle again.</p>
+  </article>
+## HTML to Markdown
+  ok 160 bytes in ; omitted images 0
+  # Title
+
+  Some **bold** and [a link](https://example.com/a).
+
+  - one
+  - two
+    1. inner
+
+  | A | B |
+  | --- | --- |
+  | 1 | x \| y |
+
+  ```python
+  print("hi")
+  ```
+
+  > Quoted
+
+## ends
+  ended: 0

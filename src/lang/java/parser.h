@@ -4,6 +4,7 @@
 #pragma once
 #include "../frontend.h"
 #include "lexer.h"
+#include "lombok.h"
 
 namespace lang::java {
 
@@ -26,10 +27,11 @@ enum Prec : int {
 
 class Parser {
  public:
-  Parser(std::string_view text, const ParseOptions& opt, Unit& u);
+  Parser(std::string_view text, const ParseOptions& opt, Unit& u, const LombokConfig* config = nullptr);
   bool Run();
 
  private:
+  friend class Lombok;
   // ---- tokens
   const Token& Cur() const { return toks_[i_]; }
   const Token& T(uint32_t k) const { return toks_[i_ + k]; }  // k < 8
@@ -155,6 +157,7 @@ class Parser {
   struct Mods {
     uint32_t flags = 0;
     bool access = false, dflt = false;
+    uint32_t anns = 0, annCount = 0;  // in anns_
   };
   struct TypeCtx {
     DeclId decl = kNone;
@@ -182,7 +185,7 @@ class Parser {
   void ParseParams(ExprId lambda = 0);  // behind '(': eats the ')'
   void EndParams(DeclId first, Span visible);
   void ParseRecordHeader(TypeCtx& c);
-  void ParseFields(const TypeCtx& c, uint32_t flags, TypeId type, uint32_t start, Span doc);
+  void ParseFields(const TypeCtx& c, uint32_t flags, TypeId type, uint32_t start, Span doc, const Mods& m);
   void FunctionRest(DeclId fn, DeclId firstParam);
   void InitBlock(uint32_t start, bool isStatic);
   uint32_t FlagsFor(const TypeCtx* c, const Mods& m) const;
@@ -199,6 +202,23 @@ class Parser {
   };
   FnState EnterFn(DeclId fn);
   void LeaveFn(const FnState& s);
+
+  // ---- lombok.cpp
+  struct LomAnn {
+    uint8_t kind;
+    uint32_t at, name, args;  // tokens: the '@', the last part of the name, the '(' or 0
+  };
+  struct LomNoted {
+    DeclId decl;
+    uint32_t first, count;  // in anns_
+    bool init;
+  };
+  uint8_t LombokKind(uint32_t a, uint32_t b) const;
+  void NoteAnnotation();
+  void Note(DeclId d, const Mods& m, bool init = false) {
+    if (lombok_) noted_.push_back({d, m.anns, m.annCount, init});
+  }
+  void AddLombok();
 
   // ---- stmts.cpp
   struct ScopeState {
@@ -285,6 +305,11 @@ class Parser {
     DeclId local;
   };
   std::vector<Pattern> patterns_;
+  bool lombok_ = false;             // the file has something of Lombok: what follows is only kept then
+  int annDepth_ = 0;                // inside the arguments of an annotation
+  std::vector<LomAnn> anns_;
+  std::vector<LomNoted> noted_;     // types, fields, methods and parameters
+  const LombokConfig* config_ = nullptr;
 };
 
 }  // namespace lang::java
