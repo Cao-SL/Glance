@@ -5,7 +5,7 @@
 **定位**：写代码的事越来越多地交给 Claude、ChatGPT 这类助手，但总有一部分要自己动手——看它改了什么、比较两个版本、还原一处改动、挪文件、批量替换、提交。Glance 只把这些“需要人亲手做”的操作做好，编辑器里不内置任何 AI 功能，也因此保持轻量：助手在终端或浏览器里干活，Glance 在旁边负责查看、核对和收尾。
 
 - 技术栈：Win32 + Direct2D/DirectWrite 自绘界面 · Scintilla/Lexilla（编辑与 100+ 语言词法）· md4c（Markdown）· libvterm + ConPTY（终端）
-- 没有 WebView 和运行时依赖：单个约 10 MB 的 exe，使用静态 CRT
+- 没有 WebView 和运行时依赖：单个约 16 MB 的 exe，使用静态 CRT
 - 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。v0.1 是 Tauri 原型，保留在 git 标签 `tauri-prototype`
 
 ## 实测数据（Release，1280×820）
@@ -114,8 +114,8 @@ Windows 11 的右键菜单第一层只接受带签名包的扩展，所以“用
 安装包也可以不带界面运行：
 
 ```powershell
-Glance-0.6.0-setup.exe /S                      # 静默安装（升级时沿用上次的选择）
-Glance-0.6.0-setup.exe /S /D=D:\Tools\Glance /MENU=1 /STARTMENU=1 /DESKTOP=0 /PATH=0
+Glance-0.7.0-setup.exe /S                      # 静默安装（升级时沿用上次的选择）
+Glance-0.7.0-setup.exe /S /D=D:\Tools\Glance /MENU=1 /STARTMENU=1 /DESKTOP=0 /PATH=0
 & "$env:LOCALAPPDATA\Programs\Glance\uninstall.exe" /uninstall /S          # 静默卸载；加 /PURGE 同时删除设置和数据
 ```
 
