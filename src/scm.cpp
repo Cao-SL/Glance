@@ -677,19 +677,41 @@ static const wchar_t* kGroupNames[6] = {L"合并冲突", L"暂存的更改", L"�
 // submodules: the row icon, the actions "open its repository" and "initialize"
 constexpr wchar_t kIconSubmodule = 0xEAEC, kIconSubRepo = ic::Repo, kIconInit = ic::CloudDown;
 
+// Decoration letter of a file changed by a commit (T, a type change, is shown as modified).
+static wchar_t FileLetter(wchar_t l) { return l == L'T' ? L'M' : l; }
+
 // Decoration letter of a change as shown in `group`.
 static wchar_t ChangeLetter(int group, const git::Change& ch) {
   wchar_t l = group == 0 ? L'C' : group == 1 ? ch.x : (ch.x == L'?' ? L'U' : ch.y);
   return l == L'T' ? L'M' : l;
 }
 
-// Directory tree of one group's changes (tree view mode).
+// Directory tree of one group's changes, or of a commit's files (tree view mode).
 struct ScmView::TreeNode {
   wstring name;
   std::map<wstring, std::unique_ptr<TreeNode>> dirs;  // key: lower-case name (sorted)
-  std::vector<std::pair<wstring, int>> files;         // (lower-case name, change index)
+  std::vector<std::pair<wstring, int>> files;         // (lower-case name, index of the change / the commit's file)
   wchar_t best = 0;                                   // highest-priority decoration below
   int count = 0;
+
+  // `rel`: path relative to the repository root, backslash separated
+  void Add(const wstring& rel, wchar_t letter, int idx) {
+    wchar_t dl = letter == L'D' ? L'M' : letter;
+    auto parts = Split(rel, L'\\');
+    if (parts.empty()) return;
+    TreeNode* n = this;
+    for (size_t i = 0; i + 1 < parts.size(); i++) {
+      auto& d = n->dirs[Lower(parts[i])];
+      if (!d) {
+        d = std::make_unique<TreeNode>();
+        d->name = parts[i];
+      }
+      n = d.get();
+      n->count++;
+      if (git::Priority(dl) > git::Priority(n->best)) n->best = dl;
+    }
+    n->files.push_back({Lower(parts.back()), idx});
+  }
 };
 
 ScmView::ScmView() = default;
@@ -777,6 +799,7 @@ wstring ScmView::Key(const Row& r) const {
     case kHistory: return L"h";  // see HistoryCollapsed()
     case kCompare: return L"c|" + top;
     case kCompareFolder: return L"cf|" + top + L"|" + Lower(r.folder);
+    case kCommitFolder: return L"hf|" + log_[r.change].hash + L"|" + Lower(r.folder);  // each commit has its own
     default: return L"";
   }
 }
@@ -793,11 +816,12 @@ void ScmView::Toggle(int row) {
   Invalidate();
 }
 
-void ScmView::EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth) {
+void ScmView::EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth, int commit) {
+  const bool hist = commit >= 0;
   for (auto& [k, d0] : n.dirs) {
     const TreeNode* d = d0.get();
     Row r;
-    r.kind = kFolder, r.repo = repo, r.group = group, r.depth = depth;
+    r.kind = hist ? kCommitFolder : kFolder, r.repo = repo, r.group = group, r.depth = depth, r.change = commit;
     r.label = d->name;
     r.folder = prefix + d->name;
     while (d->files.empty() && d->dirs.size() == 1) {  // compact single-child chains, as VS Code does
@@ -807,15 +831,16 @@ void ScmView::EmitTree(int repo, int group, const TreeNode& n, const wstring& pr
     }
     r.letter = d->best, r.count = d->count;
     rows_.push_back(r);
-    if (!IsCollapsed(r)) EmitTree(repo, group, *d, r.folder + L"\\", depth + 1);
+    if (!IsCollapsed(r)) EmitTree(repo, group, *d, r.folder + L"\\", depth + 1, commit);
   }
   auto files = n.files;
   std::sort(files.begin(), files.end());
   const git::State& s = *repos_[repo];
   for (auto& [name, idx] : files) {
     Row r;
-    r.kind = kChange, r.repo = repo, r.group = group, r.depth = depth, r.change = idx;
-    r.letter = ChangeLetter(group, s.changes[idx]);
+    r.repo = repo, r.group = group, r.depth = depth;
+    if (hist) r.kind = kCommitFile, r.change = commit, r.file = idx, r.letter = FileLetter(log_[commit].files[idx].letter);
+    else r.kind = kChange, r.change = idx, r.letter = ChangeLetter(group, s.changes[idx]);
     rows_.push_back(r);
   }
 }
@@ -959,25 +984,7 @@ void ScmView::BuildRows() {
         continue;
       }
       TreeNode root;
-      for (auto* c : ch) {
-        int idx = (int)(c - s.changes.data());
-        wchar_t l = ChangeLetter(g, *c);
-        wchar_t dl = l == L'D' ? L'M' : l;
-        auto parts = Split(PathRel(c->path, s.top), L'\\');
-        if (parts.empty()) continue;
-        TreeNode* n = &root;
-        for (size_t i = 0; i + 1 < parts.size(); i++) {
-          auto& d = n->dirs[Lower(parts[i])];
-          if (!d) {
-            d = std::make_unique<TreeNode>();
-            d->name = parts[i];
-          }
-          n = d.get();
-          n->count++;
-          if (git::Priority(dl) > git::Priority(n->best)) n->best = dl;
-        }
-        n->files.push_back({Lower(parts.back()), idx});
-      }
+      for (auto* c : ch) root.Add(PathRel(c->path, s.top), ChangeLetter(g, *c), (int)(c - s.changes.data()));
       EmitTree(ri, g, root, L"", base + 1);
     }
     // submodules that are not checked out: each with its "初始化" action
@@ -1012,11 +1019,16 @@ void ScmView::BuildRows() {
     r.kind = kCommit, r.repo = cur, r.group = 3, r.depth = 1, r.change = i;
     rows_.push_back(r);
     if (!log_[i].expanded) continue;
+    if (tree_) {
+      TreeNode root;
+      for (int f = 0; f < (int)log_[i].files.size(); f++) root.Add(log_[i].files[f].path, FileLetter(log_[i].files[f].letter), f);
+      EmitTree(cur, 3, root, L"", 2, i);
+      continue;
+    }
     for (int f = 0; f < (int)log_[i].files.size(); f++) {
       Row fr;
       fr.kind = kCommitFile, fr.repo = cur, fr.group = 3, fr.depth = 2, fr.change = i, fr.file = f;
-      wchar_t l = log_[i].files[f].letter;
-      fr.letter = l == L'T' ? L'M' : l;
+      fr.letter = FileLetter(log_[i].files[f].letter);
       rows_.push_back(fr);
     }
   }
@@ -1337,7 +1349,7 @@ void ScmView::PaintGraph(Canvas& c, const Row& r, float y, float gx, int cap, D2
   const float rh = RowH(), ym = y + rh / 2, yb = y + rh, ry = rh / 2;
   const float K = 0.5523f, lw = 1.5f;
   const LogCommit& lc = r.kind == kMore ? log_.back() : log_[r.change];
-  if (r.kind != kCommit) {  // file rows of an expanded commit, "load more": the lanes running below the commit
+  if (r.kind != kCommit) {  // file and folder rows of an expanded commit, "load more": the lanes running below the commit
     std::vector<bool> done(std::min(lc.outLanes, cap), false);
     for (auto& s : lc.segs) {
       if (!s.bottom || std::min<int>(s.to, cap - 1) >= (int)done.size() || done[std::min<int>(s.to, cap - 1)]) continue;
@@ -1492,6 +1504,10 @@ void ScmView::HistoryHeaderMenu() {
   AppendMenuW(m, MF_STRING | (allBranches_ ? 0 : MF_CHECKED), 1, L"当前分支 (及其上游)");
   AppendMenuW(m, MF_STRING | (allBranches_ ? MF_CHECKED : 0), 2, L"所有分支");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  // the files of the commits; the same setting as the header's button (the changes above follow too)
+  AppendMenuW(m, MF_STRING | (tree_ ? 0 : MF_CHECKED), 4, L"以列表形式查看");
+  AppendMenuW(m, MF_STRING | (tree_ ? MF_CHECKED : 0), 5, L"以树形式查看");
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, 3, L"刷新");
   POINT p;
   GetCursorPos(&p);
@@ -1499,6 +1515,7 @@ void ScmView::HistoryHeaderMenu() {
   DestroyMenu(m);
   if (cmd == 1 || cmd == 2) SetAllBranches(cmd == 2);
   if (cmd == 3) git::Refresh(g_wb->root);
+  if (cmd == 4 || cmd == 5) SetTreeMode(cmd == 5);
 }
 
 // An expanded commit without file rows would look like nothing happened: say why.
@@ -1772,6 +1789,11 @@ std::vector<ScmView::MenuItem> ScmView::CommitMenu(int r) const {
     add(m, 3, L"复制路径", L"copy-path");
     sep();
   }
+  if (row.kind == kCommitFolder) {
+    add(m, 3, L"复制路径", L"copy-path");
+    add(m, 8, L"在文件资源管理器中显示", L"reveal", state_ && IsDir(PathJoin(state_->top, row.folder)));
+    sep();
+  }
   if (row.kind == kCommit && state_ && state_->repo) {
     git::Op op = state_->op;
     wstring opn = git::OpName(op);
@@ -1965,7 +1987,7 @@ std::vector<ScmView::MenuItem> ScmView::CommitMenu(int r) const {
 
 void ScmView::HistoryMenu(int r) {
   const Row row = rows_[r];
-  if (row.kind != kCommit && row.kind != kCommitFile) return;
+  if (row.kind != kCommit && row.kind != kCommitFile && row.kind != kCommitFolder) return;
   const LogCommit c = log_[row.change];
   std::function<HMENU(const std::vector<MenuItem>&)> build = [&](const std::vector<MenuItem>& v) {
     HMENU m = CreatePopupMenu();
@@ -1993,7 +2015,8 @@ void ScmView::HistoryMenu(int r) {
   if (cmd <= 0) return;
   if (!state_ || !state_->repo || !IEq(state_->top, top))
     return g_wb->Notify(L"菜单打开期间已切换到另一个仓库，没有执行任何操作。", 1);
-  wstring abs = row.kind == kCommitFile ? PathJoin(state_->top, c.files[row.file].path) : wstring();
+  wstring abs = row.kind == kCommitFile ? PathJoin(state_->top, c.files[row.file].path)
+                : row.kind == kCommitFolder ? PathJoin(state_->top, row.folder) : wstring();
   switch (cmd) {
     case 1: OpenCommitFile(c, c.files[row.file]); break;
     case 2:
@@ -2003,6 +2026,7 @@ void ScmView::HistoryMenu(int r) {
     case 3: SetClipboardText(hwnd, abs); break;
     case 5: SetClipboardText(hwnd, c.hash); break;
     case 6: SetClipboardText(hwnd, c.subject); break;
+    case 8: RevealInExplorer(abs); break;
     default: RunCommitCommand(c, (UINT)cmd, L"", &menu); break;
   }
 }
@@ -2051,9 +2075,25 @@ void ScmView::SelectRepo(int repo) {
 }
 
 void ScmView::SetTreeMode(bool tree) {
+  if (tree == tree_) return;
+  // the commit at the top of the history pane stays there: the rows of the expanded commits above it change
+  const float rh = RowH();
+  int top = histStart_ + 1 + (int)(histScroll_ / rh), commit = -1;
+  float into = 0;  // how far the pane is scrolled past that commit's row
+  if (top < (int)rows_.size() && rows_[top].kind != kMore) {
+    while (top > histStart_ && rows_[top].kind != kCommit) top--;
+    if (top > histStart_) commit = rows_[top].change, into = histScroll_ - (top - histStart_ - 1) * rh;
+  }
   tree_ = tree;
   settings::SetBool(L"scm", L"tree", tree);
   BuildRows();
+  for (int i = histStart_ + 1; commit >= 0 && i < (int)rows_.size(); i++) {
+    if (rows_[i].kind != kCommit || rows_[i].change != commit) continue;
+    int last = i;  // the commit's last row
+    while (last + 1 < (int)rows_.size() && rows_[last + 1].change == commit) last++;
+    histScroll_ = (i - histStart_ - 1) * rh + std::min(into, (last - i) * rh);
+    break;
+  }
   sel_ = -1;
   scroll_ = 0;
   ClampScroll();
@@ -2126,7 +2166,7 @@ void ScmView::RowActions(const Row& r, std::vector<wchar_t>& icons) const {
   if (r.kind == kHistory) icons = {ic::Filter, ic::Refresh};
   if (r.kind == kCommit) icons = {ic::Diff};
   if (r.kind == kCommitFile) icons = {ic::GoToFile};
-  if (r.kind == kHistory || r.kind == kCommit || r.kind == kCommitFile || r.kind == kMore) return;
+  if (r.kind == kHistory || r.kind == kCommit || r.kind == kCommitFile || r.kind == kCommitFolder || r.kind == kMore) return;
   if (r.group == 5) {  // uninitialized submodules: initialize (all / this one)
     icons = {kIconInit};
     return;
@@ -2247,7 +2287,7 @@ void ScmView::Paint(Canvas& c) {
     D2D1_COLOR_F rowBg = sel ? Over(t.sideBg, HasFocus() ? t.selected : t.selectedInactive) : hov ? Over(t.sideBg, t.hover) : t.sideBg;
     float x0 = 8 + r.depth * 12.f;
     float right = W() - 14 - (showActions ? 0 : 0);  // text limit; actions/badges sit right of it
-    if (Collapsible(r))
+    if (Collapsible(r) && r.kind != kCommitFolder)  // (that one sits right of the graph)
       c.Icon(IsCollapsed(r) ? ic::ChevronRight : ic::ChevronDown, x0 + 6, y + rh / 2, t.fg, gfx::Role::IconSmall);
     if (r.kind == kRepo) {
       bool cur = IEq(s.top, state_->top);
@@ -2297,15 +2337,22 @@ void ScmView::Paint(Canvas& c) {
       c.Text(lc.subject, nx, y, sw, rh, lc.flow < 0 ? t.fgMuted : t.fg, gfx::Fmt(gfx::Role::UI));
       wstring meta = lc.author + L" · " + lc.date;
       if (nx + nw + 8 + 30 < nx + sw) c.Text(meta, nx + nw + 8, y, nx + sw - (nx + nw + 8), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
-    } else if (r.kind == kCommitFile) {
+    } else if (r.kind == kCommitFile || r.kind == kCommitFolder) {
       const LogCommit& lc = log_[r.change];
-      const LogFile& lf = lc.files[r.file];
       int cap = GraphCap();
       PaintGraph(c, r, y, kGraphX, cap, rowBg);
+      float fx = kGraphX + std::max(1, std::min(lc.outLanes, cap)) * kLaneW + 8 + (r.depth - 2) * 12.f;
+      if (r.kind == kCommitFolder) {
+        c.Icon(IsCollapsed(r) ? ic::ChevronRight : ic::ChevronDown, fx + 6, y + rh / 2, t.fg, gfx::Role::IconSmall);
+        c.Text(r.label, fx + 16, y, std::max(0.f, W() - 30 - fx - 16), rh, t.fg, gfx::Fmt(gfx::Role::UI));
+        if (r.letter) c.FillRound(W() - 21, y + rh / 2 - 3, 6, 6, 3, git::DecoColor(r.letter));
+        return;  // (it has no actions)
+      }
+      if (tree_) fx += 10;  // icon below the folders' names, as in the changes
+      const LogFile& lf = lc.files[r.file];
       D2D1_COLOR_F col = git::DecoColor(r.letter);
       wstring name = PathName(lf.path);
-      wstring dir = PathParent(lf.path);
-      float fx = kGraphX + std::max(1, std::min(lc.outLanes, cap)) * kLaneW + 8;
+      wstring dir = tree_ ? wstring() : PathParent(lf.path);
       c.Icon(ic::File, fx + 6, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
       float nx = fx + 18, lim = W() - 30;
       float nw = gfx::TextWidth(name, gfx::Fmt(gfx::Role::UI));
@@ -2630,7 +2677,7 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
     if (k == kHistory) return HistoryHeaderMenu();
     if (k == kMore) return;
     if (k >= kCompare) return CompareRowMenu(r);
-    return k == kCommit || k == kCommitFile ? HistoryMenu(r) : RowMenu(r);
+    return k == kCommit || k == kCommitFile || k == kCommitFolder ? HistoryMenu(r) : RowMenu(r);
   }
   int a = HitAction(r, x);
   if (a >= 0) return DoAction(r, a);
@@ -2641,8 +2688,8 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
 wstring ScmView::Remote(const wstring& op, const wstring& arg) {
   if (op == L"state") {
     static const wchar_t* kinds[] = {L"group",   L"change",      L"folder",      L"repo",          L"history",
-                                     L"commit",  L"commitFile",  L"more",        L"subinit",       L"compare",
-                                     L"compareInfo", L"compareFile", L"compareFolder", L"compareMore"};
+                                     L"commit",  L"commitFile",  L"more",        L"subinit",       L"commitFolder",
+                                     L"compare", L"compareInfo", L"compareFile", L"compareFolder", L"compareMore"};
     wstring s;
     for (int i = 0; i < (int)rows_.size(); i++) {
       const Row& r = rows_[i];
@@ -2664,6 +2711,8 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
       else if (r.kind == kCommit) s += L" " + log_[r.change].abbrev + L" " + log_[r.change].subject;
       else if (r.kind == kCommitFile) s += wstring(L" ") + r.letter + L" " + log_[r.change].files[r.file].path;
       else if (r.kind == kFolder) s += L" " + r.folder;
+      else if (r.kind == kCommitFolder)
+        s += Format(L" %c %s depth=%d%s", r.letter ? r.letter : L'-', r.folder.c_str(), r.depth, IsCollapsed(r) ? L" collapsed" : L"");
       s += L"\n";
     }
     return s.empty() ? L"(no rows)" : s;
@@ -2691,6 +2740,10 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
                        (int)logLoaded_, (int)logBusy_, logApplyMs_, (int)log_.size(), (int)logMore_, GraphCap());
     for (int i = histStart_ + 1; i < (int)rows_.size(); i++) {
       const Row& r = rows_[i];
+      if (r.kind == kCommitFolder) {
+        s += Format(L"%d folder lanes=%d\n", i, log_[r.change].outLanes);
+        continue;
+      }
       if (r.kind == kCommitFile) {
         s += Format(L"%d file lanes=%d\n", i, log_[r.change].outLanes);
         continue;
@@ -2829,7 +2882,8 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
     size_t sp = arg.find(L' ');
     int r = _wtoi(arg.substr(0, sp).c_str());
     wstring rest = sp == wstring::npos ? L"" : Trim(arg.substr(sp + 1));
-    if (r < 0 || r >= (int)rows_.size() || (rows_[r].kind != kCommit && rows_[r].kind != kCommitFile)) return L"error: not a commit row";
+    if (r < 0 || r >= (int)rows_.size() || (rows_[r].kind != kCommit && rows_[r].kind != kCommitFile && rows_[r].kind != kCommitFolder))
+      return L"error: not a commit row";
     auto items = CommitMenu(r);
     if (op == L"menu") {
       wstring s;
@@ -2888,6 +2942,7 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
     const LogCommit c = log_[row.change];  // a copy: the action may reload the history
     if (id == 1) OpenCommitFile(c, c.files[row.file]);
     else if (id == 2) g_wb->OpenFile(PathJoin(state_->top, c.files[row.file].path));
+    else if (id == 8) RevealInExplorer(PathJoin(state_->top, row.folder));
     else RunCommitCommand(c, id, text);
     return L"ok";
   }

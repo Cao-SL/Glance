@@ -174,25 +174,26 @@ class ScmView : public Pane {
   bool KeyDown(UINT vk, unsigned mods) override;
 
  private:
-  // kHistory: header of the history section; kCommit / kCommitFile / kMore: its rows
+  // kHistory: header of the history section; kCommit / kCommitFile / kMore: its rows; kCommitFolder: a folder of a
+  // commit's files (tree mode)
   // kCompare: header of the branch comparison (group 4); kCompareInfo: its ahead/behind line; kCompareFile /
   // kCompareFolder: its files (tree mode: folders); kCompareMore: "N more files" (appended: existing kinds keep
   // their numbers)
-  // kSubInit: a submodule that is not initialized (group 5 of its repository); before kCompare, which starts the
-  // kinds of the comparison (`kind >= kCompare`)
+  // kSubInit: a submodule that is not initialized (group 5 of its repository). New kinds go before kCompare, which
+  // starts the kinds of the comparison (`kind >= kCompare`)
   enum Kind { kGroup, kChange, kFolder, kRepo, kHistory, kCommit, kCommitFile, kMore, kSubInit,
-              kCompare, kCompareInfo, kCompareFile, kCompareFolder, kCompareMore };
+              kCommitFolder, kCompare, kCompareInfo, kCompareFile, kCompareFolder, kCompareMore };
   struct Row {
     Kind kind = kGroup;
     int repo = 0;    // index into repos_
     int group = 0;   // 0 conflicts, 1 staged, 2 changes, 3 history, 4 branch comparison, 5 uninitialized submodules
-    int change = -1; // index into the repository's changes (kChange) or into log_ (kCommit, kCommitFile); into cmp_.files (kCompareFile); into submodules (kSubInit)
+    int change = -1; // index into the repository's changes (kChange) or into log_ (kCommit, kCommitFile, kCommitFolder); into cmp_.files (kCompareFile); into submodules (kSubInit)
     int count = 0;
     int depth = 0;
     int file = -1;       // kCommitFile: index into the commit's files
-    wchar_t letter = 0;  // decoration (kChange, kFolder, kCommitFile)
-    wstring folder;      // kFolder: path relative to the repository root
-    wstring label;       // kFolder: display name (compacted chains like "src/assets")
+    wchar_t letter = 0;  // decoration (kChange, kFolder, kCommitFile, kCommitFolder)
+    wstring folder;      // kFolder, kCommitFolder: path relative to the repository root
+    wstring label;       // kFolder, kCommitFolder: display name (compacted chains like "src/assets")
   };
   struct TreeNode;
   git::StatePtr state_;               // the selected repository (input box, commit, menus act on it)
@@ -462,13 +463,14 @@ class ScmView : public Pane {
   wstring Key(const Row& r) const;
   bool Collapsible(const Row& r) const {
     return r.kind == kGroup || r.kind == kFolder || r.kind == kRepo || r.kind == kHistory || r.kind == kCompare ||
-           r.kind == kCompareFolder;
+           r.kind == kCompareFolder || r.kind == kCommitFolder;
   }
   bool HistoryCollapsed() const { return collapsed_.count(L"h") > 0; }
   bool IsCollapsed(const Row& r) const { return collapsed_.count(Key(r)) > 0; }
   void Toggle(int row);
   void BuildRows();
-  void EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth);
+  // Rows of a tree of files: a group's changes, or (group 3) the files of the commit log_[commit].
+  void EmitTree(int repo, int group, const TreeNode& n, const wstring& prefix, int depth, int commit = -1);
   void SelectRepo(int repo);
   void UpdateCue();
   int HitRow(float y) const;
