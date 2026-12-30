@@ -111,7 +111,7 @@ Check 'lines in the editor: stage, revert' {
   Open 'changes\README.md' '3'
   $r = Wait 'view editor git.picked' 'base=2.* blocks=[1-9]'; $r
   $x = G 'view editor git.revertlines'
-  $x = Wait 'view editor git.picked' 'dirty=1'; $x
+  $x = Wait 'view editor git.picked' 'base=2 dirty=1'; $x
   G 'view editor conflict.text'
   Do-It 'text undo'
   G 'view editor conflict.text'

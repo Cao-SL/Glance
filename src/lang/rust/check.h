@@ -10,6 +10,7 @@
 #include <intrin.h>
 #include <condition_variable>
 #include <list>
+#include <shared_mutex>
 
 #include "expand.h"
 #include "project.h"
@@ -44,7 +45,22 @@ struct Info {
     DeclId d;
   };
   std::vector<Impl> impls;
+  std::vector<DeclId> macroUse;  // #[macro_use] mod x;
   std::vector<ExprId> parent;  // of an expression; with bodies only
+  std::vector<ExprId> bodyCalls;  // name!(..) in expressions
+  std::vector<uint32_t> idents;  // hashes of the names in the file, sorted; when it has calls
+
+  // What was worked out about it once and holds as long as it does (the tables above never change).
+  struct Kept {
+    std::shared_mutex mu;
+    uint64_t of = 0;  // of which project and crate the cfgs are
+    std::vector<std::pair<uint32_t, Tri>> cfgs;  // sorted; a declaration, an import with kImport
+    std::vector<std::weak_ptr<const MacroDef>> defs;  // of `macros`
+  };
+  static constexpr uint32_t kImport = 0x80000000u;
+  mutable Kept kept;
+  bool Cfg(uint32_t key, uint64_t of, Tri& out) const;
+  void KeepCfg(uint32_t key, uint64_t of, Tri v) const;
   Info(std::shared_ptr<const Unit> unit, std::shared_ptr<const string> t);
   size_t Bytes() const;
   const string& S(Atom a) const { return u->atoms[a]; }
@@ -93,9 +109,15 @@ class Store {
   void KeepDef(const wstring& key, const std::shared_ptr<const Unit>& u, const std::shared_ptr<const MacroDef>& d);
   bool FindMade(const wstring& key, const std::shared_ptr<const Unit>& u, const std::function<const Unit*(const wstring&)>& now, MadeFile& out);
   void KeepMade(const wstring& key, const std::shared_ptr<const Unit>& u, const Units& more, const MadeFile& m);
-  // where the parent of a file is, as it was found last
-  bool Parent(const wstring& file, wstring& parent);
-  void SetParent(const wstring& file, const wstring& parent);
+  // Where the parent of a file is, as it was found last. The rest holds for this Unit of the parent.
+  struct ParentOf {
+    wstring path;
+    std::weak_ptr<const Unit> u;
+    DeclId in = kNone, decl = kNone;  // see Check::Home
+    bool dirMod = true, included = false, dir = true;  // dir: the parent's own dirMod
+  };
+  bool Parent(const wstring& file, ParentOf& parent);
+  void SetParent(const wstring& file, ParentOf parent);
 
  private:
   struct Entry {
@@ -103,6 +125,7 @@ class Store {
     std::shared_ptr<const Info> v;
     size_t bytes;
   };
+  void Out(std::list<Entry>::iterator e);
   std::mutex mu_;
   struct MacroEntry {
     wstring key;
@@ -119,10 +142,11 @@ class Store {
   size_t macroBytes_ = 0;
   std::list<Entry> lru_;
   std::unordered_map<wstring, std::list<Entry>::iterator> at_;
+  std::unordered_map<const Unit*, std::list<Entry>::iterator> byUnit_;
   size_t bytes_ = 0;
   std::unordered_map<wstring, std::shared_ptr<const CrateIndex>> crates_;
   size_t crateBytes_ = 0;
-  std::unordered_map<wstring, wstring> parents_;
+  std::unordered_map<wstring, ParentOf> parents_;
   std::unordered_map<wstring, std::shared_ptr<std::mutex>> build_;
 };
 
@@ -230,14 +254,17 @@ class Check {
  public:
   Check(const Workspace& ws, FileId body, const std::atomic<bool>* cancel);
   // The body is what the call of a macro at `call` (its name) in `f` makes: for questions about names in there.
-  Check(const Workspace& ws, FileId f, uint32_t call, const std::atomic<bool>* cancel);
+  struct Call;
+  Check(const Workspace& ws, const Call& call, const std::atomic<bool>* cancel);
 
   // ---- macros (macros.cpp)
   struct Virtual {
     FileId f;         // the file with the call, and which it is
-    uint32_t import;
+    uint32_t import;  // kNone: a function, see Call
     std::shared_ptr<const Expansion> x;
     bool wrapped;     // what it was given are items that are known already
+    uint32_t pos = 0;         // of a function: where it is
+    DeclId outer = kNone;     // and the impl or trait it stands in: declaration 0 takes its place
   };
   const Virtual& MadeBy(FileId f) const { return made_[f - kMadeFiles]; }
   std::shared_ptr<const MacroDef> DefOf(const Item& macro);
@@ -249,10 +276,36 @@ class Check {
   struct Call {
     FileId f;
     uint32_t at;  // of the name of the macro (Unit and Unit with bodies count imports differently)
-  };
+    uint32_t len = 0;  // not 0: this is a function (or constant) of the file, with the macros written out that are called in it. at: where it
+  };                   // starts, behind its attributes
   // The calls in modules and impls that take this macro, itself or through others. false: there may be more.
-  bool CallsOf(const Item& macro, size_t limit, std::vector<Call>& out);
+  bool CallsOf(const Item& macro, size_t limit, std::vector<Call>& out, std::vector<string>* through = nullptr);  // through: gets the names of these macros
   uint32_t ImportAt(FileId f, uint32_t call);
+  // ---- macros called in functions (bodies.cpp)
+  Item WritesOut(ExprId call);  // the macro called there, when it is one that can be written out
+  // The functions of the body that take the macro, itself or through others.
+  void BodyCallsOf(const MacroDef& macro, const std::vector<string>& names, size_t limit, std::vector<Call>& out);
+  // The function or constant right in a module, impl or trait that this place of the body is in; kNone: none.
+  DeclId HolderAt(uint32_t pos);
+  bool WrittenOf(DeclId holder, Call& out);  // false: no macro is called in it that can be written out
+  const std::vector<Span>& LocalMacros();  // what is in the braces of macro_rules! in functions
+  bool Given(uint32_t pos);    // whether this is in what such a macro is given
+  bool GivenAbove(DeclId holder, uint32_t pos, std::string_view name);  // whether one in front of the place is given the name
+  // The places in a function that is written out which came from `pos` of a file, wherever in a token that is.
+  void ImagesOf(const wstring& path, uint32_t pos, std::vector<uint32_t>& ats);
+  bool SameHand(uint32_t a, uint32_t b);  // whether both places of the body were written by the same: the function, or one call of a macro
+  uint32_t ImageAt(uint32_t pos);  // where one can stand in it that stands there in the function; kNone: nowhere
+ private:
+  void Body(const Call& fn);
+
+ public:
+  // What stands for declaration `d` of `f`: the impl or trait a function that is written out is from.
+  Item OuterOf(FileId f, DeclId d) const { return !d && IsMade(f) && MadeBy(f).outer != kNone ? Item{Item::Decl, MadeBy(f).f, MadeBy(f).outer} : Item(); }
+  Item Up(const Item& i) {  // the declaration around; None: the file
+    const DeclId p = D(i).parent;
+    if (const Item o = OuterOf(i.f, p)) return o;
+    return p == kNone ? Item() : Item{Item::Decl, i.f, p};
+  }
   Item MacroNamed(FileId f, Span word);  // of a call written in a macro or in what one is given: name!
   bool Mentions(FileId f, uint32_t import, std::string_view name);  // in what a call is given
   Item MadeImpl(FileId f);  // what is made in an impl stands in one of its own
@@ -278,7 +331,10 @@ class Check {
   bool Is(const Item& i, DeclKind k) { return i.k == Item::Decl && i.d != kNone && D(i).kind == k; }
   bool IsModule(const Item& i) { return i.k == Item::Decl && (i.d == kNone || IsMod(D(i))); }
   bool Stop() { return stop_ || (stop_ = ++steps_ > limit_ || (cancel_ && *cancel_)); }
-  void MoreSteps() { steps_ = 0, stop_ = cancel_ && *cancel_; }
+  void MoreSteps() {
+    if (stop_) above_.clear(), implMacros_.clear();  // (some may be in part only)
+    steps_ = 0, stop_ = cancel_ && *cancel_;
+  }
 
   // ---- modules (names.cpp)
   struct Home {
@@ -303,6 +359,14 @@ class Check {
   Item ModuleFile(const Item& mod);           // of mod x;
   uint32_t CrateOf(FileId f) { return HomeOf(f).crate; }
   Item RootOf(uint32_t crate);
+  uint32_t StdCrate(std::string_view name) {  // core, alloc or std
+    uint32_t& c = std_[name[0] == 'c' ? 0 : name[0] == 'a' ? 1 : 2];
+    return c != kNone - 1 ? c : c = project->Std(name);
+  }
+  uint32_t std_[3] = {kNone - 1, kNone - 1, kNone - 1};
+  const Crate* CrateBy(uint32_t id);      // null: none
+  bool OwnCrate(uint32_t id) { return CrateBy(id) && crates_[id].own; }  // below the folder of the workspace
+  bool OwnFile(FileId f);
   // Behind a #[cfg]: No: it is false in this crate. Maybe: it needs a feature that is not on by itself.
   Tri On(const Item& i);
   bool Live(const Item& i) { return On(i) != Tri::No; }
@@ -323,6 +387,7 @@ class Check {
   void External(FileId f, std::string_view name, Items& out);
   Item MacroOf(FileId file, std::string_view name, int depth);  // of a #[macro_use] mod
   Item FindMacro(std::string_view name, const Item& scope, uint32_t pos);
+  Item FindMacro0(std::string_view name, const Item& scope, uint32_t pos);
   uint32_t TypeChildren(const Item& i, std::vector<DeclId>& out);  // its type and const parameters
   Item Child(const Item& of, std::string_view name, uint8_t ns);
   bool FitsNs(const Info& in, DeclId d, uint8_t ns);
@@ -344,6 +409,7 @@ class Check {
   T Apply(T t, const Subst& s, int depth = 0);
   T Lower(FileId f, TypeId t, const Item& scope, int depth = 0);
   bool LowerBound(FileId f, TypeId t, const Item& scope, Bound& out, int depth = 0);
+  Item TraitOf(FileId f, TypeId t, const Item& scope);  // the trait a bound names
   T SelfOf(const Item& scope);  // what Self is
   T TypeOfItem(const Item& i, const std::vector<T>* args);  // struct, enum, alias, parameter, primitive
   std::vector<T> LowerArgs(FileId f, List args, const Item& scope, int depth);
@@ -361,10 +427,19 @@ class Check {
   // ---- traits (traits.cpp)
   void ImplsFor(uint32_t trait, uint32_t head, const Item& traitDef, T self, const std::function<bool(const Item&)>& each, const Bound* b = nullptr);
   void EnvBounds(T t, std::vector<Bound>& out);
-  void BoundsOf(T t, std::vector<Bound>& out);  // of a parameter, impl Trait, dyn Trait, T::Item; with the supertraits
+  void BoundsOf(T t, std::vector<Bound>& out, bool supers = true);  // of a parameter, impl Trait, dyn Trait, T::Item; with the supertraits
+  // The same when only traits like this are looked at: the supertraits are left out when none of them is one.
+  void BoundsLike(T t, const std::function<bool(const Item&)>& want, std::vector<Bound>& out);
   void Supers(std::vector<Bound>& io, T self);
+  struct Above {
+    Items traits;
+    std::vector<std::string_view> assoc;  // names written at them: Iterator<Item = X>
+  };
+  // The supertraits of a trait, without what is given to them: to work that out can lead back to the trait.
+  const Above& AboveOf(const Item& trait);
   Tri Implements(T t, const Bound& b, ImplFit* fit = nullptr, int depth = 0);
   T Projected(T t, int depth = 0);  // a Proj
+  bool Apart(T a, T b, int depth = 0);     // whether they cannot be the same, for sure
   T Assoc(T self, const Item& trait, std::string_view name, std::vector<T> args = {});  // <self as trait>::name
   Tri HasDerive(const Item& adt, const Item& trait);
   Tri Derived(T t, const Bound& b, int depth);  // also what it asks of the parameters
@@ -425,13 +500,19 @@ class Check {
   FileId AddMade(FileId f, uint32_t import, const MadeFile& made);
   std::shared_ptr<const MacroDef> CalledIn(const std::vector<string>& path, const wstring* crateOf, const MacroDef& in, const Item& scope, uint32_t pos);
   bool HasIdent(FileId f, uint32_t hash);
+  const std::vector<string>& ImplMacros(uint32_t hash, std::string_view name, const Items& files);  // that may give an impl with this name
+  std::unordered_map<uint64_t, std::vector<string>> implMacros_;
   std::vector<Virtual> made_;
+  std::unordered_map<ExprId, Item> writesOut_;
+  std::vector<Span> localMacros_;
+  bool localsRead_ = false;
+  std::unordered_map<string, bool> usual_;  // a macro of the standard library: whether the name means that one
   std::unordered_map<uint64_t, FileId> madeAt_;
   std::unordered_map<uint64_t, Item> macroAt_;
+  std::unordered_map<uint64_t, Item> macroUp_;  // FindMacro: what is seen from the parent of a file, and where there is none in front
   std::unordered_set<uint64_t> busyMade_;
   std::unordered_map<uint64_t, std::shared_ptr<const MacroDef>> defs_;
   std::unordered_map<uint64_t, Reach> reach_;
-  std::unordered_map<FileId, std::vector<uint32_t>> idents_;
   size_t madeBytes_ = 0;
 
   T Typed(ExprId e);
@@ -455,6 +536,17 @@ class Check {
   uint32_t steps_ = 0, limit_ = 400000;
   std::unordered_map<FileId, std::shared_ptr<const Info>> files_;
   std::unordered_map<FileId, Home> homes_;
+  struct CrateNow {
+    std::shared_ptr<const Crate> c;
+    FileId root = kNone;
+    bool asked = false, own = false, rooted = false;
+  };
+  std::vector<CrateNow> crates_;
+  std::unordered_map<FileId, bool> ownFiles_;
+  std::unordered_map<const CrateIndex*, std::vector<FileId>> indexFiles_;
+  FileId IndexFile(const CrateIndex& x, uint32_t file);
+  std::unordered_map<uint64_t, Item> traitOf_;
+  std::unordered_map<uint64_t, Above> above_;
   std::unordered_map<uint64_t, Items> memo_;     // InModule
   std::unordered_map<string, Item> known_;
   std::unordered_map<uint64_t, Tri> live_;
@@ -478,7 +570,14 @@ class Check {
   std::unordered_map<uint64_t, Items> mentioned_;
   std::unordered_set<uint64_t> busyModules_;
   std::unordered_map<FileId, std::shared_ptr<const string>> texts_;
-  std::deque<Ty> pool_;
+  struct {  // (a deque takes a block of memory for each)
+    std::vector<std::vector<Ty>> v;
+    size_t n = 0;
+    T Put(Ty&& t) {
+      if (v.empty() || v.back().size() == v.back().capacity()) v.emplace_back().reserve(v.size() < 3 ? 32 : 256);
+      return n++, &v.back().emplace_back(std::move(t));
+    }
+  } pool_;
   std::deque<string> strings_;
   T prims_[P_Count] = {}, unit_ = nullptr, never_ = nullptr;
   struct Exported {

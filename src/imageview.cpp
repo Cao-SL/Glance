@@ -155,7 +155,7 @@ void ImageView::Load() {
   std::weak_ptr<bool> alive = alive_;
   loading_ = true;
   wstring path = doc_->path;
-  std::thread([this, alive, path] {
+  StartJob([this, alive, path] {
     wstring err;
     auto px = DecodeFile(path, err);
     RunOnUI([this, alive, px, err] {
@@ -166,7 +166,12 @@ void ImageView::Load() {
       bmp_.Reset();
       Changed();
     });
-  }).detach();
+  }, [this, alive] {
+    if (!alive.lock()) return;
+    loading_ = false;
+    error_ = kNoMemText;
+    Changed();
+  });
 }
 
 static float SvgLength(const string& tag, const char* attr, bool& percent) {

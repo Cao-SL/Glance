@@ -55,9 +55,9 @@ HRESULT Write() {
 
 void jumplist::Update() {
   // Off the UI thread: the shell writes a file for this. Failing only means no extra menu item.
-  std::thread([] {
+  StartJob([] {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
     Write();
     CoUninitialize();
-  }).detach();
+  }, kNoMemQuiet);
 }

@@ -692,7 +692,7 @@ LRESULT CALLBACK CbtProc(int code, WPARAM wp, LPARAM lp) {
   return CallNextHookEx(nullptr, code, wp, lp);
 }
 bool AskRerun(const wstring& label) {
-  g_cbt = SetWindowsHookExW(WH_CBT, CbtProc, nullptr, GetCurrentThreadId());
+  g_cbt = SetWindowsHookExW(WH_CBT, job::UiHook<CbtProc>, nullptr, GetCurrentThreadId());
   int r = MessageBoxW(g_wb->hwnd, (L"任务“" + label + L"”仍在运行。要终止并重新运行吗？").c_str(), L"Glance",
                       MB_OKCANCEL | MB_ICONQUESTION);
   if (g_cbt) UnhookWindowsHookEx(g_cbt), g_cbt = nullptr;
@@ -773,7 +773,7 @@ void CALLBACK PumpTimer(HWND, UINT, UINT_PTR id, DWORD) {
 }
 // Output arrives in many small pieces: it is parsed a few times a second
 void SchedulePump() {
-  if (!g_pumpTimer) g_pumpTimer = SetTimer(nullptr, 0, 250, PumpTimer);
+  if (!g_pumpTimer) g_pumpTimer = SetTimer(nullptr, 0, 250, job::UiTimer<PumpTimer>);
 }
 
 struct Snapshot {
@@ -833,7 +833,7 @@ void Pump(int serial) {
   col->busy = true;
   auto lines = std::make_shared<std::vector<string>>(std::move(col->pending));
   col->pending.clear();
-  std::thread([serial, col, lines, fin] {
+  StartJob([serial, col, lines, fin] {
     auto& p = *col->parser;
     size_t before = p.problems.size(), droppedBefore = p.dropped;
     for (auto& l : *lines) p.Feed(l);
@@ -846,7 +846,10 @@ void Pump(int serial) {
       snap->dropped = p.dropped;
     }
     RunOnUI([serial, col, snap, fin] { Delivered(serial, col, *snap, fin); });
-  }).detach();
+  }, [serial, col, fin] {  // (some of its problems are missing from the list; the terminal shows them all)
+    TellNoMemory(L"任务输出中的问题没有全部列出");
+    Delivered(serial, col, Snapshot(), fin);
+  });
 }
 
 // The program ended (or its tab went away): parse what is left; `report` prints the result after that
@@ -985,12 +988,12 @@ bool NeedFolder() {
 void WithTasks(std::function<void(const std::vector<Task>&)> fn) {
   wstring root = g_wb->root;
   int gen = ++g_detectGen;
-  std::thread([root, gen, fn = std::move(fn)] {
+  StartJob([root, gen, fn = std::move(fn)] {
     auto list = std::make_shared<std::vector<Task>>(Detect(root));
     RunOnUI([root, gen, fn, list] {
       if (gen == g_detectGen && IEq(g_wb->root, root)) fn(*list);
     });
-  }).detach();
+  }, [] { TellNoMemory(L"无法读取任务"); });
 }
 
 PickItem ConfigureItem(bool none) {

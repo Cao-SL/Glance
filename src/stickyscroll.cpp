@@ -89,11 +89,11 @@ StickyScroll::StickyScroll(EditorGroup* g) : g_(g) {
   heads_.reserve(256);
   // Every change of what the editor shows ends in a paint: the pins are checked then (before, and after the
   // paint has lexed the lines it shows), and when the editor is resized.
-  SetWindowSubclass(g_->sci.hwnd, &StickyScroll::EditorProc, kEditorSubclass, (DWORD_PTR)this);
+  SetWindowSubclass(g_->sci.hwnd, &job::UiSubclass<&StickyScroll::EditorProc>, kEditorSubclass, (DWORD_PTR)this);
 }
 
 StickyScroll::~StickyScroll() {
-  if (g_->sci.hwnd && IsWindow(g_->sci.hwnd)) RemoveWindowSubclass(g_->sci.hwnd, &StickyScroll::EditorProc, kEditorSubclass);
+  if (g_->sci.hwnd && IsWindow(g_->sci.hwnd)) RemoveWindowSubclass(g_->sci.hwnd, &job::UiSubclass<&StickyScroll::EditorProc>, kEditorSubclass);
   Destroy();
 }
 
@@ -131,7 +131,7 @@ LRESULT CALLBACK StickyScroll::EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp
       self->typed_ = true;  // (an edit typed here: its caret is revealed, unlike that of a reload)
       break;
     case WM_NCDESTROY:
-      RemoveWindowSubclass(h, &StickyScroll::EditorProc, kEditorSubclass);
+      RemoveWindowSubclass(h, &job::UiSubclass<&StickyScroll::EditorProc>, kEditorSubclass);
       self->box_ = nullptr;  // (destroyed with its parent)
       self->views_.clear();
       break;
@@ -448,7 +448,7 @@ void StickyScroll::Hide() {
 // ---------------------------------------------------------------- views
 void StickyScroll::EnsureBox() {
   if (box_) return;
-  RegisterBox(&StickyScroll::BoxProc);
+  RegisterBox(job::UiProc<&StickyScroll::BoxProc>);
   box_ = CreateWindowExW(0, kBoxClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 1, 1, g_->sci.hwnd,
                          nullptr, g_hInst, nullptr);
   SetWindowLongPtrW(box_, GWLP_USERDATA, (LONG_PTR)this);
@@ -462,7 +462,7 @@ Sci& StickyScroll::View(int i) {
     const Sci& m = g_->sci;
     SetWindowLongPtrW(v.hwnd, GWLP_ID, (LONG_PTR)views_.size() + 1);
     RevokeDragDrop(v.hwnd);  // (text or files dropped here go to the editor)
-    SetWindowSubclass(v.hwnd, &StickyScroll::ViewProc, kViewSubclass, (DWORD_PTR)this);
+    SetWindowSubclass(v.hwnd, &job::UiSubclass<&StickyScroll::ViewProc>, kViewSubclass, (DWORD_PTR)this);
     v(SCI_SETTECHNOLOGY, m(SCI_GETTECHNOLOGY));
     v(SCI_SETBUFFEREDDRAW, m(SCI_GETBUFFEREDDRAW));
     v(SCI_SETFONTQUALITY, m(SCI_GETFONTQUALITY));
@@ -776,7 +776,7 @@ LRESULT CALLBACK StickyScroll::ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, 
     case WM_SETFOCUS:
       SetFocus(self->g_->sci.hwnd);
       return 0;
-    case WM_NCDESTROY: RemoveWindowSubclass(h, &StickyScroll::ViewProc, kViewSubclass); break;
+    case WM_NCDESTROY: RemoveWindowSubclass(h, &job::UiSubclass<&StickyScroll::ViewProc>, kViewSubclass); break;
   }
   return DefSubclassProc(h, msg, wp, lp);
 }

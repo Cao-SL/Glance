@@ -146,6 +146,31 @@ Result Process(const wstring& key, const Job& j) {
 
 void Deliver(Result& r);
 
+// Process, and its failure for lack of memory (an error that may go away: asked for again after a while).
+void One(const std::pair<wstring, Job>& j) {
+  std::shared_ptr<Result> r;
+  if (!job::Try([&] { r = std::make_shared<Result>(Process(j.first, j.second)); })) {
+    job::Critical c;
+    r = std::make_shared<Result>();
+    r->key = j.first, r->path = j.second.path;
+    r->st = St::Error, r->err = kNoMemText, r->retry = r->inUse = true;
+  }
+  RunOnUI([r] { Deliver(*r); });
+}
+
+// (UI thread) A worker went, and the picture it had with it.
+void Lost(bool net) {
+  {
+    std::lock_guard<std::mutex> l(g_mu);
+    net ? (void)g_netRunning-- : (void)(g_running = false);
+  }
+  for (auto& [k, e] : g_cache)
+    if (e.busy && mdnet::IsCachePath(e.path) == net) {
+      e.busy = false;
+      if (e.st == St::Loading) e.st = St::Error, e.err = kNoMemText, e.retry = e.inUse = true;
+    }
+}
+
 void NetWork() {
   for (;;) {
     std::pair<wstring, Job> j;
@@ -158,8 +183,7 @@ void NetWork() {
       j = std::move(g_netQueue.front());
       g_netQueue.pop_front();
     }
-    auto r = std::make_shared<Result>(Process(j.first, j.second));
-    RunOnUI([r] { Deliver(*r); });
+    One(j);
   }
 }
 
@@ -175,26 +199,26 @@ void Work() {
       j = std::move(g_queue.front());
       g_queue.pop_front();
     }
-    auto r = std::make_shared<Result>(Process(j.first, j.second));
-    RunOnUI([r] { Deliver(*r); });
+    One(j);
   }
 }
 
 void Enqueue(Entry& e, bool decode) {
-  e.busy = true;
   std::lock_guard<std::mutex> l(g_mu);
   if (mdnet::IsCachePath(e.path)) {
     g_netQueue.push_back({Key(e.path), {e.path, e.stamp, decode}});
+    e.busy = true;
     if (g_netRunning < kNetWorkers) {
       g_netRunning++;
-      std::thread(NetWork).detach();
+      StartJob(NetWork, [] { Lost(true); });
     }
     return;
   }
   g_queue.push_back({Key(e.path), {e.path, e.stamp, decode}});
+  e.busy = true;
   if (!g_running) {
     g_running = true;
-    std::thread(Work).detach();
+    StartJob(Work, [] { Lost(false); });
   }
 }
 

@@ -1,6 +1,8 @@
 // See hier.h.
 #include "hier.h"
 
+#include "rust/flags.h"
+
 namespace lang::hier {
 namespace {
 
@@ -194,6 +196,8 @@ struct Asker {
       if (d.kind == DeclKind::Macro && d.body.len && d.body.has(pos)) return true;
     for (const Import& m : u.imports)
       if (m.kind == ImportKind::Side && m.type && m.span.has(pos)) return true;
+    for (const Expr& e : u.exprs)  // (a call in a function: what is given, where that is no expression)
+      if (e.kind == ExprKind::Call && e.op == rust::kMacro && e.span.has(pos) && pos > u.exprs[e.a].span.end()) return true;
     return false;
   }
 

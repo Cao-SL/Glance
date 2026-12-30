@@ -64,9 +64,10 @@ string Pack::Make(const std::vector<AsmFile>& files) {
     }
   };
   {
-    std::vector<std::jthread> more;
-    for (size_t i = 0; i < 3 && all.size() > 8; i++) more.emplace_back(work);
+    job::Crew more;
+    for (size_t i = 0; i < 3 && all.size() > 8; i++) more.Add(work);
     work();
+    more.Join();
   }
   std::vector<std::pair<uint32_t, uint32_t>> order;  // assembly, type
   std::map<sv, uint32_t> spaces;

@@ -32,8 +32,9 @@ struct MTok {
   uint16_t src = 0;
   uint16_t via = 0;           // the $x it came through (Engine)
   uint8_t kind = T_End, kw = 0;
-  bool space = false;  // something is between it and the token in front
-  bool crate = false;  // $crate: the crate of its source
+  bool space : 1 = false;  // something is between it and the token in front
+  bool crate : 1 = false;  // $crate: the crate of its source
+  uint8_t ctx = 0;         // whose name it is: 0 the call's, else one for each time a macro is written out (locals are not seen from another one)
 };
 enum : uint8_t { X_Open = 200, X_Close = 201 };
 
@@ -75,12 +76,15 @@ struct Expansion {
   struct Run {
     uint32_t at, pos;  // the token at `at` in the text is that at `pos` of the source
     uint16_t src;
+    uint8_t ctx = 0;  // (see MTok)
   };
   std::vector<Run> runs;
   std::vector<Run> vias;  // the same for each $x of a macro a token came through
   std::vector<wstring> srcs;  // paths; [0] what was made up, [1] the file of the call
   std::vector<std::shared_ptr<const MacroDef>> defs;  // the macros it took
+  uint32_t calls = 0;  // ExpandBody: how many were written out
   const Run* At(uint32_t at) const;
+  const Run* Around(uint32_t at) const;  // of the token this is in
   void Find(const wstring& path, uint32_t pos, std::vector<uint32_t>& ats) const;  // the other way: all that came from there
   void Keep(const Unit& u);  // only the runs its declarations need
   size_t Bytes() const;
@@ -97,6 +101,12 @@ using FindMacroFn = std::function<std::shared_ptr<const MacroDef>(const std::vec
 
 // null: no rule fits, or it became too large.
 std::shared_ptr<Expansion> Expand(const MacroCall& call, const std::shared_ptr<const MacroDef>& def, const FindMacroFn& find, const std::atomic<bool>* cancel);
+
+// A function (or anything else with expressions) as it reads with the macros written out that are called in it. head: what stands around it,
+// as above. find: null: the call is left as it is; `in`: the macro it is written in, null: the function itself, at `pos`.
+// null: none was written out.
+using FindCallFn = std::function<std::shared_ptr<const MacroDef>(const std::vector<string>& path, const wstring* crateOf, const MacroDef* in, uint32_t pos)>;
+std::shared_ptr<Expansion> ExpandBody(const MacroSrc& body, const string& head, const FindCallFn& find, const std::atomic<bool>* cancel);
 
 // $crate in the text is this and the number of the source.
 constexpr std::string_view kCratePrefix = "__crate_of_";

@@ -238,6 +238,278 @@
   10:12 String -> <library>\String.java Class java.lang.String
   10:19 name -> src\demo\Circle.java:10:19 Method Circle.name()
   11:16 label -> src\demo\Circle.java:3:39 Field Circle.label
+## Lombok: parsing
+  generated\src\own\Plain.java: ok bytes=164
+    stub:   decls=5 types=2 imports=1 idents=10 exprs=0 refs=0 errors=0
+    bodies: decls=6 types=4 imports=1 idents=10 exprs=10 refs=13 errors=0
+  generated\src\own\val.java: ok bytes=71
+    stub:   decls=3 types=1 imports=0 idents=3 exprs=0 refs=0 errors=0
+    bodies: decls=3 types=1 imports=0 idents=3 exprs=1 refs=3 errors=0
+  generated\src\shop\Basket.java: ok bytes=433
+    stub:   decls=16 types=7 imports=3 idents=19 exprs=0 refs=0 errors=0
+    bodies: decls=16 types=12 imports=3 idents=19 exprs=8 refs=30 errors=0
+  generated\src\shop\Car.java: ok bytes=607
+    stub:   decls=19 types=11 imports=3 idents=23 exprs=0 refs=0 errors=0
+    bodies: decls=19 types=15 imports=3 idents=23 exprs=20 refs=35 errors=0
+  generated\src\shop\Engine.java: ok bytes=345
+    stub:   decls=9 types=7 imports=0 idents=10 exprs=0 refs=0 errors=0
+    bodies: decls=9 types=9 imports=0 idents=10 exprs=10 refs=16 errors=0
+  generated\src\shop\Item.java: ok bytes=315
+    stub:   decls=53 types=45 imports=3 idents=20 exprs=0 refs=0 errors=0
+    bodies: decls=53 types=53 imports=3 idents=20 exprs=9 refs=23 errors=0
+  generated\src\shop\Misc.java: ok bytes=488
+    stub:   decls=22 types=15 imports=2 idents=24 exprs=0 refs=0 errors=0
+    bodies: decls=22 types=23 imports=2 idents=24 exprs=17 refs=33 errors=0
+  generated\src\shop\Startable.java: ok bytes=64
+    stub:   decls=3 types=1 imports=0 idents=3 exprs=0 refs=0 errors=0
+    bodies: decls=3 types=1 imports=0 idents=3 exprs=0 refs=3 errors=0
+  generated\src\shop\Use.java: ok bytes=1033
+    stub:   decls=11 types=10 imports=4 idents=65 exprs=0 refs=0 errors=0
+    bodies: decls=29 types=25 imports=4 idents=65 exprs=94 refs=107 errors=0
+## Lombok: val
+  13:names -> (local) ArrayList<String> names
+  14:first -> (local) String first
+  15:one -> (local) Item one
+  16:two -> (local) Item two
+  17:far -> (local) String far
+  19:head -> (local) String head
+  30:in -> (local) Engine in
+  15:getName -> Item.java:12:16 | String name;
+  16:getCount -> Item.java:13:14 | int count;
+  20:trim -> <library>\String.java | public String trim() { return this; }
+  31:stop -> Engine.java:8:21 | public void stop() { speed = 0; }
+  6:val -> val.java:3:17 | public class val {
+  9:size#1 -> val.java:4:20 | public int size() { return 1; }
+  9:size#2 -> val.java:4:20 | public int size() { return 1; }
+  first. -> trim length
+  far. -> trim
+  head. -> trim
+  names. -> add get size
+## Lombok: @Delegate
+  10:start -> Engine.java:7:22 | public void start() { speed = 1; }
+  11:title -> Car.java:9:44 | private interface Titled { String title(); }
+  12:speed -> Car.java:17:21 | public int speed() { return 2 * engine.speed(); }
+  19:get -> <library>\List.java | E get(int index);
+  27:pong -> Basket.java:19:21 | public void pong() {}
+  28:ping -> Basket.java:14:21 | public void ping() {}
+  29:speed -> Engine.java:9:21 | public int speed() { return speed; }
+  18:start -> Engine.java:7:22 | public void start() { speed = 1; }
+  10:start -> public void Engine.start() /  / 由 Lombok @Delegate 委托给 engine / Turns it on.
+  11:title -> public abstract String Car.Titled.title() /  / 由 Lombok @Delegate 委托给 plate
+  19:get -> public abstract String List<String>.get(int index) /  / 由 Lombok @Delegate 委托给 items / The element at a position.
+  car. -> speed test getPlate start title getClass hashCode equals toString
+  new Garage(). -> engine start stop speed getClass hashCode equals toString
+  new Ping(). -> ping pong getClass hashCode equals toString
+  new Basket<Item>(). -> add get size
+  4:start -> Engine.java:7:22 | public void start() { speed = 1; }
+  7:start -> 3 in a list: public void [start]() { speed = 1; } | src\shop\Engine.java:7 D ; void test() { [start](); } | src\shop\Car.java:18 ; car.[start](); | src\shop\Use.java:10
+## Lombok: withXBy, name constants, exceptions and the rest
+  21:withNameBy -> Item.java:12:16 | String name;
+  21:withActiveBy -> Item.java:14:36 | @Builder.Default boolean active = true;
+  22:Fields -> Item.java:10:20 | @FieldNameConstants
+  22:name -> Item.java:12:16 | String name;
+  23:toBuilder -> Item.java:8:9 | @Builder(toBuilder = true)
+  23:active -> Item.java:14:36 | @Builder.Default boolean active = true;
+  24:ShopException -> Misc.java:7:20 | class ShopException extends RuntimeException {}
+  32:gross -> Misc.java:12:14 | int gross(int net) { return net + TAX; }
+  32:TAX -> Misc.java:11:12 | int TAX = 3;
+  21:withNameBy -> public Item Item.withNameBy(Function<? super String, ? extends String> transformer) /  / 由 Lombok @WithBy 生成
+  21:n -> (parameter) String n
+  21:withCountBy -> public Item Item.withCountBy(IntUnaryOperator transformer) /  / 由 Lombok @WithBy 生成
+  21:c -> (parameter) int c
+  21:a -> (parameter) Boolean a
+  21:p -> (parameter) double p
+  21:b -> (local) Item b
+  22:name -> public static final String Item.Fields.name /  / 由 Lombok @FieldNameConstants 生成
+  24:ShopException -> public ShopException(String message, Throwable cause) /  / 由 Lombok @StandardException 生成
+  32:gross -> static int Prices.gross(int net)
+  Item.Fields. -> name count active price
+  12:name -> 4 in a list: String [name]; | src\shop\Item.java:12 D ; for (val one : all) one.[getName](); | src\shop\Use.java:15 ; Item b = item.[withNameBy](n -> n.trim()).withCountBy(c -> c + 1).withActiveBy(a -> !a).withPriceBy(p -> p * 2); | src\shop\Use.java:21 ; String key = Item.Fields.[name]; | src\shop\Use.java:22
+## cgo: pkg-config and flags
+  49:area -> cg.go:49:9 | area := C.area(C.shape_t{w: 2, h: 3})
+  49:shape_t -> shapes.h:4:37 | typedef struct { int w, h; } shape_t;
+  50:color_t -> color.h:2:59 | typedef struct { unsigned char red, green, blue; } color_t;
+  51:zed_open -> zed.h:1:14 | int *zed_open(int flags);
+  51:FORCED -> forced.h:1:15 | #define FORCED 7
+  52:wide -> cg.go:11:9 | int wide(int v);
+  52:WIDE -> cg.go:5:34 | #cgo windows,amd64 CFLAGS: -DWIDE=2
+  53:colored -> cg.go:16:12 | int colored(color_t c);
+  54:NAME -> cg.go:7:22 | #cgo CPPFLAGS: -DNAME=\"cg\" -include forced.h
+  49:area -> var area C.int
+  50:c -> var c C.color_t
+  51:z -> var z *C.int
+  52:WIDE -> const C.WIDE = 2
+  53:k -> var k C.int
+  54:NAME -> const C.NAME = "cg"
+  54:SAME -> const C.SAME = 16
+## cgo: two results, helpers, tagged types, macros
+  34:cs -> var cs *C.char
+  36:n -> var n C.struct_node
+  37:_type -> field _type C.int
+  37:LIMIT -> const C.LIMIT = 16
+  38:r -> var r C.int
+  38:err -> var err error
+  42:err2 -> var err2 error
+  43:m -> var m C.enum_mode
+  44:u -> var u C.union_num
+  45:size -> var size C.ulonglong
+  46:p -> var p unsafe.Pointer
+  47:text -> var text string
+  47:tail -> var tail string
+  48:raw -> var raw []byte
+  54:title -> var title string
+  54:ratio -> var ratio float64
+  54:same -> var same int
+  36:struct_node -> cg.go:18:12 | struct node { struct node *next; int value; int type; };
+  38:walk -> cg.go:22:9 | int walk(struct node *n, visit v);
+  39:Error -> <library>\builtin.go | Error() string
+  43:enum_mode -> cg.go:19:10 | enum mode { OFF, ON = 4 };
+  43:ON -> cg.go:19:20 | enum mode { OFF, ON = 4 };
+  44:union_num -> cg.go:20:10 | union num { int i; double d; };
+  n. -> next value _type
+  c. -> red green blue
+  C. -> WIDE NAME CString walk area
+## cgo: every name
+  ok files=14
+  ok refs=138 answered=111
+  1:9 cg -> cg\cg.go:1:9 Namespace package cg
+  29:8 "C" ->
+  31:8 "unsafe" ->
+  33:6 Run -> cg\cg.go:33:6 Function cg.Run(s string) error
+  33:10 s -> cg\cg.go:33:10 Param s string
+  33:12 string -> <library>\builtin.go TypeAlias string string
+  33:20 error -> <library>\builtin.go Interface error interface
+  34:2 cs -> cg\cg.go:34:2 Local cs
+  34:8 C -> cg\cg.go:29:8 Namespace import "C"
+  34:10 CString ->
+  34:18 s -> cg\cg.go:33:10 Param s string
+  35:8 C -> cg\cg.go:29:8 Namespace import "C"
+  35:10 free ->
+  35:15 unsafe -> cg\cg.go:31:8 Namespace import "unsafe"
+  35:22 Pointer ->
+  35:30 cs -> cg\cg.go:34:2 Local cs
+  36:6 n -> cg\cg.go:36:6 Local n C.struct_node
+  36:8 C -> cg\cg.go:29:8 Namespace import "C"
+  36:10 struct_node -> cg\cg.go:18:8 Struct C.struct_node struct
+  37:2 n -> cg\cg.go:36:6 Local n C.struct_node
+  37:4 _type -> cg\cg.go:18:49 Field C.struct_node._type C.int
+  37:12 C -> cg\cg.go:29:8 Namespace import "C"
+  37:14 int ->
+  37:18 C -> cg\cg.go:29:8 Namespace import "C"
+  37:20 LIMIT -> cg\cg.go:24:9 Variable C.LIMIT = 16
+  38:2 r -> cg\cg.go:38:2 Local r
+  38:5 err -> cg\cg.go:38:5 Local err
+  38:12 C -> cg\cg.go:29:8 Namespace import "C"
+  38:14 walk -> cg\cg.go:22:5 Function C.walk(n *C.struct_node, v C.visit) C.int
+  38:20 n -> cg\cg.go:36:6 Local n C.struct_node
+  38:23 nil -> <library>\builtin.go Variable nil Type
+  39:5 err -> cg\cg.go:38:5 Local err
+  39:12 nil -> <library>\builtin.go Variable nil Type
+  39:19 err -> cg\cg.go:38:5 Local err
+  39:23 Error -> <library>\builtin.go Method error.Error() string
+  40:10 err -> cg\cg.go:38:5 Local err
+  42:2 _ -> cg\cg.go:42:2 Local _
+  42:5 err2 -> cg\cg.go:42:5 Local err2
+  42:13 C -> cg\cg.go:29:8 Namespace import "C"
+  42:15 reset -> cg\cg.go:23:6 Function C.reset()
+  43:6 m -> cg\cg.go:43:6 Local m C.enum_mode
+  43:8 C -> cg\cg.go:29:8 Namespace import "C"
+  43:10 enum_mode -> cg\cg.go:19:6 TypeAlias C.enum_mode = uint32
+  43:22 C -> cg\cg.go:29:8 Namespace import "C"
+  43:24 ON -> cg\cg.go:19:18 Variable C.ON = 4
+  44:6 u -> cg\cg.go:44:6 Local u C.union_num
+  44:8 C -> cg\cg.go:29:8 Namespace import "C"
+  44:10 union_num -> cg\cg.go:20:7 TypeAlias C.union_num = [8]byte
+  45:2 size -> cg\cg.go:45:2 Local size
+  45:10 C -> cg\cg.go:29:8 Namespace import "C"
+  45:12 sizeof_struct_node ->
+  46:2 p -> cg\cg.go:46:2 Local p
+  46:7 C -> cg\cg.go:29:8 Namespace import "C"
+  46:9 malloc ->
+  46:16 C -> cg\cg.go:29:8 Namespace import "C"
+  46:18 size_t ->
+  46:25 size -> cg\cg.go:45:2 Local size
+  47:2 text -> cg\cg.go:47:2 Local text
+  47:8 tail -> cg\cg.go:47:8 Local tail
+  47:16 C -> cg\cg.go:29:8 Namespace import "C"
+  47:18 GoString ->
+  47:27 cs -> cg\cg.go:34:2 Local cs
+  47:32 C -> cg\cg.go:29:8 Namespace import "C"
+  47:34 GoStringN ->
+  47:44 cs -> cg\cg.go:34:2 Local cs
+  48:2 raw -> cg\cg.go:48:2 Local raw
+  48:9 C -> cg\cg.go:29:8 Namespace import "C"
+  48:11 GoBytes ->
+  48:19 p -> cg\cg.go:46:2 Local p
+  48:22 C -> cg\cg.go:29:8 Namespace import "C"
+  48:24 int ->
+  48:28 r -> cg\cg.go:38:2 Local r
+  49:2 area -> cg\cg.go:49:2 Local area
+  49:10 C -> cg\cg.go:29:8 Namespace import "C"
+  49:12 area -> include\shapes\shapes.h:5:5 Function C.area(s C.shape_t) C.int
+  49:17 C -> cg\cg.go:29:8 Namespace import "C"
+  49:19 shape_t -> include\shapes\shapes.h:4:30 Struct C.shape_t struct
+  49:27 w -> include\shapes\shapes.h:4:22 Field C.shape_t.w C.int
+  49:33 h -> include\shapes\shapes.h:4:25 Field C.shape_t.h C.int
+  50:2 c -> cg\cg.go:50:2 Local c
+  50:7 C -> cg\cg.go:29:8 Namespace import "C"
+  50:9 color_t -> include\color\color.h:2:52 Struct C.color_t struct
+  50:17 red -> include\color\color.h:2:32 Field C.color_t.red C.uchar
+  51:2 z -> cg\cg.go:51:2 Local z
+  51:7 C -> cg\cg.go:29:8 Namespace import "C"
+  51:9 zed_open -> ucrt\include\zed\zed.h:1:6 Function C.zed_open(flags C.int) *C.int
+  51:18 C -> cg\cg.go:29:8 Namespace import "C"
+  51:20 FORCED -> cg\forced.h:1:9 Variable C.FORCED = 7
+  52:2 w -> cg\cg.go:52:2 Local w
+  52:7 C -> cg\cg.go:29:8 Namespace import "C"
+  52:9 wide -> cg\cg.go:11:5 Function C.wide(v C.int) C.int
+  52:14 C -> cg\cg.go:29:8 Namespace import "C"
+  52:16 WIDE -> cg\cg.go:5:30 Variable C.WIDE = 2
+  53:2 k -> cg\cg.go:53:2 Local k
+  53:7 C -> cg\cg.go:29:8 Namespace import "C"
+  53:9 colored -> cg\cg.go:16:5 Function C.colored(c C.color_t) C.int
+  53:17 c -> cg\cg.go:50:2 Local c
+  54:2 name -> cg\cg.go:54:2 Local name
+  54:8 title -> cg\cg.go:54:8 Local title
+  54:15 ratio -> cg\cg.go:54:15 Local ratio
+  54:22 same -> cg\cg.go:54:22 Local same
+  54:30 C -> cg\cg.go:29:8 Namespace import "C"
+  54:32 NAME -> cg\cg.go:7:18 Variable C.NAME = "cg"
+  54:38 C -> cg\cg.go:29:8 Namespace import "C"
+  54:40 TITLE -> cg\cg.go:25:9 Variable C.TITLE = "cg"
+  54:47 C -> cg\cg.go:29:8 Namespace import "C"
+  54:49 RATIO -> cg\cg.go:26:9 Variable C.RATIO = 0.5
+  54:56 C -> cg\cg.go:29:8 Namespace import "C"
+  54:58 SAME -> cg\cg.go:27:9 Variable C.SAME = 16
+  55:2 _ ->
+  55:5 _ ->
+  55:8 _ ->
+  55:11 _ ->
+  55:14 _ ->
+  55:17 _ ->
+  55:20 _ ->
+  55:23 _ ->
+  55:26 _ ->
+  55:29 _ ->
+  55:32 _ ->
+  55:36 err2 -> cg\cg.go:42:5 Local err2
+  55:42 m -> cg\cg.go:43:6 Local m C.enum_mode
+  55:45 u -> cg\cg.go:44:6 Local u C.union_num
+  55:48 text -> cg\cg.go:47:2 Local text
+  55:54 tail -> cg\cg.go:47:8 Local tail
+  55:60 raw -> cg\cg.go:48:2 Local raw
+  55:65 area -> cg\cg.go:49:2 Local area
+  55:71 z -> cg\cg.go:51:2 Local z
+  55:74 w -> cg\cg.go:52:2 Local w
+  55:77 k -> cg\cg.go:53:2 Local k
+  55:80 name -> cg\cg.go:54:2 Local name
+  56:2 _ ->
+  56:5 _ ->
+  56:8 _ ->
+  56:12 title -> cg\cg.go:54:8 Local title
+  56:19 ratio -> cg\cg.go:54:15 Local ratio
+  56:26 same -> cg\cg.go:54:22 Local same
+  57:9 nil -> <library>\builtin.go Variable nil Type
 ## Rust: parsing and index
   rust\src\main.rs: ok bytes=521
     stub:   decls=5 types=12 imports=3 idents=29 exprs=0 refs=0 errors=0
@@ -561,5 +833,306 @@
   5:19 r -> src\shapes.rs:18:38 Field Circle::r: u32
   5:23 d -> src\other.rs:4:9 Local d
   5:25 r -> src\shapes.rs:18:38 Field Circle::r: u32
+## Rust macros in functions: parsing
+  rustbody\src\macros.rs: ok bytes=1294
+    stub:   decls=13 types=0 imports=0 idents=51 exprs=0 refs=0 errors=0
+    bodies: decls=13 types=0 imports=0 idents=51 exprs=0 refs=13 errors=0
+  rustbody\src\main.rs: ok bytes=1685
+    stub:   decls=9 types=17 imports=4 idents=78 exprs=0 refs=0 errors=0
+    bodies: decls=29 types=19 imports=4 idents=78 exprs=230 refs=162 errors=0
+  rustbody\src\shop.rs: ok bytes=720
+    stub:   decls=23 types=28 imports=0 idents=28 exprs=0 refs=0 errors=0
+    bodies: decls=25 types=30 imports=0 idents=28 exprs=44 refs=66 errors=0
+## Rust macros in functions: from a use
+  12:price -> shop.rs:5:14 | pub price: u32,
+  17:total -> main.rs:16:20 | make_let!(total, shop.sum());
+  20:y -> main.rs:19:14 | shadow!(y);
+  39:it#2 -> main.rs:39:34 | let r = each!(shop.items, |it| it.price.count_ones());
+  39:price -> shop.rs:5:14 | pub price: u32,
+  56:helper -> main.rs:55:22 | helper_fn!(helper);
+  63:sum -> shop.rs:35:15 | pub fn sum(&self) -> u32 {
+  17:total -> 4 in a list: make_let!([total], shop.sum()); | src\main.rs:16 D ; [total].leading_zeros(); | src\main.rs:17 ; println!("{} {[total]} {first:?}", first.name.len()); | src\main.rs:21 ; assert_eq!(first.price, [total], "not {}", names.len()); | src\main.rs:22
+  18:y -> 1 in a list: let [y] = 1u8; | src\main.rs:18 D
+  20:y -> 2 in a list: shadow!([y]); | src\main.rs:19 D ; [y].to_uppercase(); | src\main.rs:20
+  37:sum -> 3 in a list: let [sum] = sum_all!(one.price, shop.sum(), twice!(one.price)); | src\main.rs:37 D ; hygienic!([sum]); | src\main.rs:38 ; Ok([sum].pow(1)) | src\main.rs:41
+  52:kept -> 2 in a list: let [kept] = String::from("x"); | src\main.rs:52 D ; let n = local!([kept].as_str()); | src\main.rs:53
+  55:helper -> 2 in a list: helper_fn!([helper]); | src\main.rs:55 D ; [helper](n).to_string(); | src\main.rs:56
+  5:price -> 11 in a list: pub [price]: u32, | src\shop.rs:5 D ; Item { name: name.to_string(), [price] } | src\shop.rs:10 ; sum_all!(self.items[0].[price], Self::START) | src\shop.rs:36 ; first.[price].count_ones(); | src\main.rs:12 ; assert_eq!(first.[price], total, "not {}", names.len()); | src\main.rs:22 ; let found = matches!(shop.find("apple"), Some(i) if i.[price] > 2); | src\main.rs:23 ; v.first().unwrap().[price].pow(2); | src\main.rs:26 ; guard!(one.[price] > 0, ShopError::Empty); | src\main.rs:36 ; let sum = sum_all!(one.[price], shop.sum(), twice!(one.price)); | src\main.rs:37 ; let sum = sum_all!(one.price, shop.sum(), twice!(one.[price])); | src\main.rs:37 ; let r = each!(shop.items, |it| it.[price].count_ones()); | src\main.rs:39
+  29:add -> 2 in a list: pub fn [add](&mut self, item: Item) { | src\shop.rs:29 D ; $( $shop.[add]($crate::shop::Item::new($name, $price)); )* | src\macros.rs:3
+## Rust macros in functions: from the macro
+  3:shop -> main.rs:9:17 | let mut shop = Shop::new();
+  3:add -> shop.rs:29:15 | pub fn add(&mut self, item: Item) {
+  3:Item -> shop.rs:3:16 | pub struct Item {
+  20:e -> 2 in a list: shop: &Shop | src\main.rs:34 ; Shop::find(&self, name: &str) -> Option<&Item> | src\shop.rs:32 |
+  43:out -> macros.rs:41:20 | let mut out = Vec::new();
+  21:v -> 2 in a list: Some([v]) => v, | src\macros.rs:21 D ; Some(v) => [v], | src\macros.rs:21
+  41:out -> 3 in a list: let mut [out] = Vec::new(); | src\macros.rs:41 D ; for $x in $items.iter() { [out].push($body); } | src\macros.rs:42 ; [out] | src\macros.rs:43
+  48:kept -> main.rs:47:21 | let kept = $a;
+  48:OFFSET -> main.rs:51:17 | const OFFSET: usize = 2;
+  47:kept -> 2 in a list: let [kept] = $a; | src\main.rs:47 D ; [kept].len() + OFFSET | src\main.rs:48
+  51:OFFSET -> 2 in a list: kept.len() + [OFFSET] | src\main.rs:48 ; const [OFFSET]: usize = 2; | src\main.rs:51 D
+## Rust macros in functions: hover
+  11:first -> (local) first: Item
+  13:names -> (local) names: Vec<String>
+  17:total -> (local) total: u32
+  20:y -> (local) y: &str
+  35:one -> (local) one: &Item
+  37:sum -> (local) sum: u32
+  39:it -> (local) it: &Item
+  39:r -> (local) r: Vec<u32>
+  47:kept -> (local) kept: &str
+## Rust macros in functions: completion
+  one. -> name price
+  r. -> len push
+  let q = pick!(shop, 0); q. -> name price
+  let q = twice!(one. -> name price
+  ShopError:: -> Missing Empty
+  names. -> push len
+## Rust macros in functions: names that are seen
+  ok files=3
+  20:5 -> src\main.rs:19:13 Local y ; src\main.rs:16:15 Local total ; src\main.rs:13:9 Local names ; src\main.rs:11:9 Local first ; src\main.rs:9:13 Local shop
+  41:8 -> src\main.rs:39:9 Local r ; src\main.rs:37:9 Local sum ; src\main.rs:35:9 Local one ; src\main.rs:34:8 Param shop: &Shop
+  53:20 -> src\main.rs:52:9 Local kept
+## Rust macros in functions: callers
+  55:helper <- inner in src\main.rs:44, line 56
+  29:add <- list in src\macros.rs:1, line 3
+  32:find <- main in src\main.rs:8, line 23 ; run in src\main.rs:34, line 35
+  35:sum <- main in src\main.rs:8, line 16 ; run in src\main.rs:34, line 37 ; total in src\main.rs:61, line 63 63
+## Rust macros in functions: every name
+  ok files=3
+  ok refs=162 answered=158
+  2:5 macros -> src\macros.rs:1:1 Namespace mod macros
+  3:5 shop -> src\shop.rs:1:1 Namespace mod shop
+  5:5 shop -> src\shop.rs:1:1 Namespace mod shop
+  5:12 Item -> src\shop.rs:3:12 Struct struct Item
+  5:18 Shop -> src\shop.rs:20:12 Struct struct Shop
+  5:24 ShopError -> src\shop.rs:15:10 Enum enum ShopError
+  6:5 std -> <library>\lib.rs Namespace mod std
+  6:10 fmt -> <library>\fmt.rs Namespace mod fmt
+  6:15 Write -> <library>\mod.rs Interface trait Write
+  8:4 main -> src\main.rs:8:4 Function main()
+  9:13 shop -> src\main.rs:9:13 Local shop
+  9:20 Shop -> src\shop.rs:20:12 Struct struct Shop
+  9:26 new -> src\shop.rs:26:12 Method Shop::new() -> Shop
+  10:5 list -> src\macros.rs:1:14 Macro list!
+  10:11 shop -> src\main.rs:9:13 Local shop
+  11:9 first -> src\main.rs:11:9 Local first
+  11:17 pick -> src\macros.rs:6:14 Macro pick!
+  11:23 shop -> src\main.rs:9:13 Local shop
+  12:5 first -> src\main.rs:11:9 Local first
+  12:11 price -> src\shop.rs:5:9 Field Item::price: u32
+  12:17 count_ones -> <library>\uint_macros.rs Method u32::count_ones(self) -> u32
+  13:9 names -> src\main.rs:13:9 Local names
+  13:17 strings -> src\macros.rs:9:14 Macro strings!
+  14:5 names -> src\main.rs:13:9 Local names
+  14:11 len -> <library>\mod.rs Method Vec<T, A>::len(&self) -> usize
+  15:5 names -> src\main.rs:13:9 Local names
+  15:14 as_str -> <library>\string.rs Method String::as_str(&self) -> &str
+  15:23 len -> <library>\mod.rs Method str::len(&self) -> usize
+  16:5 make_let -> src\macros.rs:12:14 Macro make_let!
+  16:15 total -> src\main.rs:16:15 Local total
+  16:22 shop -> src\main.rs:9:13 Local shop
+  16:27 sum -> src\shop.rs:35:12 Method Shop::sum(&self) -> u32
+  17:5 total -> src\main.rs:16:15 Local total
+  17:11 leading_zeros -> <library>\uint_macros.rs Method u32::leading_zeros(self) -> u32
+  18:9 y -> src\main.rs:18:9 Local y
+  19:5 shadow -> src\macros.rs:15:14 Macro shadow!
+  19:13 y -> src\main.rs:19:13 Local y
+  20:5 y -> src\main.rs:19:13 Local y
+  20:7 to_uppercase -> <library>\str.rs Method str::to_uppercase(&self) -> String
+  21:5 println -> <library>\macros.rs Macro println!
+  21:19 total -> src\main.rs:16:15 Local total
+  21:27 first -> src\main.rs:11:9 Local first
+  21:38 first -> src\main.rs:11:9 Local first
+  21:44 name -> src\shop.rs:4:9 Field Item::name: String
+  21:49 len -> <library>\string.rs Method String::len(&self) -> usize
+  22:5 assert_eq -> <library>\mod.rs Macro assert_eq!
+  22:16 first -> src\main.rs:11:9 Local first
+  22:22 price -> src\shop.rs:5:9 Field Item::price: u32
+  22:29 total -> src\main.rs:16:15 Local total
+  22:46 names -> src\main.rs:13:9 Local names
+  22:52 len -> <library>\mod.rs Method Vec<T, A>::len(&self) -> usize
+  23:9 found -> src\main.rs:23:9 Local found
+  23:17 matches -> <library>\mod.rs Macro matches!
+  23:26 shop -> src\main.rs:9:13 Local shop
+  23:31 find -> src\shop.rs:32:12 Method Shop::find(&self, name: &str) -> Option<&Item>
+  23:46 Some -> <library>\option.rs EnumMember Option::Some(#[stable(feature = "rust1", since = "1.0.0")] T)
+  23:51 i -> src\main.rs:23:51 Local i
+  23:57 i -> src\main.rs:23:51 Local i
+  23:59 price -> src\shop.rs:5:9 Field Item::price: u32
+  24:5 found -> src\main.rs:23:9 Local found
+  24:11 then_some -> <library>\bool.rs Method bool::then_some<T: [const] Destruct>(self, t: T) -> Option<T>
+  25:9 v -> src\main.rs:25:9 Local v
+  25:13 vec -> <library>\macros.rs Macro vec!
+  25:18 Item -> src\shop.rs:3:12 Struct struct Item
+  25:24 new -> src\shop.rs:9:12 Method Item::new(name: &str, price: u32) -> Item
+  26:5 v -> src\main.rs:25:9 Local v
+  26:7 first -> <library>\mod.rs Method <[T]>::first(&self) -> Option<&T>
+  26:15 unwrap -> <library>\option.rs Method Option<T>::unwrap(self) -> T
+  26:24 price -> src\shop.rs:5:9 Field Item::price: u32
+  26:30 pow -> <library>\uint_macros.rs Method u32::pow(self, exp: u32) -> Self
+  27:13 text -> src\main.rs:27:13 Local text
+  27:20 String -> <library>\string.rs Struct struct String
+  27:28 new -> <library>\string.rs Method String::new() -> String
+  28:5 write -> <library>\mod.rs Macro write!
+  28:12 text -> src\main.rs:27:13 Local text
+  28:24 v -> src\main.rs:25:9 Local v
+  28:26 len -> <library>\mod.rs Method Vec<T, A>::len(&self) -> usize
+  28:33 unwrap -> <library>\result.rs Method Result<T, E>::unwrap(self) -> T where E: fmt::Debug
+  29:9 t -> src\main.rs:29:9 Local t
+  29:13 format -> <library>\macros.rs Macro format!
+  29:27 text -> src\main.rs:27:13 Local text
+  29:32 len -> <library>\string.rs Method String::len(&self) -> usize
+  30:5 t -> src\main.rs:29:9 Local t
+  30:7 trim -> <library>\mod.rs Method str::trim(&self) -> &str
+  31:13 run -> src\main.rs:34:4 Function run(shop: &Shop) -> Result<u32, ShopError>
+  31:18 shop -> src\main.rs:9:13 Local shop
+  34:4 run -> src\main.rs:34:4 Function run(shop: &Shop) -> Result<u32, ShopError>
+  34:8 shop -> src\main.rs:34:8 Param shop: &Shop
+  34:15 Shop -> src\shop.rs:20:12 Struct struct Shop
+  34:24 Result -> <library>\result.rs Enum enum Result
+  34:31 u32 ->
+  34:36 ShopError -> src\shop.rs:15:10 Enum enum ShopError
+  35:9 one -> src\main.rs:35:9 Local one
+  35:15 ensure_some -> src\macros.rs:18:14 Macro ensure_some!
+  35:28 shop -> src\main.rs:34:8 Param shop: &Shop
+  35:33 find -> src\shop.rs:32:12 Method Shop::find(&self, name: &str) -> Option<&Item>
+  35:47 ShopError -> src\shop.rs:15:10 Enum enum ShopError
+  35:58 Missing -> src\shop.rs:16:5 EnumMember ShopError::Missing
+  36:5 guard -> src\macros.rs:26:14 Macro guard!
+  36:12 one -> src\main.rs:35:9 Local one
+  36:16 price -> src\shop.rs:5:9 Field Item::price: u32
+  36:27 ShopError -> src\shop.rs:15:10 Enum enum ShopError
+  36:38 Empty -> src\shop.rs:17:5 EnumMember ShopError::Empty
+  37:9 sum -> src\main.rs:37:9 Local sum
+  37:15 sum_all -> src\macros.rs:29:14 Macro sum_all!
+  37:24 one -> src\main.rs:35:9 Local one
+  37:28 price -> src\shop.rs:5:9 Field Item::price: u32
+  37:35 shop -> src\main.rs:34:8 Param shop: &Shop
+  37:40 sum -> src\shop.rs:35:12 Method Shop::sum(&self) -> u32
+  37:47 twice -> src\macros.rs:33:14 Macro twice!
+  37:54 one -> src\main.rs:35:9 Local one
+  37:58 price -> src\shop.rs:5:9 Field Item::price: u32
+  38:5 hygienic -> src\macros.rs:36:14 Macro hygienic!
+  38:15 sum -> src\main.rs:37:9 Local sum
+  39:9 r -> src\main.rs:39:9 Local r
+  39:13 each -> src\macros.rs:39:14 Macro each!
+  39:19 shop -> src\main.rs:34:8 Param shop: &Shop
+  39:24 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  39:32 it -> src\main.rs:39:32 Local it
+  39:36 it -> src\main.rs:39:32 Local it
+  39:39 price -> src\shop.rs:5:9 Field Item::price: u32
+  39:45 count_ones -> <library>\uint_macros.rs Method u32::count_ones(self) -> u32
+  40:5 r -> src\main.rs:39:9 Local r
+  40:7 len -> <library>\mod.rs Method Vec<T, A>::len(&self) -> usize
+  41:5 Ok -> <library>\result.rs EnumMember Result::Ok(#[stable(feature = "rust1", since = "1.0.0")] T)
+  41:8 sum -> src\main.rs:37:9 Local sum
+  41:12 pow -> <library>\uint_macros.rs Method u32::pow(self, exp: u32) -> Self
+  44:4 inner -> src\main.rs:44:4 Function inner() -> usize
+  44:15 usize ->
+  45:18 local -> src\main.rs:45:18 Macro local!
+  51:11 OFFSET -> src\main.rs:51:11 Variable OFFSET: usize
+  51:19 usize ->
+  52:9 kept -> src\main.rs:52:9 Local kept
+  52:16 String -> <library>\string.rs Struct struct String
+  52:24 from -> <library>\string.rs Method <String as From<&str>>::from(s: &str) -> String
+  53:9 n -> src\main.rs:53:9 Local n
+  53:13 local -> src\main.rs:45:18 Macro local!
+  53:20 kept -> src\main.rs:52:9 Local kept
+  53:25 as_str -> <library>\string.rs Method String::as_str(&self) -> &str
+  54:5 n -> src\main.rs:53:9 Local n
+  54:7 count_ones -> <library>\uint_macros.rs Method usize::count_ones(self) -> u32
+  55:5 helper_fn -> src\macros.rs:46:14 Macro helper_fn!
+  55:16 helper -> src\main.rs:55:16 Function helper(n: usize) -> u64
+  56:5 helper -> src\main.rs:55:16 Function helper(n: usize) -> u64
+  56:12 n -> src\main.rs:53:9 Local n
+  56:15 to_string -> <library>\string.rs Method <T as ToString>::to_string(&self) -> String
+  57:5 n -> src\main.rs:53:9 Local n
+  60:6 Shop -> src\shop.rs:20:12 Struct struct Shop
+  61:12 total -> src\main.rs:61:12 Method Shop::total(&self) -> u32
+  61:19 self -> src\main.rs:61:19 Param self: &self
+  61:28 u32 ->
+  62:13 me -> src\main.rs:62:13 Local me
+  62:18 same -> src\macros.rs:49:14 Macro same!
+  62:24 self -> src\main.rs:61:19 Param self: &self
+  63:9 me -> src\main.rs:62:13 Local me
+  63:12 sum -> src\shop.rs:35:12 Method Shop::sum(&self) -> u32
+  63:20 same -> src\macros.rs:49:14 Macro same!
+  63:26 self -> src\main.rs:61:19 Param self: &self
+  63:31 sum -> src\shop.rs:35:12 Method Shop::sum(&self) -> u32
+  63:40 same -> src\macros.rs:49:14 Macro same!
+  63:46 Self -> src\shop.rs:20:12 Struct struct Shop
+  63:52 START -> src\shop.rs:25:15 Field Shop::START: u32
+  ok files=3
+  ok refs=66 answered=60
+  2:10 Debug -> <library>\mod.rs Macro Debug!
+  2:17 Clone -> <library>\clone.rs Interface trait Clone | <library>\clone.rs Macro Clone!
+  3:12 Item -> src\shop.rs:3:12 Struct struct Item
+  4:9 name -> src\shop.rs:4:9 Field Item::name: String
+  4:15 String -> <library>\string.rs Struct struct String
+  5:9 price -> src\shop.rs:5:9 Field Item::price: u32
+  5:16 u32 ->
+  8:6 Item -> src\shop.rs:3:12 Struct struct Item
+  9:12 new -> src\shop.rs:9:12 Method Item::new(name: &str, price: u32) -> Item
+  9:16 name -> src\shop.rs:9:16 Param name: &str
+  9:23 str ->
+  9:28 price -> src\shop.rs:9:28 Param price: u32
+  9:35 u32 ->
+  9:43 Item -> src\shop.rs:3:12 Struct struct Item
+  10:9 Item -> src\shop.rs:3:12 Struct struct Item
+  10:16 name -> src\shop.rs:4:9 Field Item::name: String
+  10:22 name -> src\shop.rs:9:16 Param name: &str
+  10:27 to_string -> <library>\string.rs Method <T as ToString>::to_string(&self) -> String
+  10:40 price -> src\shop.rs:5:9 Field Item::price: u32 | src\shop.rs:9:28 Param price: u32
+  14:10 Debug -> <library>\mod.rs Macro Debug!
+  15:10 ShopError -> src\shop.rs:15:10 Enum enum ShopError
+  16:5 Missing -> src\shop.rs:16:5 EnumMember ShopError::Missing
+  17:5 Empty -> src\shop.rs:17:5 EnumMember ShopError::Empty
+  20:12 Shop -> src\shop.rs:20:12 Struct struct Shop
+  21:9 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  21:16 Vec -> <library>\mod.rs Struct struct Vec
+  21:20 Item -> src\shop.rs:3:12 Struct struct Item
+  24:6 Shop -> src\shop.rs:20:12 Struct struct Shop
+  25:15 START -> src\shop.rs:25:15 Field Shop::START: u32
+  25:22 u32 ->
+  26:12 new -> src\shop.rs:26:12 Method Shop::new() -> Shop
+  26:21 Shop -> src\shop.rs:20:12 Struct struct Shop
+  27:9 Shop -> src\shop.rs:20:12 Struct struct Shop
+  27:16 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  27:23 vec -> <library>\macros.rs Macro vec!
+  29:12 add -> src\shop.rs:29:12 Method Shop::add(&mut self, item: Item)
+  29:21 self -> src\shop.rs:29:21 Param self: &mut self
+  29:27 item -> src\shop.rs:29:27 Param item: Item
+  29:33 Item -> src\shop.rs:3:12 Struct struct Item
+  30:9 self -> src\shop.rs:29:21 Param self: &mut self
+  30:14 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  30:20 push -> <library>\mod.rs Method Vec<T, A>::push(&mut self, value: T)
+  30:25 item -> src\shop.rs:29:27 Param item: Item
+  32:12 find -> src\shop.rs:32:12 Method Shop::find(&self, name: &str) -> Option<&Item>
+  32:18 self -> src\shop.rs:32:18 Param self: &self
+  32:24 name -> src\shop.rs:32:24 Param name: &str
+  32:31 str ->
+  32:39 Option -> <library>\option.rs Enum enum Option
+  32:47 Item -> src\shop.rs:3:12 Struct struct Item
+  33:9 self -> src\shop.rs:32:18 Param self: &self
+  33:14 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  33:20 iter -> <library>\mod.rs Method <[T]>::iter(&self) -> Iter<'_, T>
+  33:27 find -> <library>\macros.rs Method <Iter<'a, T> as Iterator>::find<P>(&mut self, mut predicate: P) -> Option<Self::Item> where Self: Sized, P: FnMut(&Self::Item) -> bool
+  33:33 i -> src\shop.rs:33:33 Param i
+  33:36 i -> src\shop.rs:33:33 Param i
+  33:38 name -> src\shop.rs:4:9 Field Item::name: String
+  33:46 name -> src\shop.rs:32:24 Param name: &str
+  35:12 sum -> src\shop.rs:35:12 Method Shop::sum(&self) -> u32
+  35:17 self -> src\shop.rs:35:17 Param self: &self
+  35:26 u32 ->
+  36:9 sum_all -> src\macros.rs:29:14 Macro sum_all!
+  36:18 self -> src\shop.rs:35:17 Param self: &self
+  36:23 items -> src\shop.rs:21:9 Field Shop::items: Vec<Item>
+  36:32 price -> src\shop.rs:5:9 Field Item::price: u32
+  36:39 Self -> src\shop.rs:20:12 Struct struct Shop
+  36:45 START -> src\shop.rs:25:15 Field Shop::START: u32
+## Rust macros in functions: a macro that is put right in another file
+  11:copy -> STAYED; status=未找到 "copy" 的定义
+  11:copy -> main.rs:10:18 | declare!(copy, item.price);
 ## ends
   ended: 0

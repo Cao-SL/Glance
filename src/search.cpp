@@ -11,6 +11,7 @@
 #include "editor.h"
 #include "files.h"
 #include "localhistory.h"
+#include "netio.h"
 #include "rename.h"
 #include "settings.h"
 #include "textio.h"
@@ -138,7 +139,7 @@ void SearchView::Resized() {
 }
 
 void SearchView::FocusInput(const wstring& seed) {
-  if (rename_ && !rename_->HasFocus() && seed.empty()) return rename_->Focus();  // (again, or with a word: a search)
+  if (rename_ && !rename_->HasFocus()) return rename_->Focus();  // (back to it from the editor; once more: a search)
   CloseRename();
   if (rename_) return rename_->Focus();  // (it is writing)
   if (!seed.empty() && seed.find(L'\n') == wstring::npos) query_->SetText(seed);
@@ -198,7 +199,7 @@ void SearchView::Clear() {
   searchGen_++;
   results_.clear();
   rows_.clear();
-  totalMatches_ = filesSearched_ = skippedLarge_ = 0;
+  totalMatches_ = filesSearched_ = skippedLarge_ = skippedLost_ = 0;
   searching_ = capped_ = false;
   error_.clear();
   status_.clear();
@@ -516,8 +517,15 @@ class SearchRun {
   std::shared_ptr<std::wregex> re;
   std::shared_ptr<const fileindex::List> list;
   std::shared_ptr<std::atomic<bool>> token;
-  // Called in order, one call at a time. searched / large: totals so far.
-  std::function<void(std::vector<FileResult> files, int searched, int large, bool capped, bool done)> post;
+  // Called in order, one call at a time. searched / large / lost (no memory for them): totals so far.
+  std::function<void(std::vector<FileResult> files, int searched, int large, int lost, bool capped, bool done)> post;
+  std::function<void()> failed;  // (UI thread) it ended early for a lack of memory
+
+  // (UI thread) One of its threads got no memory (first: the one that starts it).
+  void Failed(bool first) {
+    if (first && !finished_.exchange(true)) broken_ = true;
+    if (broken_.exchange(false)) failed();
+  }
 
   void Run(const std::shared_ptr<SearchRun>& self) {
     if (!list || list->empty()) {
@@ -526,7 +534,7 @@ class SearchRun {
       list = walked;
     }
     if (*token) return;
-    if (list->empty()) return post({}, 0, 0, false, true);
+    if (list->empty()) return post({}, 0, 0, 0, false, true);
     inc_ = Patterns(job.include), exc_ = Patterns(job.exclude);
     needle_ = job.opts.matchCase ? job.text : Lower(job.text);
     if (!re) filter_.Init(needle_, job.opts.matchCase);
@@ -534,25 +542,20 @@ class SearchRun {
     // One core is left to the UI. Beyond 8 threads the disk and the virus scanner are the limit, not the CPU.
     size_t n = std::clamp((int)std::thread::hardware_concurrency() - 1, 1, 8);
     n = std::min(n, list->size());
-    for (size_t i = 1; i < n; i++) {
-      try {
-        std::thread([self] { self->Work(); }).detach();
-      } catch (const std::system_error&) {
-        break;  // (the threads started so far do all the work)
-      }
-    }
+    // (one that cannot be started is left out: the others do all the work)
+    for (size_t i = 1; i < n; i++) StartJob([self] { self->Work(); }, [self] { self->Failed(false); });
     Work();
   }
 
  private:
-  enum : uint8_t { kDone = 1, kSearched = 2, kLarge = 4 };
+  enum : uint8_t { kDone = 1, kSearched = 2, kLarge = 4, kLost = 8 };
   std::vector<wstring> inc_, exc_;
   wstring needle_;
   ByteFilter filter_;
   FileGate gate_;
   std::atomic<size_t> claim_{0};
   std::atomic<int> found_{0};           // matches handed in, released or not
-  std::atomic<bool> finished_{false};
+  std::atomic<bool> finished_{false}, broken_{false};
   // under mu_
   std::mutex mu_;
   std::vector<uint8_t> state_;          // per file of the list
@@ -560,12 +563,16 @@ class SearchRun {
   size_t next_ = 0;                     // the first file not released
   std::vector<FileResult> chunk_;       // released, not posted
   int left_ = kMaxMatches;              // what the released files leave of the limit
-  int searched_ = 0, large_ = 0;
+  int searched_ = 0, large_ = 0, lost_ = 0;
   uint64_t lastPost_ = 0;
 
   bool Stopped() const { return *token || finished_; }
 
   void Work() {
+    // no memory to go on (not even for the results): the search ends, and does not pass for complete
+    job::OnThrow end([&] {
+      if (!finished_.exchange(true)) broken_ = true;
+    });
     string raw;
     while (!Stopped()) {
       // files are taken in order: once the limit is reached by those handed in, later ones cannot be in the list
@@ -581,7 +588,11 @@ class SearchRun {
         fr.path = PathJoin(job.root, rel);
         try {
           if (SearchFile(fr, raw, kMaxMatches - found)) st |= kLarge;
-        } catch (...) {  // out of memory and the like: an exception leaving a search thread would end the program
+        } catch (const std::bad_alloc&) {
+          std::vector<SearchView::Match>().swap(fr.matches);
+          string().swap(raw);
+          st |= kLost;
+        } catch (...) {  // (a regular expression too complex for this text)
           fr.matches.clear();
         }
         if (Stopped()) return;  // (the file may be half searched)
@@ -601,6 +612,7 @@ class SearchRun {
     for (; next_ < state_.size() && state_[next_] && left_ > 0; next_++) {
       if (state_[next_] & kSearched) searched_++;
       if (state_[next_] & kLarge) large_++;
+      if (state_[next_] & kLost) lost_++;
       auto it = ready_.begin();
       if (it == ready_.end() || it->first != next_) continue;
       auto& m = it->second.matches;
@@ -615,7 +627,7 @@ class SearchRun {
     if (!done && since < (chunk_.empty() ? 120 : 60)) return;
     std::vector<FileResult> c;
     c.swap(chunk_);
-    post(std::move(c), searched_, large_, left_ <= 0, done);
+    post(std::move(c), searched_, large_, lost_, left_ <= 0, done);
     lastPost_ = NowMs();
   }
 
@@ -738,8 +750,8 @@ void SearchView::Start() {
   run->re = re;
   run->list = fileindex::Get();
   run->token = token;
-  run->post = [this, token](std::vector<FileResult> files, int searched, int large, bool capped, bool done) {
-    RunOnUI([this, token, c = std::move(files), searched, large, capped, done]() mutable {
+  run->post = [this, token](std::vector<FileResult> files, int searched, int large, int lost, bool capped, bool done) {
+    RunOnUI([this, token, c = std::move(files), searched, large, lost, capped, done]() mutable {
       if (*token) return;
       const size_t had = results_.size();
       for (auto& f : c) {
@@ -748,13 +760,21 @@ void SearchView::Start() {
       }
       filesSearched_ = searched;
       skippedLarge_ = large;
+      skippedLost_ = lost;
       capped_ = capped;
       if (done) searching_ = false;
       AppendRows(had);
       Invalidate();
     });
   };
-  std::thread([run] { run->Run(run); }).detach();
+  run->failed = [this, token] {
+    if (*token) return;
+    *token = true;
+    searching_ = false;
+    error_ = L"内存不足，搜索没有完成";
+    Invalidate();
+  };
+  StartJob([run] { run->Run(run); }, [run] { run->Failed(true); });
 }
 
 // ---------------------------------------------------------------- replace worker
@@ -766,6 +786,7 @@ struct ReplTarget {
   // the places are given (filereplace::Write): what each becomes, and whether the text is the one they are from
   const std::vector<wstring>* with = nullptr;
   const std::function<bool(const string&)>* same = nullptr;
+  bool dry = false;                        // nothing is written (filereplace::Check)
   wstring skip;                            // set on the UI thread: not touched, with this reason
 };
 struct ReplaceJob {
@@ -779,6 +800,7 @@ struct ReplaceOut {
   wstring path, error;  // error: nothing was written, the file's rows stay as they were
   int replaced = 0, stale = 0;
   bool wrote = false;
+  bool again = false;  // `remaining` is not known: to be searched again
   std::vector<SearchView::Match> remaining;
 };
 
@@ -875,12 +897,12 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
   // A recorded match still applies when the same text is there and the search would still match it there.
   auto verify = [&](const SearchView::Match& m) -> const Hit* {
     if (m.line < 1 || m.line > (int)starts.size()) return nullptr;
+    if (rf.with) {  // (a given place may go over a line's end)
+      static const Hit kGiven{};
+      return text.compare(starts[m.line - 1] + m.col, m.len, m.text) == 0 ? &kGiven : nullptr;
+    }
     std::wstring_view l = LineAt(text, starts, m.line - 1);
     if ((size_t)m.col + m.len > l.size() || l.substr(m.col, m.len) != m.text) return nullptr;
-    if (rf.with) {
-      static const Hit kGiven{};
-      return &kGiven;
-    }
     for (const Hit& h : hitsOf(m.line))
       if (h.col == (size_t)m.col && h.len == (size_t)m.len) return &h;
     return nullptr;
@@ -948,6 +970,12 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
       out.error = L"文件在替换期间被修改，未修改";
       return out;
     }
+    if (rf.dry) {
+      const HANDLE h = CreateFileW(rf.path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (h == INVALID_HANDLE_VALUE) out.error = GetLastError() == ERROR_SHARING_VIOLATION ? wstring(L"文件正被其他程序使用") : L"无法写入: " + LastErrorText();
+      else CloseHandle(h);
+      return out;
+    }
     lhist::Snapshot(rf.path, raw, "prereplace");  // local history keeps what is replaced (queued, written later)
     wstring err;
     if (!WriteAtomic(rf.path, bytes, &err)) {
@@ -957,42 +985,58 @@ ReplaceOut ReplaceInFile(const ReplaceJob& job, const ReplTarget& rf) {
     out.wrote = true;
     out.replaced = (int)edits.size();
   }
-  // Move the kept matches to where they are in the new text.
-  std::vector<size_t> nstarts = edits.empty() ? std::move(starts) : LineStarts(result);
-  size_t ei = 0;
-  ptrdiff_t shift = 0;
-  for (auto& [at, m] : kept) {  // kept is in file order
-    while (ei < edits.size() && edits[ei].at < at) {
-      shift += (ptrdiff_t)edits[ei].with.size() - (ptrdiff_t)edits[ei].len;
-      ei++;
+  // Move the kept matches to where they are in the new text. (No memory for that: the file is written all the same.)
+  auto move = [&] {
+    std::vector<size_t> nstarts = edits.empty() ? std::move(starts) : LineStarts(result);
+    size_t ei = 0;
+    ptrdiff_t shift = 0;
+    for (auto& [at, m] : kept) {  // kept is in file order
+      while (ei < edits.size() && edits[ei].at < at) {
+        shift += (ptrdiff_t)edits[ei].with.size() - (ptrdiff_t)edits[ei].len;
+        ei++;
+      }
+      size_t na = (size_t)((ptrdiff_t)at + shift);
+      size_t li = std::upper_bound(nstarts.begin(), nstarts.end(), na) - nstarts.begin() - 1;
+      SearchView::Match nm = m;
+      nm.line = (int)li + 1;
+      nm.col = (int)(na - nstarts[li]);
+      SetPreview(nm, LineAt(result, nstarts, li), nm.col);
+      out.remaining.push_back(std::move(nm));
     }
-    size_t na = (size_t)((ptrdiff_t)at + shift);
-    size_t li = std::upper_bound(nstarts.begin(), nstarts.end(), na) - nstarts.begin() - 1;
-    SearchView::Match nm = m;
-    nm.line = (int)li + 1;
-    nm.col = (int)(na - nstarts[li]);
-    SetPreview(nm, LineAt(result, nstarts, li), nm.col);
-    out.remaining.push_back(std::move(nm));
-  }
+  };
+  if (!job::Try(move)) out.again = true;
   return out;
 }
 }  // namespace
 
-filereplace::Result filereplace::Write(const wstring& path, const std::vector<Edit>& edits,
-                                       const std::function<bool(const string&)>& same) {
+static filereplace::Result Given(const wstring& path, const std::vector<filereplace::Edit>& edits,
+                                 const std::function<bool(const string&)>& same, bool dry) {
+  netio::TestDelay(path);
   ReplTarget t;
   std::vector<wstring> with;
   t.path = path;
-  for (const Edit& e : edits) {
+  for (const filereplace::Edit& e : edits) {
     SearchView::Match m;
     m.line = e.line, m.col = e.col, m.len = e.len, m.text = e.text;
     t.matches.push_back(std::move(m));
     with.push_back(e.with);
   }
   t.pick.assign(edits.size(), 1);
-  t.with = &with, t.same = &same;
-  ReplaceOut o = ReplaceInFile(ReplaceJob(), t);
-  return {std::move(o.error), o.replaced};
+  t.with = &with, t.same = &same, t.dry = dry;
+  try {
+    ReplaceOut o = ReplaceInFile(ReplaceJob(), t);
+    return {std::move(o.error), o.replaced};
+  } catch (const std::exception&) {  // (out of memory: before anything was written)
+    return {L"内存不足，未修改", 0};
+  }
+}
+filereplace::Result filereplace::Write(const wstring& path, const std::vector<Edit>& edits,
+                                       const std::function<bool(const string&)>& same) {
+  return Given(path, edits, same, false);
+}
+filereplace::Result filereplace::Check(const wstring& path, const std::vector<Edit>& edits,
+                                       const std::function<bool(const string&)>& same) {
+  return Given(path, edits, same, true);
 }
 
 wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confirm) {
@@ -1101,6 +1145,7 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
       }
       replaced += o.replaced;
       stale += o.stale;
+      pendingSearch_ |= o.again;
       if (o.wrote) {
         filesChanged++;
         // reload a clean open document now instead of waiting for the file watcher
@@ -1152,32 +1197,41 @@ wstring SearchView::Replace(int file, int match, DirtyMode dirtyMode, bool confi
   };
   if (job.files.size() <= 1) {
     // one file: quick, and done before any document can change underneath
-    std::vector<ReplaceOut> outs;
-    for (auto& rf : job.files) outs.push_back(ReplaceInFile(job, rf));
+    std::vector<ReplaceOut> outs(job.files.size());
+    for (size_t i = 0; i < outs.size(); i++) {
+      outs[i].path = job.files[i].path;
+      outs[i].error = L"内存不足，未修改";
+      job::Try([&] { outs[i] = ReplaceInFile(job, job.files[i]); });
+    }
     finish(std::move(outs), false);
     return L"";
   }
   Invalidate();
   auto done = replaceDone_;
   std::weak_ptr<int> life = life_;
-  std::thread([job = std::move(job), token, done, finish, life]() mutable {
+  struct Outs {
+    ReplaceJob job;
+    std::vector<ReplaceOut> files;  // (until a file is through: not touched)
+    size_t reached = 0;
+  };
+  auto o = std::make_shared<Outs>();
+  o->job = std::move(job);
+  o->files.resize(o->job.files.size());
+  for (size_t i = 0; i < o->files.size(); i++) {
+    o->files[i].path = o->job.files[i].path;
+    o->files[i].error = L"内存不足，未修改";
+  }
+  StartJob([o, token, done] {
     // a cancel takes effect between files only: a file is either written completely (atomically) or not touched
-    std::vector<ReplaceOut> outs;
-    bool stopped = false;
-    for (auto& rf : job.files) {
-      if (*token) {
-        stopped = true;
-        break;
-      }
-      outs.push_back(ReplaceInFile(job, rf));
-      ++*done;
-    }
-    // always report back (replacing_ must be reset), unless the view itself is gone
-    RunOnUI([life, finish, stopped, outs = std::move(outs)]() mutable {
-      if (life.expired()) return;
-      finish(std::move(outs), stopped);
-    });
-  }).detach();
+    for (; o->reached < o->files.size() && !*token; ++*done, o->reached++)
+      job::Try([&] { o->files[o->reached] = ReplaceInFile(o->job, o->job.files[o->reached]); });
+  }, [life, finish, o, token] {
+    // always reports back (replacing_ must be reset), unless the view itself is gone
+    if (life.expired()) return;
+    const bool stopped = *token && o->reached < o->files.size();
+    if (stopped) o->files.resize(o->reached);  // (the files not reached keep their rows)
+    finish(std::move(o->files), stopped);
+  }, kNoMemDone);
   return L"";
 }
 
@@ -1306,6 +1360,8 @@ wstring SearchView::Remote(const wstring& op, const wstring& arg) {
                        L"skippedLarge=%d status=%s",
                        (int)searching_, (int)replacing_, (int)results_.size(), totalMatches_, (int)showReplace_,
                        (int)(CanReplace() && !searching_), skippedLarge_, status_.c_str());
+    if (!error_.empty()) s += L" error=" + error_;
+    if (skippedLost_) s += Format(L" notSearched=%d", skippedLost_);
     int lines = 0;
     for (auto& f : results_) {
       if (lines++ > 120) break;
@@ -1441,6 +1497,7 @@ wstring SearchView::Summary(bool* bad) const {
   if (searching_) return Format(L"正在搜索... 已检查 %s 个文件", FormatCount(filesSearched_).c_str());
   wstring skipped =
       skippedLarge_ ? Format(L"，已跳过 %s 个大于 16 MB 的文件", FormatCount(skippedLarge_).c_str()) : wstring();
+  if (skippedLost_) skipped += Format(L"，内存不足，有 %s 个文件没有搜索", FormatCount(skippedLost_).c_str());
   if (!results_.empty())
     return Format(L"%s 个文件中有 %s 个结果%s", FormatCount(results_.size()).c_str(), FormatCount(totalMatches_).c_str(),
                   capped_ ? L" (结果过多，已截断)" : L"") +

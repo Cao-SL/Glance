@@ -6,8 +6,9 @@
 //                 and what is unsure or in the way (rename.cpp: both run on a worker, on one state of the workspace)
 //      -> at once when all of it is certain and in the file being edited; else a preview over the search view
 //                 (rename_view.cpp), where each place and each file can be left out
-//      -> apply   open documents in the editor (one undo step each), closed files on disk through the writer of
-//                 replace in files (filereplace, search.h). Each file only when its text is still the one looked at.
+//      -> apply   first every file is looked at: is its text still the one the places are from, can it be written? If
+//                 one is not, nothing is changed and the preview says which. Then open documents in the editor (one undo
+//                 step each), closed files on disk through the writer of replace in files (filereplace, search.h).
 //
 // Nothing is changed that the resolver did not confirm unless the user ticks it, nothing outside the workspace or in a
 // library, and nothing at all when the name's declaration is there.
@@ -55,6 +56,7 @@ struct Plan {
   bool unknown = false;  // the name could not be resolved: everything is unsure
   std::vector<wstring> warnings;
   std::vector<File> files;
+  std::vector<wstring> also;  // other paths of these files, through folder links in the workspace
   wstring moveFrom, moveTo;  // the file named after the type
   bool move = false;
   int texts = 0;         // places in comments and strings
@@ -93,7 +95,7 @@ bool Step(int dir);
 // The preview, a child window over the search view (SearchView::RenamePreview).
 class View : public Pane {
  public:
-  void Searching(const wstring& what);  // the places are being looked for
+  void Searching(const wstring& what, bool forIndex = false);  // the places are being looked for; or not yet: the index first
   void Show(Plan p);
   bool Writing() const { return writing_; }
   void Closing();                       // the host takes it away: what is under way is dropped
@@ -126,6 +128,10 @@ class View : public Pane {
   std::shared_ptr<std::atomic<int>> done_ = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<int> life_ = std::make_shared<int>(0);
   int sel_ = -1, hoverRow_ = -1, hover_ = H_None, hoverAt_ = -1;
+  uint64_t waitFrom_ = 0;                           // for the index, since (0: no)
+  int at_ = H_Row;                                  // what the keyboard is on (Tab)
+  bool allWarnings_ = false, moreWarnings_ = false;  // every line of them is shown; some are not
+  int warnRest_ = -1;                                // the warning from which on they are only counted
   float scroll_ = 0;
   ScrollBar vbar_;
   // laid out for a width: the lines of the warnings, and where things are
@@ -145,13 +151,17 @@ class View : public Pane {
   void Apply();
   void Finish(std::vector<std::pair<int, wstring>> failed, int places, int files, int unsaved);
   void Click(int hit);
+  bool Reachable(int hit) const;                    // by the keyboard, now
+  int At() const { return HasFocus() && Reachable(at_) ? at_ : HasFocus() ? H_Row : H_None; }
 };
 
 // What the preview and the renaming at once share: changes the ticked places of a plan. Returns what was done and what
 // was not through `done` (UI thread; at once when no closed file is among them).
 struct Outcome {
   int places = 0, files = 0, unsaved = 0;               // changed; open documents left with unsaved changes
+  bool held = false;                                    // nothing was changed at all: `failed` cannot be changed now
   bool moved = false;                                   // Plan::move was done
+  wstring moveWhy;                                      // it was to be done, and was not
   std::vector<std::pair<int, wstring>> failed;          // file of the plan, why
 };
 void Carry(std::shared_ptr<Plan> plan, bool texts, std::shared_ptr<std::atomic<int>> progress, std::function<void(Outcome)> done);

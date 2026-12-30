@@ -1328,7 +1328,7 @@ void DisposeBlocks(std::vector<std::unique_ptr<MdBlock>>& v) {
     if (b && (b->live || b->mmd)) b.reset();
     else if (b) rest.push_back(std::move(b));
   v.clear();
-  if (rest.size() > 2000) std::thread([r = std::move(rest)]() mutable { r.clear(); }).detach();
+  if (rest.size() > 2000) StartJob([r = std::make_shared<decltype(rest)>(std::move(rest))] { r->clear(); }, kNoMemQuiet);
 }
 }  // namespace
 
@@ -1380,7 +1380,8 @@ void MarkdownView::Refresh() {
   if (!src) return;
   string t = DocText(src.get());
   if (mermaid::IsMermaidPath(src->path)) t = mermaid::AsMarkdown(t);  // .mmd: one diagram
-  if (text_ && *text_ == t && (!blocks_.empty() || parsing_)) return;
+  if (text_ && *text_ == t && (!blocks_.empty() || parsing_) && parsedAll_) return;
+  parsedAll_ = true;
   text_ = std::make_shared<const string>(std::move(t));
   doc_->title = L"预览 " + src->title;
   if (text_->size() <= kSyncParseBytes) {
@@ -1416,7 +1417,7 @@ void MarkdownView::StartParse() {
   wstring root = g_wb ? g_wb->root : L"";
   std::shared_ptr<const string> text = text_;
   std::weak_ptr<int> alive = alive_;
-  std::thread([this, seq, dir, root, text, alive] {
+  StartJob([this, seq, dir, root, text, alive] {
     std::shared_ptr<MdParsed> parsed = ParseMarkdown(*text, dir, root);
     RunOnUI([this, seq, parsed, alive] {
       if (alive.expired() || seq != parseSeq_) return;  // (the view is gone, or another document / text since)
@@ -1427,7 +1428,12 @@ void MarkdownView::StartParse() {
         StartParse();
       }
     });
-  }).detach();
+  }, [this, seq, alive] {
+    if (alive.expired() || seq != parseSeq_) return;
+    parsing_ = reparse_ = false;
+    parsedAll_ = false;  // (what is shown is of an earlier text, or its start: made anew at the next look)
+    TellNoMemory(L"预览没有完成");
+  });
 }
 
 // Puts a parse result in place of the blocks. Blocks whose content did not change are kept (with their measured
@@ -3965,7 +3971,7 @@ void MarkdownView::FindStart(TextPos origin, bool scroll, int pending) {
   findBusy_ = true;
   std::weak_ptr<int> alive = alive_;
   std::shared_ptr<std::atomic<uint64_t>> latest = findLatest_;
-  std::thread([this, seq, corpus, o, latest, alive, origin, scroll] {
+  StartJob([this, seq, corpus, o, latest, alive, origin, scroll] {
     double t0 = FindNowMs();
     auto h = std::make_shared<std::vector<MdFindHit>>();
     bool capped = false, bad = false;
@@ -3976,7 +3982,11 @@ void MarkdownView::FindStart(TextPos origin, bool scroll, int pending) {
       findMs_ = ms;
       FindDone(std::move(*h), capped, bad, origin, scroll);
     });
-  }).detach();
+  }, [this, seq, alive, origin] {
+    if (alive.expired() || seq != findSeq_) return;
+    FindDone({}, false, false, origin, false);
+    TellNoMemory(L"查找没有完成");
+  });
 }
 
 void MarkdownView::FindDone(std::vector<MdFindHit>&& hits, bool capped, bool bad, TextPos origin, bool scroll) {

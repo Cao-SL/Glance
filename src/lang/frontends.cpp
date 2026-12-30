@@ -342,7 +342,11 @@ wstring Remote(const wstring& arg) {
     if (g_benchRunning) return L"error: a bench is running";
     g_benchRunning = true;
     g_benchResult = L"running: 0 files parsed";
-    std::thread(Bench, rest, bodies).detach();
+    StartJob([rest, bodies] { Bench(rest, bodies); }, [] {
+      std::lock_guard l(g_benchMu);
+      g_benchRunning = false;
+      g_benchResult = L"no memory";
+    });
     return L"started";
   }
   if (op == L"check" || op == L"dump") {

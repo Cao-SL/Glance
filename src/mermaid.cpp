@@ -3568,6 +3568,7 @@ struct Block::Entry {
   wstring err;
   bool done = false;
   uint64_t used = 0;
+  uint64_t lost = 0;  // when there was no memory to build it (err says so)
   std::vector<HWND> waiters;
 };
 
@@ -3611,6 +3612,11 @@ float Block::Layout(const std::wstring& code, float w, float bodyFs, float codeF
   auto& cache = Cache();
   auto key = std::make_pair(code, fsKey);
   auto it = cache.find(key);
+  if (it != cache.end() && it->second->lost && NowMs() - it->second->lost > 3000) {  // (no memory then: tried again)
+    if (e_ == it->second) e_.reset();
+    cache.erase(it);
+    it = cache.end();
+  }
   // this block's own build stays usable when the cache dropped it (a document with more diagrams than the cache
   // holds would otherwise build them again on every layout)
   bool own = it == cache.end() && e_ && e_->fsKey == fsKey && e_->text == code;
@@ -3645,7 +3651,10 @@ float Block::Layout(const std::wstring& code, float w, float bodyFs, float codeF
               for (HWND h : e->waiters)
                 if (IsWindow(h)) InvalidateRect(h, nullptr, FALSE);
               e->waiters.clear();
-            },
+            }, NoMemResult([e, res] {
+              res->d = nullptr, res->err = L"Mermaid: 内存不足";
+              e->lost = NowMs();
+            }),
             40);
     it = cache.find(key);
     if (it == cache.end()) {  // (evicted meanwhile: cannot happen, the entry is not done)

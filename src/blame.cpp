@@ -318,7 +318,7 @@ void ArmTimer() {
   }
   ULONGLONG now = GetTickCount64();
   UINT ms = next > now ? (UINT)std::min<ULONGLONG>(next - now, 60000) : 1;
-  g_timer = SetTimer(nullptr, g_timer, ms, TimerProc);
+  g_timer = SetTimer(nullptr, g_timer, ms, job::UiTimer<TimerProc>);
 }
 
 void Schedule(Doc* d, DWORD delay) {
@@ -392,10 +392,14 @@ void Launch(const DocPtr& d) {
   std::shared_ptr<string> input;
   if (d->dirty) input = std::make_shared<string>(FromUtf8(DocText(d.get()), d->fmt));
   std::weak_ptr<Doc> wd = d;
-  std::thread([wd, gen, version, input, top = st.top, path = d->path] {
+  StartJob([wd, gen, version, input, top = st.top, path = d->path] {
     Result r = Run(top, path, input.get());
     RunOnUI([wd, gen, version, r = std::move(r)]() mutable { Finish(wd, gen, version, std::move(r)); });
-  }).detach();
+  }, [wd, gen, version] {
+    Result r;
+    r.err = 3, r.msg = kNoMemText;
+    Finish(wd, gen, version, std::move(r));
+  });
 }
 
 const Commit* CommitAt(Doc* d, int line) {

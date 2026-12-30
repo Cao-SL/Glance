@@ -57,11 +57,33 @@ static std::vector<wchar_t> GitEnvBlock(const std::vector<wstring>* extra) {
   return env;
 }
 
-static void ReadPipe(HANDLE h, string* out) {
+// (without memory for it the rest is read and dropped: the process is not to hang on a full pipe)
+static void ReadPipe(HANDLE h, string* out, std::atomic<bool>* lost) {
   char buf[65536];
   DWORD n;
-  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) out->append(buf, n);
+  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n)
+    if (!*lost && !job::Try([&] { out->append(buf, n); })) *lost = true;
 }
+
+static bool NoMemoryError(DWORD e) {
+  return e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_OUTOFMEMORY || e == ERROR_COMMITMENT_LIMIT || e == ERROR_NO_SYSTEM_RESOURCES;
+}
+
+namespace {
+struct Handles {  // closed on every way out
+  std::vector<HANDLE> h;
+  Handles() { h.reserve(16); }
+  ~Handles() {
+    for (HANDLE x : h) CloseHandle(x);
+  }
+  void Add(HANDLE x) {
+    if (x && x != INVALID_HANDLE_VALUE) h.push_back(x);
+  }
+  void Close(HANDLE x) {
+    if (auto it = std::find(h.begin(), h.end(), x); it != h.end()) h.erase(it), CloseHandle(x);
+  }
+};
+}  // namespace
 
 // Starts a process that inherits exactly its own standard handles. Runs started at the same time on other threads
 // (refreshes of several repositories, a commit during one) make inheritable pipe ends too: inheriting those would
@@ -105,10 +127,11 @@ class PipeWorker {
  public:
   template <class F>
   explicit PipeWorker(F f) : fin_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-    t_ = std::thread([this, f = std::move(f)]() mutable {
+    t_ = job::Thread([this, f]() mutable {
       f();
       if (fin_) SetEvent(fin_);
     });
+    if (!t_.joinable() && fin_) SetEvent(fin_);
   }
   PipeWorker(const PipeWorker&) = delete;
   PipeWorker& operator=(const PipeWorker&) = delete;
@@ -117,6 +140,7 @@ class PipeWorker {
     t_.join();
     if (fin_) CloseHandle(fin_);
   }
+  bool Started() const { return t_.joinable(); }
   HANDLE fin() const { return fin_; }
   void Stop() {
     // (a cancel that comes before the thread is in its blocking call is lost: repeated until it has ended)
@@ -128,7 +152,7 @@ class PipeWorker {
 
  private:
   HANDLE fin_;
-  std::thread t_;
+  job::Thread t_;
 };
 }  // namespace
 
@@ -138,13 +162,14 @@ constexpr DWORD kGitTimeoutMs = 10 * 60 * 1000;
 ProcResult RunCapture(const wstring& cmdline, const wstring& cwd, const string* input, bool gitEnv, DWORD timeoutMs,
                       const std::vector<wstring>* extraEnv) {
   ProcResult res;
+  Handles own;
+  std::atomic<bool> lost{false};
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   HANDLE outR, outW, errR, errW, inR = nullptr, inW = nullptr;
   if (!CreatePipe(&outR, &outW, nullptr, 0)) return res;
-  if (!CreatePipe(&errR, &errW, nullptr, 0)) {
-    CloseHandle(outR), CloseHandle(outW);
-    return res;
-  }
+  own.Add(outR), own.Add(outW);
+  if (!CreatePipe(&errR, &errW, nullptr, 0)) return res;
+  own.Add(errR), own.Add(errW);
   SetHandleInformation(outW, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   SetHandleInformation(errW, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   if (input) {
@@ -153,10 +178,12 @@ ProcResult RunCapture(const wstring& cmdline, const wstring& cwd, const string* 
   } else {
     inR = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
   }
+  own.Add(inR), own.Add(inW);
   // The process and what it starts (hooks, credential helpers) run in a job, so a run that has to be ended is ended
   // as a whole (nothing may break away: MSYS shells running hooks would). Not killed on close: what a hook
   // deliberately left running in the background, without our pipes, keeps running.
   HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  own.Add(job);
   PROCESS_INFORMATION pi{};
   wstring cmd = cmdline;
   std::vector<wchar_t> env;
@@ -164,32 +191,37 @@ ProcResult RunCapture(const wstring& cmdline, const wstring& cwd, const string* 
   // suspended until it is in the job: nothing it starts can escape it
   BOOL ok = StartChild(cmd, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, gitEnv ? env.data() : nullptr,
                        cwd, inR, outW, errW, &pi);
-  CloseHandle(outW);
-  CloseHandle(errW);
-  if (inR && inR != INVALID_HANDLE_VALUE) CloseHandle(inR);
+  const DWORD startError = ok ? 0 : GetLastError();
+  own.Close(outW);
+  own.Close(errW);
+  own.Close(inR);
   if (!ok) {
-    res.err = Narrow(LastErrorText(GetLastError()));
-    CloseHandle(outR), CloseHandle(errR);
-    if (inW) CloseHandle(inW);
-    if (job) CloseHandle(job);
+    if (NoMemoryError(startError)) throw std::bad_alloc();
+    res.err = Narrow(LastErrorText(startError));
     return res;
   }
-  if (job && !AssignProcessToJobObject(job, pi.hProcess)) CloseHandle(job), job = nullptr;
-  ResumeThread(pi.hThread);
+  own.Add(pi.hProcess), own.Add(pi.hThread);
+  if (job && !AssignProcessToJobObject(job, pi.hProcess)) own.Close(job), job = nullptr;
   bool timedOut = false;
   {
-    PipeWorker outT([outR, &res] { ReadPipe(outR, &res.out); });
-    PipeWorker errT([errR, &res] { ReadPipe(errR, &res.err); });
+    PipeWorker outT([outR, &res, &lost] { ReadPipe(outR, &res.out, &lost); });
+    PipeWorker errT([errR, &res, &lost] { ReadPipe(errR, &res.err, &lost); });
     std::optional<PipeWorker> inT;
     if (input && inW)
-      inT.emplace([inW, input] {
+      inT.emplace([inW, input, &own] {
         DWORD w;
         size_t done = 0;
         while (done < input->size() &&
                WriteFile(inW, input->data() + done, (DWORD)std::min<size_t>(input->size() - done, 1 << 20), &w, nullptr))
           done += w;
-        CloseHandle(inW);
+        own.Close(inW);
       });
+    // (it has not run a single instruction yet: ended before it could do anything)
+    if (!outT.Started() || !errT.Started() || (inT && !inT->Started())) {
+      TerminateProcess(pi.hProcess, 1);
+      throw std::bad_alloc();
+    }
+    ResumeThread(pi.hThread);
     if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
       timedOut = true;
       if (job) TerminateJobObject(job, 1);
@@ -211,19 +243,26 @@ ProcResult RunCapture(const wstring& cmdline, const wstring& cwd, const string* 
   res.code = timedOut || code == STILL_ACTIVE ? 1 : (int)code;
   if (timedOut)
     res.err += Narrow(Format(L"\n(运行超过 %u 秒没有结束，已被终止)\n", (unsigned)(timeoutMs / 1000)));
-  CloseHandle(pi.hProcess);
-  CloseHandle(pi.hThread);
-  CloseHandle(outR);
-  CloseHandle(errR);
-  if (job) CloseHandle(job);
+  if (lost) throw std::bad_alloc();
   return res;
 }
 
+bool TellNoMemory(const ProcResult& r, const wchar_t* what) {
+  if (r.code != kProcNoMemory) return false;
+  TellNoMemory(what);
+  return true;
+}
+ProcResult NoMemoryResult() { return {kProcNoMemory, "", Narrow(kNoMemText)}; }
+
 void RunAsync(const wstring& cmdline, const wstring& cwd, std::function<void(ProcResult)> done, bool gitEnv) {
-  std::thread([=] {
-    ProcResult r = RunCapture(cmdline, cwd, nullptr, gitEnv, kGitTimeoutMs);
-    if (done) RunOnUI([done, r = std::move(r)]() mutable { done(std::move(r)); });
-  }).detach();
+  auto r = std::make_shared<ProcResult>();
+  StartJob([=] { *r = RunCapture(cmdline, cwd, nullptr, gitEnv, kGitTimeoutMs); },
+           [done, r] {
+             if (done) done(std::move(*r));
+           },
+           [done] {
+             if (done) done(NoMemoryResult());
+           });
 }
 
 wstring FindExe(const wstring& name) {
@@ -272,16 +311,18 @@ ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std:
                           std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs) {
   ProcResult res;
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  Handles own;
+  std::atomic<bool> lost{false};
   HANDLE outR, outW, errR, errW;
   if (!CreatePipe(&outR, &outW, nullptr, 0)) return res;
-  if (!CreatePipe(&errR, &errW, nullptr, 0)) {
-    CloseHandle(outR), CloseHandle(outW);
-    return res;
-  }
+  own.Add(outR), own.Add(outW);
+  if (!CreatePipe(&errR, &errW, nullptr, 0)) return res;
+  own.Add(errR), own.Add(errW);
   SetHandleInformation(outW, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   SetHandleInformation(errW, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   HANDLE inR = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
   HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  own.Add(inR), own.Add(job);
   if (job) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -293,29 +334,38 @@ ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std:
   // suspended until it is in the job: nothing it starts can escape the job
   BOOL ok = StartChild(cmd, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(), cwd, inR, outW,
                        errW, &pi);
-  CloseHandle(outW);
-  CloseHandle(errW);
-  if (inR != INVALID_HANDLE_VALUE) CloseHandle(inR);
+  const DWORD startError = ok ? 0 : GetLastError();
+  own.Close(outW);
+  own.Close(errW);
+  own.Close(inR);
   if (!ok) {
-    res.err = Narrow(LastErrorText(GetLastError()));
-    CloseHandle(outR), CloseHandle(errR);
-    if (job) CloseHandle(job);
+    if (NoMemoryError(startError)) throw std::bad_alloc();
+    res.err = Narrow(LastErrorText(startError));
     return res;
   }
+  own.Add(pi.hProcess), own.Add(pi.hThread);
   if (job) AssignProcessToJobObject(job, pi.hProcess);
-  ResumeThread(pi.hThread);
   std::mutex mu;
   auto pump = [&](HANDLE h, string* out, bool err) {
     char buf[16384];
     DWORD n;
     while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) {
       std::lock_guard lk(mu);
-      out->append(buf, n);
-      if (onOutput) onOutput(buf, n, err);
+      if (lost) continue;  // (read and dropped)
+      if (!job::Try([&] {
+            out->append(buf, n);
+            if (onOutput) onOutput(buf, n, err);
+          }))
+        lost = true;
     }
   };
-  std::thread errThread(pump, errR, &res.err, true);
-  std::thread outThread(pump, outR, &res.out, false);
+  job::Thread errThread([&] { pump(errR, &res.err, true); });
+  job::Thread outThread([&] { pump(outR, &res.out, false); });
+  if (!errThread.joinable() || !outThread.joinable()) {  // (it has not run yet)
+    TerminateProcess(pi.hProcess, 1);
+    throw std::bad_alloc();
+  }
+  ResumeThread(pi.hThread);
   uint64_t start = NowMs();
   bool cancelled = false;
   while (WaitForSingleObject(pi.hProcess, 100) == WAIT_TIMEOUT) {
@@ -334,10 +384,6 @@ ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std:
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
   res.code = cancelled ? kProcCancelled : (int)code;
-  CloseHandle(pi.hProcess);
-  CloseHandle(pi.hThread);
-  CloseHandle(outR);
-  CloseHandle(errR);
-  if (job) CloseHandle(job);
+  if (lost) throw std::bad_alloc();
   return res;
 }

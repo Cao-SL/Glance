@@ -9,73 +9,11 @@
 HINSTANCE g_hInst;
 HWND g_mainHwnd;
 
-// ---------------------------------------------------------------- RunOnUI
-static HWND s_uiTarget;
-static std::mutex s_uiMutex;
-static std::vector<std::function<void()>> s_uiQueue;
-static bool s_uiPosted;
-
-void InitRunOnUI(HWND target) { s_uiTarget = target; }
-
-void RunOnUI(std::function<void()> fn) {
-  bool post = false;
-  {
-    std::lock_guard lock(s_uiMutex);
-    s_uiQueue.push_back(std::move(fn));
-    if (!s_uiPosted) s_uiPosted = post = true;
-  }
-  if (post) PostMessageW(s_uiTarget, WM_APP_RUN, 0, 0);
-}
-
-// Called by the main window on WM_APP_RUN.
-void DrainUIQueue() {
-  std::vector<std::function<void()>> q;
-  {
-    std::lock_guard lock(s_uiMutex);
-    q.swap(s_uiQueue);
-    s_uiPosted = false;
-  }
-  for (auto& f : q) f();
-}
-
 uint64_t NowMs() { return GetTickCount64(); }
-
-bool RunSoon(std::function<void()> work, std::function<void()> done, DWORD waitMs) {
-  struct S {
-    std::function<void()> work, done;
-    HANDLE ev = nullptr;
-    std::atomic<int> state{0};  // 0 running, 1 finished while the caller waits, 2 the caller gave up waiting
-    ~S() {
-      if (ev) CloseHandle(ev);
-    }
-  };
-  auto s = std::make_shared<S>();
-  s->work = std::move(work);
-  s->done = std::move(done);
-  s->ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!s->ev) {  // (out of handles: as it was, right here)
-    s->work();
-    s->done();
-    return false;
-  }
-  std::thread([s] {
-    s->work();
-    int running = 0;
-    if (s->state.compare_exchange_strong(running, 1)) SetEvent(s->ev);
-    else RunOnUI([s] { s->done(); });
-  }).detach();
-  if (WaitForSingleObject(s->ev, waitMs) != WAIT_OBJECT_0) {
-    int running = 0;
-    if (s->state.compare_exchange_strong(running, 2)) return true;  // the worker posts `done` when it ends
-    WaitForSingleObject(s->ev, INFINITE);  // (it finished this very moment)
-  }
-  s->done();
-  return false;
-}
 
 std::optional<bool> IsDirWithin(const wstring& p, DWORD waitMs) {
   auto r = std::make_shared<std::atomic<int>>(-1);
-  if (RunSoon([p, r] { *r = IsDir(p) ? 1 : 0; }, [] {}, waitMs)) return std::nullopt;
+  if (RunSoon([p, r] { *r = IsDir(p) ? 1 : 0; }, [] {}, kNoMemQuiet, waitMs) || *r < 0) return std::nullopt;
   return *r == 1;
 }
 
@@ -166,6 +104,8 @@ wstring PathParent(const wstring& p) {
   size_t i = p.find_last_of(L"\\/");
   if (i == wstring::npos) return {};
   if (i == 2 && p[1] == L':') return p.substr(0, 3);
+  // \\server\share has none: whoever looks upwards would ask the network for shares called package.json or .git
+  if (p[0] == L'\\' && p[1] == L'\\' && p.size() > 2 && p[2] != L'?' && p[2] != L'.' && i <= p.find_first_of(L"\\/", 2)) return {};
   return p.substr(0, i);
 }
 

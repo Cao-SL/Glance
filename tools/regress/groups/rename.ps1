@@ -139,6 +139,17 @@ Check 'Lombok: asked at a call' {
   Rename lombok 'src\app\Use.java' '11:getLabel' 'title'
   Rename lombok 'src\app\Use.java' '22:toString' 'text'
 }
+Check 'Lombok: delegates, withXBy, name constants, val' {
+  Rename delegate 'src\app\Engine.java' '4:start' 'launch'
+  Rename delegate 'src\app\Use.java' '7:start' 'launch'
+  Rename delegate 'src\app\Car.java' '22:start' 'launch'
+  Rename delegate 'src\app\Engine.java' '5:stop' 'halt'
+  Rename delegate 'src\app\Engine.java' '6:title' 'label'
+  Rename delegate 'src\app\Item.java' '11:userName' 'login'
+  Rename delegate 'src\app\Item.java' '12:open' 'closed'
+  Rename delegate 'src\app\Item.java' '13:lock' 'guard'
+  Rename delegate 'src\up\Row.java' '7:userName' 'login'
+}
 Check 'Java: records' {
   Rename lombok 'src\app\Rec.java' '7:count' 'amount'
   Rename lombok 'src\app\Use.java' '29:count#1' 'amount'
@@ -174,6 +185,22 @@ Check 'Rust: one word of a macro is a method and a field' {
   Rename macros 'src\pair.rs' '13:x#1' 'left'
   Rename macros 'src\pair.rs' '16:x#1' 'left'
   Rename macros 'src\pair.rs' '16:x#2' 'left'
+}
+Check 'Rust: macros called in functions' {
+  Rename bodies 'src\main.rs' '25:root' 'top'
+  Rename bodies 'src\main.rs' '27:extra' 'more'
+  Rename bodies 'src\main.rs' '26:id' 'key'
+  Rename bodies 'src\main.rs' '2:id' 'key'
+  Rename bodies 'src\main.rs' '3:kids' 'children'
+  Rename bodies 'src\main.rs' '6:leaf' 'single'
+  Rename bodies 'src\main.rs' '28:made' 'first'
+  'taken by a macro and declared again:'
+  Rename bodies 'src\main.rs' '47:part' 'piece'
+  Rename bodies 'src\main.rs' '48:part' 'piece'
+  Rename bodies 'src\main.rs' '49:part' 'piece'
+  'in the macro itself:'
+  Rename bodies 'src\main.rs' '12:made' 'result'
+  Rename bodies 'src\main.rs' '35:STEP' 'ONE'
 }
 Check 'Rust: made by a derive or a macro of the library' -needs $rust {
   Rename macros 'src\main.rs' '30:clone' 'copy'

@@ -841,11 +841,35 @@ Ty Binder::Renew(Sym s, Ty t) {
 
 Sym Binder::SourceOf(Sym s) const {
   Sym r;
-  if (!(D(s).flags & F_Generator) || D(s).kind != DeclKind::Method) return r;
+  const DeclKind k = D(s).kind;
+  if (!(D(s).flags & F_Generator) || !(k == DeclKind::Method || k == DeclKind::Field || k == DeclKind::EnumMember || k == DeclKind::Event)) return r;
   const auto& all = SrcOf(s).u->decls;
   for (DeclId d = 0; d < all.size() && !r; d++)
-    if (all[d].kind == DeclKind::Field && !(all[d].flags & F_Generator) && all[d].nameSpan.pos == D(s).nameSpan.pos) r = {s.src, d};
+    if ((all[d].kind == DeclKind::Field || (k == DeclKind::Event && all[d].kind == DeclKind::Method)) && !(all[d].flags & F_Generator) && all[d].nameSpan.pos == D(s).nameSpan.pos) r = {s.src, d};
   return r;
+}
+
+bool Binder::IsVal(const Src& s, TypeId id) {
+  if (!id) return false;
+  const Unit& u = *s.u;
+  const Type& t = u.types[id];
+  const sv name = u.Str(t.name);
+  if ((name != "val" && name != "var") || t.args.count || (t.kind != TypeKind::Name && t.kind != TypeKind::Qualified)) return false;
+  auto ours = [&](sv package) { return package == "lombok" || (package == "lombok.experimental" && name == "var"); };
+  const Ty c = TypeIn(s, id);
+  if (c->kind == TyKind::Class) {
+    const Sym p = Parent(c->sym);
+    return p && D(p).kind == DeclKind::Namespace && ours(NameOf(p));
+  }
+  if (c->kind != TyKind::Unknown) return false;
+  // lombok.jar is not there: what is written
+  if (t.kind == TypeKind::Qualified) {
+    const Type& l = u.types[t.a];
+    return l.kind == TypeKind::Name ? ours(u.Str(l.name)) : l.kind == TypeKind::Qualified && u.types[l.a].kind == TypeKind::Name && ours(string(u.Str(u.types[l.a].name)) + "." + string(u.Str(l.name)));
+  }
+  for (const Import& i : u.imports)
+    if (i.kind == ImportKind::Named && i.name && u.Str(i.name) == name) return ours(u.Str(i.module));
+  return std::any_of(u.imports.begin(), u.imports.end(), [&](const Import& i) { return i.kind == ImportKind::Namespace && ours(u.Str(i.module)); });
 }
 
 Ty Binder::Subst(Ty t, const std::vector<Ty>& params, const std::vector<Ty>& args) {
@@ -1059,6 +1083,71 @@ const Binder::Sig& Binder::SigOf(Sym m) {
 }
 
 void Binder::OwnMethods(Ty c, sv name, std::vector<Member>& out) {
+  WrittenMethods(c, name, out);
+  for (const Member& m : DelegatesOf(c->sym))
+    if (NameOf(m.sym) == name) out.push_back({m.sym, SubstSite(m.site, c), m.via});
+}
+
+std::vector<Member> Binder::Delegates(Ty c) {
+  std::vector<Member> r;
+  if (c->kind == TyKind::Class) r = DelegatesOf(c->sym);
+  for (Member& m : r) m.site = SubstSite(m.site, c);
+  return r;
+}
+const std::vector<Member>& Binder::DelegatesOf(Sym cls) {
+  auto [it, fresh] = delegates_.try_emplace(cls);
+  std::vector<Member>& r = it->second;
+  if (!fresh) return r;
+  const Src& s = SrcOf(cls);
+  const auto& all = s.u->decls;
+  std::vector<DeclId> notes;
+  for (DeclId d = (DeclId)all.size(); d-- && all[d].flags & F_Generator;)
+    if (all[d].kind == DeclKind::Event && all[d].parent == cls.decl) notes.insert(notes.begin(), d);
+  if (notes.empty()) return r;
+  const Ty self = Self(cls);
+  std::unordered_map<sv, std::vector<Member>> had;  // these are not delegated (any more)
+  // the public methods of `t` and of everything above it
+  auto each = [&](Ty t, const std::function<void(const Member&)>& f) {
+    if (t->kind != TyKind::Class) return;
+    for (Ty c : std::vector<Ty>(Closure(t))) {
+      if (c->kind != TyKind::Class || Is(c, "java/lang/Object")) continue;
+      std::unordered_set<sv> names;
+      std::vector<Member> v;
+      Children(c->sym, [&](Sym m) {
+        if (D(m).kind == DeclKind::Method && names.insert(NameOf(m)).second) WrittenMethods(c, NameOf(m), v);
+      });
+      for (const Member& m : v) {
+        if (D(m.sym).flags & (F_Static | F_Private | F_Protected | F_Internal)) continue;
+        const sv name = NameOf(m.sym);
+        const size_t n = SigOf(m.sym).params.size();
+        if (name == "wait" || (n == 1 && (name == "equals" || name == "canEqual"))) continue;
+        if (!n && (name == "hashCode" || name == "toString" || name == "getClass" || name == "clone" || name == "finalize" || name == "notify" || name == "notifyAll")) continue;
+        auto [h, first] = had.try_emplace(name);
+        if (first) WrittenMethods(self, name, h->second);
+        if (std::any_of(h->second.begin(), h->second.end(), [&](const Member& o) { return SameParams(o.sym, o.site, m.sym, m.site); })) continue;
+        h->second.push_back(m);
+        f(m);
+      }
+    }
+  };
+  std::vector<Member> found;
+  for (int pass = 0; pass < 2; pass++)
+    for (DeclId d : notes) {
+      const List l = all[d].bases;
+      const uint32_t types = all[d].paramIndex;
+      if (!pass) {
+        for (uint32_t k = types; k < l.count; k++) each(TypeIn(s, s.u->lists[l.first + k]), [](const Member&) {});
+        continue;
+      }
+      auto add = [&](const Member& m) { found.push_back({m.sym, m.site, {s.id, d}}); };
+      for (uint32_t k = 0; k < types; k++) each(TypeIn(s, s.u->lists[l.first + k]), add);
+      if (!types) each(TypeIn(s, all[d].type), add);
+    }
+  if (Stopped()) return delegates_.erase(cls), temporary_ = std::move(found);
+  return r = std::move(found);
+}
+
+void Binder::WrittenMethods(Ty c, sv name, std::vector<Member>& out) {
   const Src& s = SrcOf(c->sym);
   const size_t from = out.size();
   s.x->Named(name, [&](DeclId d) {
@@ -1133,6 +1222,14 @@ void Binder::Methods(Ty t, sv name, std::vector<Member>& out) {
       bool add = true;
       for (Member& o : out) {
         if (!SameParams(o.sym, o.site, m.sym, m.site)) continue;
+        if (o.via || m.via) {  // (it is a method of the class with the @Delegate)
+          const Sym a = o.via ? Parent(o.via) : o.site->sym, b = m.via ? Parent(m.via) : m.site->sym;
+          if (a == b) continue;
+          add = false;
+          if (IsInterface(a)) o = m;
+          else if (!o.via && !IsInterface(b)) again.insert(o.sym);
+          break;
+        }
         if (o.site->sym == m.site->sym) continue;  // (broken code: twice in one class)
         add = false;
         if (AsSuper(o.site, m.site->sym)) {
@@ -1203,7 +1300,7 @@ Ty Binder::DeclType(Sym s) {
     case DeclKind::Constructor: return SigOf(s).ret;
     case DeclKind::Field:
     case DeclKind::Local:
-    case DeclKind::Param: return d.type ? TypeIn(SrcOf(s), d.type) : InitType(s);
+    case DeclKind::Param: return d.type && !(d.init && d.kind == DeclKind::Local && IsVal(SrcOf(s), d.type)) ? TypeIn(SrcOf(s), d.type) : InitType(s);
     default: return unknown_;
   }
 }

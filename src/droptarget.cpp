@@ -83,15 +83,17 @@ class FileDropTarget final : public IDropTarget {
     if (!effect) return E_POINTER;
     if (!files_) return inner_->Drop(data, keys, pt, effect);
     files_ = false;
-    std::vector<wstring> files = FileList(data);
-    *effect = files.empty() ? DROPEFFECT_NONE : Allowed(*effect);
-    // Opened after the drop returns: the dragging program (Explorer) waits for this call, and opening a file can
-    // show a dialog.
-    if (!files.empty())
-      RunOnUI([files = std::move(files)] {
-        if (g_wb) g_wb->HandleArgs(files, L"");
-      });
-    return S_OK;
+    return job::Ui([&]() -> HRESULT {
+      std::vector<wstring> files = FileList(data);
+      *effect = files.empty() ? DROPEFFECT_NONE : Allowed(*effect);
+      // Opened after the drop returns: the dragging program (Explorer) waits for this call, and opening a file can
+      // show a dialog.
+      if (!files.empty())
+        RunOnUI([files = std::move(files)] {
+          if (g_wb) g_wb->HandleArgs(files, L"");
+        });
+      return S_OK;
+    }, E_OUTOFMEMORY);
   }
 
  private:

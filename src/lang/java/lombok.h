@@ -8,8 +8,13 @@
 //  - doc: the annotation, from its '@' on (not a comment).
 //  - A type that is generated, and a type parameter with a name of its own (C and B of a @SuperBuilder), are named by a
 //    Name with an empty name span at that annotation: Binder::Generated finds them.
+//  - A @Delegate is known by the types it names only once these are resolved. So there is just a note of it: an Event
+//    without a name, with the field's or method's name span and its type, and in `bases` what `types` (as many as
+//    paramIndex says) and then `excludes` name. Binder::Delegates has the methods.
 //  - Static methods and builders of a generic class have type parameters of their own with the names of those of the
 //    class; the types of fields they use name the ones of the class: Binder::Renew puts theirs in.
+//
+// "val x = ..." is a local variable with a type of that name for the parser; Binder::IsVal knows better.
 //
 // What lombok.config says (and LombokConfig::own) is not in the text, and so not in the index: when there is one that says something else than
 // the default, the resolver parses the files it reads again (WithConfig).
@@ -26,6 +31,8 @@ struct LombokConfig {
   std::vector<string> prefix;
   string logField = "log", customLog;
   string builder = "*Builder";      // lombok.builder.className
+  string constants = "Fields";      // lombok.fieldNameConstants.innerTypeName
+  bool upperConstants = false;      // lombok.fieldNameConstants.uppercase
   std::vector<string> own;          // not in the file: annotations of the package with a name of Lombok's, which go before import lombok.*
   bool operator==(const LombokConfig&) const = default;
 };
@@ -45,9 +52,10 @@ struct LombokRename {
   struct Made {
     string name, to;  // to: empty when it would not be made any more
     bool getter;      // (isOpen() of a field isOpen, and isOpen(..) of its builder, can become different names)
+    bool constant;    // of @FieldNameConstants: no method
   };
-  std::vector<Made> made;   // each name once per `getter`
-  std::vector<Span> texts;  // where annotations name the field in a string: @ToString(exclude = "name")
+  std::vector<Made> made;   // each name once per `getter` and `constant`
+  std::vector<Span> texts;  // where annotations name the field in a string: @ToString(exclude = "name"), @Locked("name")
 };
 LombokRename LombokIf(const string& text, const wstring& path, Span field, std::string_view newName, const std::atomic<bool>* cancel);
 

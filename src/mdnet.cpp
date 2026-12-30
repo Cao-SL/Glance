@@ -193,7 +193,7 @@ void Init() {
   if (done) return;
   done = true;
   g_on = settings::GetBool(L"markdown", L"remoteImages", true);
-  std::thread([] {
+  StartJob([] {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((Dir() + L"\\*.img").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -203,7 +203,7 @@ void Init() {
       if (!FileAge(p, age) || age > kKeepMs) DeleteFileW(p.c_str());
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-  }).detach();
+  }, kNoMemQuiet);
 }
 
 bool Enabled() { return g_on; }

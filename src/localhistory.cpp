@@ -323,11 +323,12 @@ enum Kind { kChanged, kOpened, kSnapshot, kBefore, kPrune };
 struct Done {
   std::mutex m;
   std::condition_variable cv;
-  int state = 0;  // 1 kept, -1 not
-  void Set(bool ok) {
+  int state = 0;  // 1 kept, -1 not, -2 no memory for it
+  void Set(bool ok) { Put(ok ? 1 : -1); }
+  void Put(int s) {
     {
       std::lock_guard lk(m);
-      if (!state) state = ok ? 1 : -1;
+      if (!state) state = s;
     }
     cv.notify_all();
   }
@@ -859,18 +860,38 @@ void Process(Core& c, const Job& j) {
         break;
       }
     }
+  } catch (const std::bad_alloc&) {
+    if (j.done) j.done->Put(-2);
+    else if (j.kind != kPrune) job::Try([&] { Retry(c, j); });
   } catch (...) {
     if (j.done) j.done->Set(false);
   }
 }
 
+// Jobs that are dropped: whoever waits for one is told that nothing was kept.
+void Dropped(std::vector<Job>& jobs) {
+  for (auto& j : jobs)
+    if (j.done) j.done->Put(-2);  // (no more than once: a job that was done has said so)
+}
+
+// (UI thread) No memory for the worker: nothing is kept, and nobody waits for it.
+void Lost(const std::shared_ptr<Core>& c) {
+  std::lock_guard lk(c->qmu);
+  c->quit = true;
+  for (auto& j : c->q)
+    if (j.done) j.done->Put(-2);
+  c->q.clear();
+  c->outstanding = 0;
+}
+
 void Run(std::shared_ptr<Core> c) {
-  LoadTracked(*c);
+  job::Try([&] { LoadTracked(*c); });
   // Changes by other programs wait kSettleMs (the window that saved a file records it first, as "保存"); everything
   // else (own saves, snapshots) is done as it comes, also while those wait.
   std::vector<Job> settling;  // (one per file: the change is read from disk when it is recorded)
-  for (;;) {
+  auto round = [&] {  // false: over
     std::vector<Job> jobs;
+    job::OnThrow lost([&] { Dropped(jobs); });
     bool prune = false, done = false;
     {
       std::unique_lock lk(c->qmu);
@@ -882,16 +903,16 @@ void Run(std::shared_ptr<Core> c) {
       if (c->pruneAt && idle) wake = std::min(wake, c->pruneAt);  // (it waits for them: no busy loop)
       if (wake == UINT64_MAX) c->cv.wait(lk, ready);
       else if (now < wake) c->cv.wait_for(lk, std::chrono::milliseconds(wake - now), ready);
-      if (c->quit) return;
+      if (c->quit) return false;
       jobs.assign(std::make_move_iterator(c->q.begin()), std::make_move_iterator(c->q.end()));
       c->q.clear();
       done = c->closing && jobs.empty() && idle;
       if (jobs.empty() && idle && c->pruneAt && WallMs() >= c->pruneAt) prune = true, c->pruneAt = 0;
     }
-    if (done) return;
+    if (done) return false;
     if (prune) {
       Process(*c, {kPrune});
-      continue;
+      return true;
     }
     FilterIgnored(*c, jobs);
     for (auto& j : jobs) {
@@ -941,6 +962,17 @@ void Run(std::shared_ptr<Core> c) {
       c->recordedBytes = 0;
       Process(*c, {kPrune});
     }
+    return true;
+  };
+  for (;;) {
+    bool on = true;
+    if (!job::Try([&] { on = round(); })) {  // (what it had taken is dropped)
+      std::lock_guard lk(c->qmu);
+      c->outstanding = (int)(c->q.size() + settling.size() + c->retry.size());
+      if (c->quit) return;
+      if (c->closing) Sleep(50);
+    }
+    if (!on) return;
   }
 }
 
@@ -951,8 +983,8 @@ bool Push(Job j) {
   {
     std::lock_guard lk(c->qmu);
     if (c->quit || c->closing) return false;
-    c->outstanding++;
     c->q.push_back(std::move(j));
+    c->outstanding++;
   }
   c->cv.notify_all();
   return true;
@@ -1015,7 +1047,7 @@ void Open(const wstring& root) {
     std::lock_guard lk(gmu);
     g = c;
   }
-  std::thread(Run, c).detach();
+  StartJob([c] { Run(c); }, [c] { Lost(c); });
 }
 
 void SetEnabled(bool on) {
@@ -1064,11 +1096,17 @@ bool Keep(const wstring& path, const char* src) {
   j.anyPath = true;
   auto done = std::make_shared<Done>();
   j.done = done;
-  if (!Push(std::move(j))) return false;
+  if (!Push(std::move(j))) {
+    std::lock_guard lk(c->qmu);
+    if (c->quit) throw std::bad_alloc();  // (its worker never got to run: Lost)
+    return false;
+  }
   // until it is written (a moment; the store may be held by another window for a few seconds): only then can what
   // the file holds be overwritten
   std::unique_lock lk(done->m);
-  return done->cv.wait_for(lk, std::chrono::seconds(10), [&] { return done->state != 0; }) && done->state > 0;
+  const bool over = done->cv.wait_for(lk, std::chrono::seconds(10), [&] { return done->state != 0; });
+  if (over && done->state == -2) throw std::bad_alloc();
+  return over && done->state > 0;
 }
 
 void Before(const wstring& path, const string& bytes) {
@@ -1217,7 +1255,7 @@ bool FindVersion(const wstring& path, uint64_t time, Version& v, Version* prev =
 
 // The file's disk work for a command run on the UI thread: on a network path on a worker (done comes when it is
 // done; true: not within 150 ms, said in the status bar), else right here.
-bool OffUI(const wstring& path, std::function<void()> work, std::function<void()> done) {
+bool OffUI(const wstring& path, std::function<void()> work, std::function<void()> done, NoMem failed) {
   if (!IsNetworkPath(path)) {
     work();
     done();
@@ -1226,7 +1264,7 @@ bool OffUI(const wstring& path, std::function<void()> work, std::function<void()
   bool late = RunSoon([path, work = std::move(work)] {
     netio::TestDelay(path);
     work();
-  }, std::move(done), 150);
+  }, std::move(done), std::move(failed), 150);
   if (late && g_wb) g_wb->Notify(L"正在读取网络位置上的 " + PathName(path) + L"…");
   return late;
 }
@@ -1250,7 +1288,7 @@ void CompareCurrent(const wstring path, const Version v) {  // (copies: a modal 
   }, [r, path, v, left] {
     if (!r->ok) return g_wb->Notify(L"无法读取文件: " + path, 2);
     CompareCurrentWith(path, v, left, r->text, r->gone);
-  });
+  }, NoMemResult([r] { r->ok = false; }));
 }
 
 void CompareCurrentWith(const wstring& path, const Version& v, const string& left, const string& right, bool gone) {
@@ -1346,8 +1384,8 @@ void RestoreDeletedFile(const wstring path, const Version v) {
       Snapshot(path, *raw, "restore");
       g_wb->OpenFile(path);
       g_wb->Notify(L"已恢复 " + ShownPath(path) + L"（" + WhenText(v.time) + L" 的内容）。");
-    });
-  });
+    }, kNoMemDone);
+  }, [] { TellNoMemory(L"没有恢复文件"); });
 }
 
 // The version's text into the open editor as one undoable edit (the tab becomes modified; its encoding and line
@@ -1358,10 +1396,10 @@ void ApplyToEditor(const DocPtr& d, const string& text, const Version& v, int tr
     // (a file on a network path being opened: waited for as long as that takes; closed meanwhile: not restored)
     if (tries > 200 && !netio::Opening(d.get())) return g_wb->Notify(L"文件仍在加载，未还原。", 1);
     std::weak_ptr<Doc> weak = d;
-    std::thread([weak, text, v, tries] {
+    StartJob([weak, text, v, tries] {
       Sleep(50);
       RunOnUI([weak, text, v, tries] { ApplyToEditor(weak.lock(), text, v, tries + 1); });
-    }).detach();
+    }, [] { TellNoMemory(L"没有还原"); });
     return;
   }
   if (d->kind != DocKind::Text || d->binary || !d->sdoc)
@@ -1408,7 +1446,7 @@ void RestoreVersion(const wstring path, const Version v) {
     if (!*exists) return RestoreDeletedFile(path, v);
     if (!g_wb->OpenFile(path)) return;
     ApplyToEditor(g_wb->FindDoc(path), text, v);
-  });
+  }, [] { TellNoMemory(L"没有还原"); });
 }
 
 // key "lh:<cur|prev>:<time>:<lower-case path>"
@@ -1496,7 +1534,7 @@ void ShowTimeline(const wstring& path) {
     string cur;
     now->exists = IsFile(path);
     if (now->exists && FileSize(path) <= (64u << 20) && ReadAll(path, cur, 64 << 20)) now->id = ContentId(cur);
-  }, [path, vs, now] { ShowTimelineWith(path, vs, now->exists, now->id); });
+  }, [path, vs, now] { ShowTimelineWith(path, vs, now->exists, now->id); }, [] { TellNoMemory(L"无法显示本地历史"); });
 }
 
 static void ShowTimelineWith(const wstring& path, const std::vector<Version>& vs, bool exists, const string& curId) {
@@ -1535,10 +1573,10 @@ void ShowDeleted(const wstring& dir) {
   if (!g_wb) return;
   if (dir.empty()) return g_wb->Notify(L"请先打开一个文件夹。");
   if (!Enabled()) return g_wb->Notify(L"本地历史已关闭。可在设置中打开“本地历史”。", 1);
-  std::thread([dir] {
+  StartJob([dir] {
     auto list = std::make_shared<std::vector<Deleted>>(DeletedUnder(dir));
     RunOnUI([dir, list] { ShowDeletedList(dir, *list); });
-  }).detach();
+  }, [] { TellNoMemory(L"无法列出已删除的文件"); });
 }
 
 void Install() {

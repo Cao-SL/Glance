@@ -40,7 +40,7 @@ bool Pane::Create(HWND parent, DWORD style, DWORD exStyle) {
   hwnd = CreateWindowExW(exStyle, kPaneClass, L"", style, 0, 0, 0, 0, parent, nullptr, g_hInst, nullptr);
   if (!hwnd) return false;
   SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)this);
-  SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&Pane::Proc);
+  SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&job::UiProc<&Pane::Proc>);
   dpi = WindowDpi(hwnd);
   return true;
 }
@@ -65,9 +65,14 @@ void Pane::Render() {
   }
   rt_->BeginDraw();
   rt_->SetTransform(D2D1::Matrix3x2F::Identity());
-  {
+  try {
     Canvas c(rt_.Get());
     Paint(c);
+  } catch (const std::bad_alloc&) {  // (clips may be left open: the target is made again)
+    rt_->EndDraw();
+    TargetGone(rt_.Get());
+    rt_.Reset();
+    throw;
   }
   if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
     TargetGone(rt_.Get());
@@ -338,7 +343,7 @@ void TextInput::Create(HWND parent, bool multiline, const wchar_t* cue) {
   DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
   if (multiline) style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
   hwnd = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, parent, nullptr, g_hInst, nullptr);
-  SetWindowSubclass(hwnd, &TextInput::SubProc, 1, (DWORD_PTR)this);
+  SetWindowSubclass(hwnd, &job::UiSubclass<&TextInput::SubProc>, 1, (DWORD_PTR)this);
   if (!multiline) CentreEditLine(hwnd);
   fontDpi_ = 0;  // (a new window: no font yet)
   ApplyFont(WindowDpi(hwnd));
@@ -463,7 +468,7 @@ LRESULT CALLBACK CentreProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_
       return r == HTNOWHERE || r == HTBORDER ? HTCLIENT : r;
     }
     case WM_NCDESTROY:
-      RemoveWindowSubclass(h, &CentreProc, 2);
+      RemoveWindowSubclass(h, &job::UiSubclass<&CentreProc>, 2);
       delete lp;
       break;
   }
@@ -476,7 +481,7 @@ void CentreEditLine(HWND edit, bool border) {
   auto* lp = new LinePad;
   lp->border = border;
   MeasureLine(edit, *lp);
-  SetWindowSubclass(edit, &CentreProc, 2, (DWORD_PTR)lp);
+  SetWindowSubclass(edit, &job::UiSubclass<&CentreProc>, 2, (DWORD_PTR)lp);
   Reframe(edit);
 }
 
@@ -512,7 +517,7 @@ void TextInput::Show(bool on) { ShowWindow(hwnd, on ? SW_SHOWNA : SW_HIDE); }
 
 TextInput* TextInput::From(HWND h) {
   DWORD_PTR ref = 0;
-  if (GetWindowSubclass(h, &TextInput::SubProc, 1, &ref)) return (TextInput*)ref;
+  if (GetWindowSubclass(h, &job::UiSubclass<&TextInput::SubProc>, 1, &ref)) return (TextInput*)ref;
   return nullptr;
 }
 
@@ -562,7 +567,7 @@ LRESULT CALLBACK TextInput::SubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
       break;
     case WM_GETDLGCODE: return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_HASSETSEL;
     case WM_NCDESTROY:
-      RemoveWindowSubclass(h, &TextInput::SubProc, 1);
+      RemoveWindowSubclass(h, &job::UiSubclass<&TextInput::SubProc>, 1);
       self->hwnd = nullptr;
       break;
   }

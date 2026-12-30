@@ -247,16 +247,18 @@ void FillCounts(List& l, DWORD budgetMs) {
   sh->left = (int)idx.size();
   int workers = std::min<int>((int)idx.size(), 6);
   for (int w = 0; w < workers; w++)
-    std::thread([sh] {
+    StartJob([sh] {
       for (;;) {
         size_t k = sh->next++;
         if (k >= sh->paths.size()) return;
-        Counts c = CountChanges(sh->paths[k], false);
-        int v = c.ok ? c.tracked + c.untracked : -1;
-        if (c.ok) {
+        int v = -1;  // (also without memory: not known)
+        job::Try([&] {
+          Counts c = CountChanges(sh->paths[k], false);
+          if (!c.ok) return;
+          v = c.tracked + c.untracked;
           std::lock_guard<std::mutex> g(s_cacheMu);
           s_countCache[Lower(sh->paths[k])] = v;
-        }
+        });
         {
           std::lock_guard<std::mutex> g(sh->m);
           sh->res[k] = v;
@@ -264,7 +266,7 @@ void FillCounts(List& l, DWORD budgetMs) {
         }
         sh->cv.notify_all();
       }
-    }).detach();
+    }, kNoMemQuiet);
   std::vector<int> res;
   {
     std::unique_lock<std::mutex> lk(sh->m);
@@ -315,13 +317,13 @@ wstring RepoName(const wstring& mainPath, bool bare) {
 
 void NotRepo(const wstring& root) {
   if (root.empty()) return Report(L"请先打开一个文件夹。", 1);
-  std::thread([root] {
+  StartJob([root] {
     ProcResult r = Git(root, L"rev-parse --is-bare-repository");
     bool bare = r.ok() && Trim(Widen(r.out)) == L"true";
     RunOnUI([bare] {
       Report(bare ? L"此文件夹是一个裸仓库 (没有工作区)。请打开它的某个工作树来使用工作树命令。" : L"当前文件夹不是 Git 仓库。", 1);
     });
-  }).detach();
+  }, kNoMemQuiet);
 }
 
 // ---------------------------------------------------------------- actions on one worktree
@@ -341,13 +343,11 @@ void OpenNew(const Entry& e) {
 void Background(const wstring& progress, std::function<ProcResult()> work, std::function<void(const ProcResult&)> done) {
   s_busy = true;
   Report(progress);
-  std::thread([work, done] {
-    ProcResult r = work();
-    RunOnUI([r, done] {
-      s_busy = false;
-      done(r);
-    });
-  }).detach();
+  auto r = std::make_shared<ProcResult>();
+  StartJob([work, r] { *r = work(); }, [r, done] {
+    s_busy = false;
+    done(*r);
+  }, NoMemResult([r] { *r = NoMemoryResult(); }));
 }
 
 void Lock(ListPtr l, size_t i, wstring reason, bool prompt) {
@@ -492,7 +492,7 @@ void Remove(ListPtr l, size_t i) {
   s_busy = true;
   Report(L"正在检查工作树 " + name + L"...");
   wstring cwd = AdminCwd(*l);
-  std::thread([l, e, unlock, cwd] {
+  StartJob([l, e, unlock, cwd] {
     RemoveCheck ck;
     ck.exists = IsDir(e.path);
     if (ck.exists) ck.c = CountChanges(e.path, true);
@@ -504,7 +504,10 @@ void Remove(ListPtr l, size_t i) {
       s_busy = false;
       ConfirmRemove(l, e, unlock, ck);
     });
-  }).detach();
+  }, [] {
+    s_busy = false;
+    TellNoMemory(L"没有删除工作树");
+  });
 }
 
 void Prune(ListPtr l) {
@@ -811,17 +814,23 @@ void DoneAdd(const AddOutcome& o) {
   }
 }
 
+void AddLost() {
+  s_busy = false;
+  RefreshAfter();
+  Fail(L"无法创建工作树", L"内存不足。git 可能已经执行，请查看工作树列表。", nullptr);
+}
+
 void StartAdd(AddReq q) {
   if (Busy()) return;
   s_busy = true;
   Report(L"正在创建工作树...");
-  std::thread([q] {
+  StartJob([q] {
     AddOutcome o = RunAdd(q);
     RunOnUI([o] {
       s_busy = false;
       DoneAdd(o);
     });
-  }).detach();
+  }, AddLost);
 }
 
 void PromptFolder(AddReq q, const wstring& problem) {
@@ -843,7 +852,7 @@ void PromptNewBranch(AddReq q, const wstring& problem) {
   q.kind = 0;
   q.branch = name;
   s_busy = true;
-  std::thread([q] {
+  StartJob([q] {
     wstring bad;
     const wstring& top = q.ctx->top;
     if (q.branch[0] == L'-' || !Git(top, L"check-ref-format --branch " + QuoteArg(q.branch)).ok())
@@ -855,7 +864,10 @@ void PromptNewBranch(AddReq q, const wstring& problem) {
       if (!bad.empty()) return PromptNewBranch(q, bad);
       PromptFolder(q, L"");
     });
-  }).detach();
+  }, [] {
+    s_busy = false;
+    TellNoMemory(L"没有创建工作树");
+  });
 }
 
 void ShowAddPick(CtxPtr c, int sel) {
@@ -934,7 +946,7 @@ void WithList(bool counts, std::function<void(ListPtr)> fn) {
   wstring root = g_wb->root;
   if (!st->repo) return NotRepo(root);
   wstring top = st->top;
-  std::thread([top, root, counts, fn] {
+  StartJob([top, root, counts, fn] {
     auto l = std::make_shared<List>(Load(top));
     if (l->ok && counts) FillCounts(*l, 2500);
     RunOnUI([l, root, fn] {
@@ -942,7 +954,7 @@ void WithList(bool counts, std::function<void(ListPtr)> fn) {
       if (!l->ok) return Fail(L"无法读取工作树", l->error, nullptr);
       fn(l);
     });
-  }).detach();
+  }, [] { TellNoMemory(L"无法读取工作树"); });
 }
 
 }  // namespace
@@ -960,7 +972,7 @@ void AddInteractive() {
   wstring root = g_wb->root;
   if (!st->repo) return NotRepo(root);
   wstring top = st->top;
-  std::thread([top, root] {
+  StartJob([top, root] {
     wstring err;
     CtxPtr c = LoadCtx(top, root, err);
     RunOnUI([c, err] {
@@ -968,7 +980,7 @@ void AddInteractive() {
       if (!err.empty()) return Fail(L"无法读取工作树", err, nullptr);
       ShowAddPick(c, 0);
     });
-  }).detach();
+  }, [] { TellNoMemory(L"无法读取工作树"); });
 }
 
 Linked LinkedOf(const wstring& top) {
@@ -1047,7 +1059,7 @@ wstring Remote(const wstring& arg) {
     wstring top = st->top, root = g_wb->root;
     s_busy = true;
     s_last = L"busy";
-    std::thread([q, top, root]() mutable {
+    StartJob([q, top, root]() mutable {
       wstring err;
       q.ctx = LoadCtx(top, root, err);
       AddOutcome o;
@@ -1057,7 +1069,7 @@ wstring Remote(const wstring& arg) {
         if (!err.empty()) return Fail(L"无法读取工作树", err, nullptr);
         DoneAdd(o);
       });
-    }).detach();
+    }, AddLost);
     return L"started";
   }
   if (op == L"prune") {

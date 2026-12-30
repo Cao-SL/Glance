@@ -1009,7 +1009,7 @@ void OutlineView::Refresh(bool sync) {
   if (doc_.lock() != d) Install(nullptr, L"", d);  // another document: nothing of the old one meanwhile
   std::weak_ptr<bool> alive = alive_;
   Mode m = *mode;
-  std::thread([this, alive, gen, m, lang, text = std::move(text), cached, deliver]() mutable {
+  StartJob([this, alive, gen, m, lang, text = std::move(text), cached, deliver]() mutable {
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     auto b = Compute(m, lang, text, cached);
@@ -1020,7 +1020,13 @@ void OutlineView::Refresh(bool sync) {
       lastMs_ = ms;
       deliver(std::move(b));
     });
-  }).detach();
+  }, [this, alive, gen, wd, version] {
+    auto d = wd.lock();
+    if (!alive.lock() || !*alive.lock() || gen != gen_ || !d) return;
+    computing_ = false;
+    version_ = version;
+    Install(nullptr, L"内存不足，没有生成大纲。", d);
+  });
 }
 
 void OutlineView::Install(std::shared_ptr<const Built> b, const wstring& status, const DocPtr& d) {

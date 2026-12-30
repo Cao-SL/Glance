@@ -183,7 +183,7 @@ void Breadcrumbs::EnsureTree(bool sync) {
   building_ = true;
   std::weak_ptr<bool> alive = alive_;
   std::weak_ptr<Doc> wd = d;
-  std::thread([this, alive, gen, wd, lang, version, len, cached, text = std::move(text)]() {
+  StartJob([this, alive, gen, wd, lang, version, len, cached, text = std::move(text)]() {
     auto t = outline::Build(lang, text, cached);
     RunOnUI([this, alive, gen, wd, t, version, lang, len] {
       auto a = alive.lock();
@@ -198,7 +198,9 @@ void Breadcrumbs::EnsureTree(bool sync) {
       Rebuild(false, false);
       if (d->version != version) SetTimer(hwnd, TIMER_TEXT, 350, nullptr);  // edited meanwhile
     });
-  }).detach();
+  }, [this, alive, gen] {
+    if (auto a = alive.lock(); a && *a && gen == gen_) building_ = false;
+  });
 }
 
 void Breadcrumbs::Rebuild(bool buildTree, bool sync) {

@@ -3,8 +3,10 @@
 // refers to what.
 #include "rename.h"
 
+#include "files.h"
 #include "lang/core/index.h"
 #include "lang/java/lombok.h"
+#include "lang/rust/flags.h"
 #include "lang/service.h"
 #include "symbols.h"
 #include "textio.h"
@@ -182,8 +184,9 @@ class Engine {
     SrcP d = Load(q_.file);
     const Ref* r = d ? d->RefAt(q_.pos) : nullptr;
     Ref inside;  // Rust: a name in a macro is no Ref, but the resolver knows what it is where the macro is called
+    const auto in = [&](uint32_t p) { return InMacro(*d, p) || Given(*d, q_.file, p); };
     if (!r && d && l_ == Tongue::RS)
-      if (const uint32_t p = InMacro(*d, q_.pos) ? q_.pos : q_.pos ? q_.pos - 1 : 0; InMacro(*d, p)) {
+      if (const uint32_t p = in(q_.pos) ? q_.pos : q_.pos ? q_.pos - 1 : 0; in(p)) {
         uint32_t a = p, b = p;
         while (a && WordByte(d->T()[a - 1])) a--;
         while (b < d->T().size() && WordByte(d->T()[b])) b++;
@@ -344,6 +347,7 @@ class Engine {
     new_ = name;
     Look();
     p.oldName = Widen(s.name), p.newName = Widen(name), p.what = s.what, p.unknown = s.unknown;
+    if (!s.unknown && !s.alias && IsType(kind_) && NoType(new_)) Refuse(L"'" + Widen(new_) + L"' 在这种语言中有特殊含义，不能用作类型的名称");
     if (!Refused(p)) {
       if (l_ == Tongue::JAVA && !s.unknown) Lombok();
       if (s.alias) Aliases();
@@ -358,8 +362,10 @@ class Engine {
           if (!made_.empty()) Made();
           if (l_ == Tongue::CPP || l_ == Tongue::GO) Across();
           if (l_ == Tongue::RS && !s.local) Joined();
+          if (!s.local) Unindexed();
         }
         Conflicts();
+        if (Late()) Warn(L"查找用时过长，没有逐处检查新名称是否会与别的名称混淆");
         Build(p);
         Move(p);
         Refused(p);
@@ -389,8 +395,9 @@ class Engine {
   std::set<std::pair<FileId, uint32_t>> embedded_;  // Go
   std::vector<wstring> warnings_;
   // Java: what Lombok makes from the field, and what it is called then (empty: not made any more). false: a getter
-  std::map<std::pair<string, bool>, string> made_;
-  using MadeAs = std::map<std::pair<string, bool>, string>::const_iterator;
+  // (2: a constant of @FieldNameConstants, not a method)
+  std::map<std::pair<string, int>, string> made_;
+  using MadeAs = std::map<std::pair<string, int>, string>::const_iterator;
   bool shadow_ = false;            // Java: something Lombok made implements what is renamed
   struct Other {
     FileId f;
@@ -551,7 +558,7 @@ class Engine {
       if (!f || !java::HasLombok(f->U())) continue;
       const java::LombokRename r = java::LombokIf(*f->p.text, f->path, {x.pos, (uint32_t)NameAt(*f, x.pos).size()}, new_, q_.cancel);
       for (auto& m : r.made)
-        made_[{m.name, !m.getter}] = m.to;
+        made_[{m.name, m.constant ? 2 : !m.getter}] = m.to;
       for (Span t : r.texts) Put(x.f, t, false);
     }
   }
@@ -568,7 +575,7 @@ class Engine {
     if (!call) {
       size_t b = at.pos;
       while (b && (unsigned char)t[b - 1] <= ' ') b--;
-      if (b < 2 || t.substr(b - 2, 2) != "::") return made_.end();
+      if (b < 2 || t.substr(b - 2, 2) != "::") return made_.find({string(d.At(at)), 2});
     }
     const bool given = call && (e++, skip() != ')');
     const string name(d.At(at));
@@ -581,7 +588,7 @@ class Engine {
     for (auto i = made_.cbegin(); i != made_.cend(); ++i) {
       const string &name = i->first.first, &to = i->second;
       if (name == to) continue;
-      const wstring call = Widen(name) + (i->first.second ? L"(…)" : L"()");
+      const wstring call = Widen(name) + (i->first.second > 1 ? L"" : i->first.second ? L"(…)" : L"()");
       if (name != s.name || s.local)
         for (FileId f : Mentioning(name)) {
           SrcP d = Load(f);
@@ -603,7 +610,7 @@ class Engine {
           if (SrcP d = Load(o.f); d && AsMade(*d, o.at) == i && !n++) at = Format(L"%s 第 %d 行", Rel(o.f).c_str(), d->Line(o.at.pos));
         Warn(n ? Format(L"字段改名后 Lombok 不再生成 %s：%d 处用到它的地方不会修改（%s%s）", call.c_str(), n, at.c_str(), n > 1 ? L" 等" : L"") : L"字段改名后 Lombok 不再生成 " + call);
       }
-      if (name != s.name) Implemented(name);
+      if (name != s.name && i->first.second < 2) Implemented(name);
     }
   }
   void Implemented(const string& name) {
@@ -739,7 +746,7 @@ class Engine {
       for (auto& [f, m] : occ_)
         for (auto& [pos, o] : m)
           if (!coupled_.count({f, pos}))
-            if (SrcP d = Load(f); d && InMacro(*d, pos)) at.insert({f, pos});
+            if (SrcP d = Load(f); d && (InMacro(*d, pos) || Given(*d, f, pos))) at.insert({f, pos});
       if (at.empty()) return;
       coupled_.insert(at.begin(), at.end());
       const auto add = [&](const Seed& y) {
@@ -749,12 +756,14 @@ class Engine {
         if (!fresh) return;
         more = true;
         todo.push_back(y);
-        Warn(L"宏里的同一个 '" + Widen(s.name) + L"' 既是 " + Cut(Widen(seeds_[0].label)) + L"，也是 " + Cut(Widen(y.label)) + L"：它们会一起改名");
+        if (y.label == seeds_[0].label) Warn(L"宏取用了 '" + Widen(s.name) + L"'，又声明了同名的变量：它们会一起改名");
+        else Warn(L"宏里的同一个 '" + Widen(s.name) + L"' 既是 " + Cut(Widen(seeds_[0].label)) + L"，也是 " + Cut(Widen(y.label)) + L"：它们会一起改名");
       };
-      // what is declared by the word itself
+      // what is declared by the word itself; the variable it takes when it also declares one: pin!(x)
       for (auto& [f, pos] : at)
         for (auto& t : Defs(f, pos))
-          if (SrcP d = t.file == f ? Load(f) : nullptr; d && Bare(d->T(), t.name).pos == pos) add({f, pos, t.kind, t.flags, t.label});
+          if (SrcP d = t.file == f ? Load(f) : nullptr; d)
+            if (const uint32_t p = Bare(d->T(), t.name).pos; p == pos || ((t.kind == DeclKind::Local || t.kind == DeclKind::Param) && NameAt(*d, p) == s.name && !Has(f, p))) add({f, p, t.kind, t.flags, t.label});
       // what is declared elsewhere and used by it
       std::vector<DeclRef> named;
       ws_.DeclsNamed(s.name, fe_, named, 400);
@@ -782,6 +791,16 @@ class Engine {
     for (auto& x : u.decls)
       if (x.kind == DeclKind::Macro && x.span.has(pos)) return true;
     return std::any_of(u.imports.begin(), u.imports.end(), [&](const Import& m) { return m.span.has(pos) && pos >= m.moduleSpan.end() && m.kind == ImportKind::Side; });
+  }
+  // In what a macro of ours that is called in a function is given
+  bool Given(const Src& d, FileId f, uint32_t pos) {
+    const Unit& u = d.U();
+    for (const Expr& e : u.exprs) {
+      if (e.kind != ExprKind::Call || e.op != rust::kMacro || !e.span.has(pos) || pos < u.exprs[e.a].span.end()) continue;
+      for (auto& t : Defs(f, u.exprs[e.a].nameSpan.pos))
+        if (t.kind == DeclKind::Macro && t.file != kNone && !Foreign(t.file)) return true;
+    }
+    return false;
   }
   // Is it a name that an import or an export gives?
   bool GivenBy(const string& word) {
@@ -914,6 +933,12 @@ class Engine {
     static const std::unordered_set<sv> rs{"i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"};
     return l_ == Tongue::GO ? go.count(w) > 0 : l_ == Tongue::RS && rs.count(w) > 0;
   }
+  // Words that are names everywhere but not of a type.
+  bool NoType(sv w) const {
+    static const std::unordered_set<sv> cs{"var", "record", "dynamic", "required", "scoped", "file", "nint", "nuint", "partial", "where", "await"}, java{"var", "record", "yield", "sealed", "permits"},
+        ts{"any", "unknown", "never", "number", "bigint", "boolean", "string", "symbol", "object"};
+    return l_ == Tongue::CS ? cs.count(w) > 0 : l_ == Tongue::JAVA ? java.count(w) > 0 : l_ == Tongue::TS && ts.count(w) > 0;
+  }
   bool Reserved(sv w) const { return w == "constructor" || w == "this" || w == "super" || w == "self" || w == "Self" || w == "default" || w == "new" || w == "require" || w == "exports" || w == "module"; }
 
   // A name given by an import of this file, other than the one it has there.
@@ -1009,9 +1034,34 @@ class Engine {
     Put(q_.file, at_, true);
   }
 
+  // The same declaration under another path: a folder link in the workspace shows its file twice. To the resolvers these
+  // are two, and every use of the name could mean either.
+  std::vector<Seed> Twins(const Seed& x) {
+    std::vector<Seed> v;
+    if (s.local) return v;
+    if (!named_) ws_.DeclsNamed(s.name, fe_, named_.emplace(), 5000);
+    const wstring path = ws_.PathOf(x.f);
+    wstring real;
+    for (auto& r : *named_) {
+      if (r.file == x.f) continue;
+      const wstring other = ws_.PathOf(r.file);
+      if (!IEq(PathName(other), PathName(path))) continue;
+      auto u = ws_.Stub(r.file);
+      if (!u || r.decl >= u->decls.size()) continue;
+      const uint32_t p = u->decls[r.decl].nameSpan.pos;
+      if (x.pos < p || x.pos > p + 2) continue;
+      if (real.empty()) real = RealPath(path);
+      if (!IEq(RealPath(other), real)) continue;
+      v.push_back(x);
+      v.back().f = r.file;
+    }
+    return v;
+  }
+  std::optional<std::vector<DeclRef>> named_;
+
   void Closure() {
     std::deque<Seed> todo(seeds_.begin(), seeds_.end());
-    std::set<std::pair<FileId, uint32_t>> looked;
+    std::set<std::pair<FileId, uint32_t>> looked, twins;
     size_t first = seeds_.size(), n = 0;
     while (!todo.empty() && !Stopped()) {
       const Seed x = todo.front();
@@ -1019,15 +1069,17 @@ class Engine {
       const bool given = n < first && n > 0;
       if (++n > 3000) return Refuse(L"涉及的重写和实现太多，未重命名");
       Occ* had = Has(x.f, x.pos);
-      if (given && !had && !joint_ && !(l_ == Tongue::TS && IsMember(x.kind)))
+      if (given && !had && !joint_ && !(l_ == Tongue::TS && IsMember(x.kind)) && !(l_ == Tongue::RS && s.local))
         return Refuse(L"这里的 '" + Widen(word_) + L"' 可能指 " + Cut(Widen(seeds_[0].label)) + L" 或 " + Cut(Widen(x.label)) + L"，请在要重命名的声明处操作");
       if (!had) {
         for (auto& o : Refs(x.f, x.pos)) Put(o.file, o.span, o.isDecl);
         SrcP d = Load(x.f);
         if (d) Put(x.f, {x.pos, (uint32_t)NameAt(*d, x.pos).size()}, true);
         if (only_) OnlyVariable(x);
+        for (auto& y : Twins(x))
+          if (twins.insert({x.f, x.pos}); twins.insert({y.f, y.pos}).second) todo.push_back(y);
       }
-      if (l_ == Tongue::RS && !s.local) Coupled(todo);
+      if (l_ == Tongue::RS) Coupled(todo);
       if (!s.family || !looked.insert({x.f, x.pos}).second) continue;
       bool up = false, lib = false;
       for (int dir = 0; dir < 2 && !(dir == 1 && up); dir++) {
@@ -1307,6 +1359,46 @@ class Engine {
     return false;
   }
 
+  // Source files the index leaves out (too large, or not to be read when it was made): nothing in them is changed, so
+  // it is said when the name is there.
+  void Unindexed() {
+    if (ws_.Root().empty() || s.name.empty()) return;
+    const auto list = fileindex::Get();
+    if (!list) return;
+    int n = 0, looked = 0;
+    wstring at;
+    bool twins = false;
+    for (const wstring& rel : *list) {
+      if (Stopped() || Late()) return;
+      if (FrontendForPath(rel) != fe_) continue;
+      const wstring path = PathJoin(ws_.Root(), rel);
+      if (const auto known = ws_.Snap().Find(path); known.ok()) {
+        // (a folder that tells upper from lower case, as WSL makes them: only one of the two is found)
+        if (twins) continue;
+        const wstring it = PathName(ws_.Snap().PathOf(known)), name = PathName(path);
+        if (it != name && IEq(it, name)) twins = true, Warn(rel + L" 和 " + it + L" 只有大小写不同：只处理了其中一个，请自行检查另一个");
+        continue;
+      }
+      const uint64_t size = FileSize(path);
+      if (!size) continue;  // (deleted, or empty)
+      if (++looked > 40) break;
+      string raw, text;
+      wstring why;
+      if (size > (64ull << 20)) why = L"过大，" + FormatSize(size);
+      else if (!ReadAll(path, raw)) why = L"无法读取";
+      else {
+        if (LooksBinary(raw.data(), std::min<size_t>(raw.size(), 8000)) || !DecodeText(raw, text)) continue;
+        bool has = false;
+        for (size_t i = text.find(s.name); i != text.npos && !has; i = text.find(s.name, i + 1))
+          has = !(i && WordByte(text[i - 1])) && !(i + s.name.size() < text.size() && WordByte(text[i + s.name.size()]));
+        if (!has) continue;
+        why = L"过大，" + FormatSize(size);
+      }
+      if (!n++) at = rel + L"（" + why + L"）";
+    }
+    if (n) Warn(at + (n > 1 ? Format(L" 等 %d 个文件", n) : wstring()) + L"没有建立索引：其中的 '" + Widen(s.name) + L"' 没有检查，不会修改");
+  }
+
   // ---------------------------------------------------------------- what is in the way
   bool Qualified(const Src& f, uint32_t pos) const {
     const sv t = f.T();
@@ -1355,7 +1447,8 @@ class Engine {
     }
     if (occ_.empty() || s.unknown) return;
     const size_t had = warnings_.size();
-    int hidden = 0;
+    int hidden = 0, imported = 0;
+    wstring importer;
     std::vector<std::pair<FileId, uint32_t>> bare;  // an unqualified use per file
     for (auto& [f, m] : occ_) {
       SrcP d = Load(f);
@@ -1398,8 +1491,12 @@ class Engine {
           }
       }
       for (auto& i : u.imports)
-        if (one && i.alias && i.aliasSpan.len && u.Str(i.alias) == new_) Warn(Rel(f) + L" 已经导入了同名的 '" + nw + L"'");
+        if (one && i.alias && i.aliasSpan.len && u.Str(i.alias) == new_) {
+          if (!imported++) importer = Rel(f);
+          break;
+        }
     }
+    if (imported) Warn(importer + (imported > 1 ? Format(L" 等 %d 个文件", imported) : wstring(L" ")) + L"已经导入了同名的 '" + nw + L"'");
     if (hidden) Warn(Format(L"%d 处位于同名局部变量的作用域内，重命名后会指向那个变量", hidden));
     if (s.local || s.alias) return;
     // next to the declarations
@@ -1436,6 +1533,7 @@ class Engine {
         if (warnings_.size() > had + 5) break;
       }
     }
+    if (warnings_.size() == had) Captured(nw);
     // what else can be seen under the new name where the old one is used: inherited, from an import, built in
     if (warnings_.size() == had && l_ != Tongue::CPP) {
       if (bare.size() > 40) bare.resize(40);
@@ -1452,6 +1550,48 @@ class Engine {
           Warn(lib ? L"会遮住内置或库中的 '" + nw + L"'" : Rel(f) + L" 中已经能看到另一个 '" + nw + L"' (" + Cut(Widen(t.label)) + L")");
           return;
         }
+      }
+    }
+  }
+
+  // The new name is used already, for something else, where what is renamed can be seen: those places would lead here.
+  void Captured(const wstring& nw) {
+    if (Predeclared(new_) && !IsMember(kind_)) return Warn(L"会遮住内置的 '" + nw + L"'");
+    const bool member = IsMember(kind_);
+    if (kind_ == DeclKind::Namespace || (member && (l_ == Tongue::TS || l_ == Tongue::PY || l_ == Tongue::GO || l_ == Tongue::RS))) return;  // (always behind a dot)
+    const bool onlyType = l_ == Tongue::TS && (kind_ == DeclKind::Interface || kind_ == DeclKind::TypeAlias);
+    const bool type = IsType(kind_);
+    for (auto& [f, m] : occ_) {
+      SrcP d = Load(f);
+      if (!d) continue;
+      const Unit& u = d->U();
+      std::vector<Span> in;  // a member: the types it is written in without anything in front
+      bool seen = false;
+      for (auto& [p, o] : m) {
+        if (o.mark != Mark::Sure || !o.to.empty() || (!o.decl && Qualified(*d, p))) continue;
+        seen = true;
+        if (!member) break;
+        const Decl* t = nullptr;
+        for (auto& x : u.decls)
+          if (IsType(x.kind) && x.span.has(p) && (!t || x.span.len < t->span.len)) t = &x;
+        if (t && std::none_of(in.begin(), in.end(), [&](Span s) { return s.pos == t->span.pos; })) in.push_back(t->span);
+      }
+      if (!seen) continue;
+      for (const Ref& r : u.refs) {
+        const bool value = r.kind == RefKind::Expr && u.exprs[r.id].kind == ExprKind::Name, asType = r.kind == RefKind::Type && u.types[r.id].kind == TypeKind::Name;
+        if (!(value && !onlyType) && !(asType && type)) continue;
+        const Span b = Bare(d->T(), r.span);
+        if (d->At(b) != new_ || Qualified(*d, r.span.pos)) continue;
+        if (member && std::none_of(in.begin(), in.end(), [&](Span s) { return s.has(b.pos); })) continue;
+        if (Stopped() || Late()) return;
+        bool nearer = false;  // (what is declared further in stays what is meant there)
+        for (auto& t : Defs(f, b.pos)) {
+          Decl k;
+          k.kind = t.kind, k.flags = t.flags;
+          nearer |= t.file == f && (InFunction(k) || (!member && IsMember(t.kind)));
+        }
+        if (nearer) continue;
+        return Warn(Format(L"%s 第 %d 行已经用到另一个 '%s'，重命名后可能会指向这个%s", Rel(f).c_str(), d->Line(b.pos), nw.c_str(), KindText(kind_, 0).c_str()));
       }
     }
   }
@@ -1589,10 +1729,46 @@ class Engine {
       const int x = rank(a), y = rank(b);
       return x != y ? x < y : Lower(a.path) < Lower(b.path);
     });
+    const size_t all = files.size();
+    OnePerFile(files, p.also);
+    if (files.size() != all) {
+      p.texts = 0;
+      for (auto& f : files) p.texts += (int)std::count_if(f.places.begin(), f.places.end(), [](const Place& x) { return x.mark == Mark::Text; });
+    }
     if (!s.unknown)
       for (auto& f : files) f.collapsed = rank(f) == 2;
     if (files.empty()) return Refuse(L"没有找到 '" + Widen(s.name) + L"' 的引用");
     p.files = std::move(files);
+  }
+
+  // A folder link inside of the workspace shows the same file under two paths: it is changed once.
+  static void OnePerFile(std::vector<File>& files, std::vector<wstring>& also) {
+    std::map<std::pair<uint64_t, wstring>, std::vector<size_t>> same;
+    for (size_t i = 0; i < files.size(); i++) same[{files[i].hash, Lower(PathName(files[i].path))}].push_back(i);
+    std::vector<char> drop(files.size());
+    for (auto& [key, v] : same) {
+      std::set<wstring> seen;
+      if (v.size() > 1)
+        for (size_t i : v) drop[i] = !seen.insert(Lower(RealPath(files[i].path))).second;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < files.size(); i++)
+      if (!drop[i]) {
+        if (n != i) files[n] = std::move(files[i]);
+        n++;
+      } else {
+        also.push_back(files[i].path);
+      }
+    files.resize(n);
+  }
+  static wstring RealPath(const wstring& path) {
+    wstring real = path;
+    const HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return real;
+    wchar_t buf[2048];
+    if (const DWORD n = GetFinalPathNameByHandleW(h, buf, 2048, FILE_NAME_NORMALIZED); n && n < 2048) real.assign(buf, n);
+    CloseHandle(h);
+    return real;
   }
 
   // Java: a public class is in the file of its name.
@@ -1642,7 +1818,9 @@ void Find(const Semantics& sema, const index::IndexWorkspace& ws, const Query& q
   try {
     Engine e(sema, ws, q);
     e.Find(newName, out);
-  } catch (const std::exception&) {  // (out of memory, a file that changes while it is read)
+  } catch (const std::bad_alloc&) {  // (the job tells)
+    throw;
+  } catch (const std::exception&) {  // (a file that changes while it is read)
     out = {};
     out.refuse = L"查找引用时出错，未重命名";
   }
@@ -1657,7 +1835,7 @@ wstring CheckName(const wstring& path, const string& oldName, const string& nw) 
   static const std::unordered_set<sv> ts = {
       "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in",
       "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "await", "implements", "interface",
-      "package", "private", "protected", "public", "undefined"};
+      "package", "private", "protected", "public", "undefined", "arguments", "eval"};
   static const std::unordered_set<sv> cpp = {
       "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
       "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
@@ -1683,11 +1861,19 @@ wstring CheckName(const wstring& path, const string& oldName, const string& nw) 
   if (hash && !nw.starts_with("#")) return L"私有成员的名称要以 # 开头";
   const wstring body = hash ? w.substr(1) : w;
   bool ok = !body.empty() && !iswdigit(body[0]);
-  for (wchar_t c : body) {
-    WORD type = 0;
+  for (size_t i = 0; i < body.size() && ok; i++) {
+    const wchar_t c = body[i];
+    WORD type = 0, more = 0;
     GetStringTypeW(CT_CTYPE1, &c, 1, &type);
+    GetStringTypeW(CT_CTYPE3, &c, 1, &more);
     if (c < 0x80) ok &= iswalnum(c) || c == L'_' || (c == L'$' && (l == Tongue::TS || l == Tongue::JAVA));
-    else ok &= !(type & (C1_PUNCT | C1_SPACE | C1_CNTRL | C1_BLANK));
+    else if (i + 1 < body.size() && IS_SURROGATE_PAIR(c, body[i + 1])) {  // (letters of old scripts, ideographs; no emoji)
+      const uint32_t u = 0x10000 + ((c - 0xD800u) << 10) + (body[++i] - 0xDC00u);
+      ok &= u < 0x1F000 || (u >= 0x20000 && u < 0x40000);
+    } else {
+      ok &= !IS_HIGH_SURROGATE(c) && !IS_LOW_SURROGATE(c) && !(type & (C1_PUNCT | C1_SPACE | C1_CNTRL | C1_BLANK)) && (type & (C1_ALPHA | C1_DIGIT) || !(more & C3_SYMBOL));
+      ok &= i || !(more & (C3_NONSPACING | C3_DIACRITIC)) || type & C1_ALPHA;  // (a mark needs a letter in front)
+    }
   }
   if (!ok) return show + L" 不是有效的标识符";
   if (words.count(nw)) return show + L" 是关键字，不能用作名称";

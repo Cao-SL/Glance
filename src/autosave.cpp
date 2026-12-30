@@ -114,7 +114,7 @@ void Arm() {
   }
   uint64_t first = UINT64_MAX, now = NowMs();
   for (auto& e : g_due) first = std::min(first, e.at);
-  SetTimer(g_mainHwnd, kTimer, (UINT)std::clamp<uint64_t>(first > now ? first - now : 0, 10, 60000), Tick);
+  SetTimer(g_mainHwnd, kTimer, (UINT)std::clamp<uint64_t>(first > now ? first - now : 0, 10, 60000), job::UiTimer<Tick>);
 }
 
 void ArmHistory() {
@@ -126,7 +126,7 @@ void ArmHistory() {
     return;
   }
   SetTimer(g_mainHwnd, kHistTimer, (UINT)std::clamp<uint64_t>(first > now ? first - now : 0, 50, 60000),
-           [](HWND, UINT, UINT_PTR, DWORD) {
+           job::UiTimer<[](HWND, UINT, UINT_PTR, DWORD) {
              KillTimer(g_mainHwnd, kHistTimer);
              uint64_t now = NowMs();
              for (auto& [k, f] : g_files)
@@ -137,7 +137,7 @@ void ArmHistory() {
                  lhist::Saved(f.path);  // (the file's current content: the latest auto-save)
                }
              ArmHistory();
-           });
+           }>);
 }
 // Saves d now if it may be (see the header); false when it was not written.
 bool SaveIfDue(Doc* d, Reason r) {

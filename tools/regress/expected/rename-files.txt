@@ -1,0 +1,108 @@
+## encodings and line ends stay
+  done: 已将 22 处 'load' 重命名为 'fetchAll'（7 个文件，其中 1 个已打开，尚未保存；其余 6 个已写入磁盘，不能用 Ctrl+Z 撤销）
+  enc\m.ts: bytes as expected
+  enc\u16.ts: bytes as expected
+  enc\u16be.ts: bytes as expected
+  enc\gbk.ts: bytes as expected
+  enc\bom.ts: bytes as expected
+  enc\cr.ts: bytes as expected
+  enc\mix.ts: bytes as expected
+  held: 没有修改任何文件：1 个文件现在不能修改（gbk.ts：文件编码 GBK 无法表示字符“ก”）
+  status: 尚未修改：1 个文件现在不能修改
+  warn: gbk.ts：文件编码 GBK 无法表示字符“ก”
+  bom.ts 3, cr.ts 3, gbk.ts 3, m.ts 1, mix.ts 6, u16.ts 0, u16be.ts 0
+## all or nothing: changed, read-only, locked and deleted files
+  held: 没有修改任何文件：4 个文件现在不能修改（b.ts：文件正被其他程序使用 等）
+  ready files=2/6 picked=3/9 texts=2 | 函数 load | load -> fetchItem
+  status: 尚未修改：4 个文件现在不能修改
+  warn: b.ts：文件正被其他程序使用
+  warn: c.ts：文件已更改，未修改
+  warn: d.ts：文件是只读的
+  warn: e.ts：文件不存在或无法访问
+  file 0 [ ] b.ts blocked: 文件正被其他程序使用
+  file 1 [ ] c.ts blocked: 文件已更改，未修改
+  file 2 [ ] d.ts blocked: 文件是只读的
+  file 3 [ ] e.ts blocked: 文件不存在或无法访问
+  file 4 [x] m.ts
+  file 5 [x] a.ts
+  a.ts 4/0, b.ts 1/0, c.ts 2/0, d.ts 2/0, m.ts 1/0
+  the rest all the same:
+  done: 已将 3 处 'load' 重命名为 'fetchItem'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销）
+  a.ts 2/2, b.ts 1/0, c.ts 2/0, d.ts 2/0, m.ts 0/1
+## two groups, unsaved text in the other one, undo
+  done: 已将 9 处 'load' 重命名为 'fetchItem'（6 个文件，其中 2 个已打开，尚未保存；其余 4 个已写入磁盘，不能用 Ctrl+Z 撤销）
+  0.0 *m.ts kind=text lang=typescript enc=UTF-8 eol=LF dirty
+  1.1 *b.ts kind=text lang=typescript enc=UTF-8 eol=LF dirty
+  // mine\nimport { fetchItem as ld, Sub } from './m';\nimport G
+  // mine\nimport { load as ld, Sub } from './m';\nimport Gadget
+  a.ts 2/2, b.ts 0/1, c.ts 0/2, d.ts 0/2, e.ts 0/1, m.ts 0/1
+## every file open: undone, renamed again, and back right after saving
+  done: 已将 9 处 'load' 重命名为 'fetchItem'（6 个文件，其中 6 个已打开，尚未保存）
+  every file is as it was
+  done: 已将 9 处 'load' 重命名为 'getItem'（6 个文件，其中 6 个已打开，尚未保存）
+  done: 已将 9 处 'getItem' 重命名为 'load'（6 个文件，其中 6 个已打开，尚未保存）
+  every file is as it was
+## a file too large for the index
+  ready files=2/2 picked=3/3 texts=0 | 函数 load | load -> fetchAll
+  warn: big.ts（过大，5.0 MB）没有建立索引：其中的 'load' 没有检查，不会修改
+  file 0 [x] m.ts
+  file 1 [x] use.ts
+## the same files through a folder link
+  ready files=2/2 picked=3/3 texts=0 | 类 Order | Order -> Purchase
+  file 0 [x] src\A.cs
+  file 1 [x] again\B.cs
+  done: 已将 3 处 'Order' 重命名为 'Purchase'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销）
+  A.cs 0/2, B.cs 0/1, m.ts 0/0, n.ts 0/0
+  ready files=3/3 picked=5/5 texts=0 | 函数 load | load -> fetchAll
+  file 0 [x] src\m.ts
+  file 1 [x] again\n.ts
+  file 2 [x] top.ts
+  done: 已将 5 处 'load' 重命名为 'fetchAll'（3 个文件，其中 1 个已打开，尚未保存；其余 2 个已写入磁盘，不能用 Ctrl+Z 撤销）
+  A.cs 0/0, B.cs 0/0, m.ts 0/1, n.ts 0/2
+  import { fetchAll } from './again/m';\nfetchAll(2);\n
+## Java: the file of the class
+  done: 已将 6 处 'Circle' 重命名为 'CIRCLE'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销），文件已改名为 CIRCLE.java
+  CIRCLE.java Shape.java
+  and back:
+  done: 已将 6 处 'CIRCLE' 重命名为 'Circle'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销），文件已改名为 Circle.java
+  Circle.java Shape.java
+  every file is as it was
+  done: 已将 6 处 'Circle' 重命名为 'Disc'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销）。文件 Circle.java 没有改名：重命名失败: 当文件已存在时，无法创建该文件。
+  0.0 *Circle.java kind=text lang=java enc=UTF-8 eol=LF dirty
+  // in the way\n
+## names that would mean something else
+  a.ts 1:14 -> zed
+  ready files=4/4 picked=9/9 texts=0 | 变量 load | load -> zed
+  warn: 1 处位于同名局部变量的作用域内，重命名后会指向那个变量
+  a.ts 1:14 -> console
+  ready files=4/4 picked=9/9 texts=0 | 变量 load | load -> console
+  warn: a.ts 第 3 行已经用到另一个 'console'，重命名后可能会指向这个变量
+  a.ts 1:14 -> fresh
+  ready files=4/4 picked=9/9 texts=0 | 变量 load | load -> fresh
+  warn: u1.ts 等 3 个文件已经导入了同名的 'fresh'
+  a.ts 1:14 -> fine
+  ready files=4/4 picked=9/9 texts=0 | 变量 load | load -> fine
+  a.ts 1:14 -> a😀
+  invalid: 'a😀' 不是有效的标识符
+  a.ts 1:14 -> arguments
+  invalid: 'arguments' 是关键字，不能用作名称
+  a.ts 4:14 -> string
+  refused: 'string' 在这种语言中有特殊含义，不能用作类型的名称
+  A.cs 1:7 -> var
+  refused: 'var' 在这种语言中有特殊含义，不能用作类型的名称
+  A.cs 1:7 -> record
+  refused: 'record' 在这种语言中有特殊含义，不能用作类型的名称
+## the keyboard
+  Tab: apply cancel refresh collapse close move texts row apply
+  Shift+Tab: row
+  Up: texts
+  Up: move
+  move[ ] src\demo\Circle.java -> src\demo\Disc.java
+  move[x] src\demo\Circle.java -> src\demo\Disc.java
+  cursor=0: line=3 col=20 sel=6
+  focus=Scintilla
+  back in the preview: focus=1
+  focus=Scintilla
+  every file is as it was
+## ends
+  ended: 0

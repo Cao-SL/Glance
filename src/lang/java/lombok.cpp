@@ -14,6 +14,7 @@ namespace {
 enum LomKind : uint8_t {
   L_None, L_Getter, L_Setter, L_Data, L_Value, L_NoArgs, L_Required, L_AllArgs, L_Builder, L_With, L_ToString, L_Equals, L_NonNull, L_Singular,
   L_SuperBuilder, L_Accessors, L_Defaults, L_NonFinal, L_PackagePrivate, L_Utility, L_Tolerate, L_BuilderDefault,
+  L_WithBy, L_Delegate, L_FieldNames, L_FieldInclude, L_FieldExclude, L_StdException, L_Lock,
   L_Log,  // and the kinds behind it: one per row of kLogs
 };
 struct LomName {
@@ -28,7 +29,10 @@ constexpr LomName kNames[] = {
     {"lombok.experimental", "SuperBuilder", L_SuperBuilder}, {"lombok.experimental", "Accessors", L_Accessors}, {"lombok.experimental", "FieldDefaults", L_Defaults},
     {"lombok.experimental", "NonFinal", L_NonFinal}, {"lombok.experimental", "PackagePrivate", L_PackagePrivate}, {"lombok.experimental", "UtilityClass", L_Utility},
     {"lombok.experimental", "Tolerate", L_Tolerate}, {"lombok.experimental", "Wither", L_With}, {"lombok.experimental", "Builder", L_Builder},
-    {"lombok.experimental", "Value", L_Value}};
+    {"lombok.experimental", "Value", L_Value}, {"lombok", "Delegate", L_Delegate}, {"lombok.experimental", "Delegate", L_Delegate},
+    {"lombok.experimental", "WithBy", L_WithBy}, {"lombok.experimental", "FieldNameConstants", L_FieldNames}, {"lombok.experimental.FieldNameConstants", "Include", L_FieldInclude},
+    {"lombok.experimental.FieldNameConstants", "Exclude", L_FieldExclude}, {"lombok.experimental", "StandardException", L_StdException},
+    {"lombok", "Synchronized", L_Lock}, {"lombok", "Locked", L_Lock}, {"lombok.Locked", "Read", L_Lock}, {"lombok.Locked", "Write", L_Lock}};
 constexpr LomName kLogs[] = {  // `kind`: into kLogTypes
     {"lombok.extern.slf4j", "Slf4j", 0}, {"lombok.extern.java", "Log", 1}, {"lombok.extern.log4j", "Log4j2", 2}, {"lombok.extern.log4j", "Log4j", 3},
     {"lombok.extern.apachecommons", "CommonsLog", 4}, {"lombok.extern.slf4j", "XSlf4j", 5}, {"lombok.extern.jbosslog", "JBossLog", 6},
@@ -325,13 +329,21 @@ class Lombok {
     }
     return t;
   }
-  TypeId Wild(TypeId bound) {
-    const TypeId t = NewType(TypeKind::Other, bound ? "extends" : "");
+  TypeId Wild(TypeId bound, const char* how = "extends") {
+    const TypeId t = NewType(TypeKind::Other, bound ? how : "");
     if (bound) {
       const List l = Args({bound});
       u_.types[t].args = l;
     }
     return t;
+  }
+
+  // What a with...By takes: the function type for the kind of value
+  TypeId Changer(TypeId of) {
+    if (u_.types[of].kind != TypeKind::Prim) return Generic("java.util.function.Function", {Wild(of, "super"), Wild(of)});
+    const string p = u_.atoms[u_.types[of].name];
+    if (p == "boolean") return Generic("java.util.function.UnaryOperator", {Known("java.lang.Boolean")});
+    return Known(p == "long" ? "java.util.function.LongUnaryOperator" : p == "float" || p == "double" ? "java.util.function.DoubleUnaryOperator" : "java.util.function.IntUnaryOperator");
   }
 
   // ---- making declarations
@@ -375,6 +387,8 @@ class Lombok {
   }
 
   void Class(Cls& c);
+  void Delegate(DeclId d, const Ann& a);
+  void Constants(Cls& c, const Ann& a);
   void Modifiers(Cls& c);
   void Accessors(Cls& c);
   void Constructors(Cls& c);
@@ -417,11 +431,11 @@ void Lombok::Run() {
     const Decl& d = D(n.decl);
     if (d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
       for (uint32_t i = 0; i < n.count; i++)
-        if (const uint8_t k = p_.anns_[n.first + i].kind; k != L_Accessors && k != L_NonFinal) {
+        if (const uint8_t k = p_.anns_[n.first + i].kind; k != L_Accessors && k != L_NonFinal && k != L_Lock) {
           want(n.decl);
           break;
         }
-    } else if (d.kind == DeclKind::Field ? Of(&n, L_Getter, L_Setter) || Of(&n, L_With) : (d.kind == DeclKind::Method || d.kind == DeclKind::Constructor) && Of(&n, L_Builder)) {
+    } else if (d.kind == DeclKind::Field ? Of(&n, L_Getter, L_Setter) || Of(&n, L_With) || Of(&n, L_WithBy) || Of(&n, L_Delegate) : d.kind == DeclKind::Method && Of(&n, L_Delegate) ? true : (d.kind == DeclKind::Method || d.kind == DeclKind::Constructor) && Of(&n, L_Builder)) {
       want(d.parent);
     }
   }
@@ -447,6 +461,69 @@ void Lombok::Run() {
     }
   }
   for (Cls& c : all) Class(c);
+}
+
+// The types named as X.class or { X.class, p.Y.class } go into `bases`.
+void Lombok::Delegate(DeclId of, const Ann& a) {
+  const Decl m = D(of);
+  if (m.flags & F_Static || !m.type) return;
+  std::vector<uint32_t> types;
+  size_t count = 0;
+  for (const char* key : {"types", "excludes"}) {
+    const Arg x = ArgOf(a, key);
+    for (uint32_t i = x.a; i < x.b; i++) {
+      if (p_.toks_[i].kind != T_Ident) continue;
+      TypeId t = 0;
+      for (const uint32_t start = p_.toks_[i].pos; i < x.b && p_.toks_[i].kind == T_Ident; i += 2) {
+        const TypeId n = NewType(t ? TypeKind::Qualified : TypeKind::Name, string(u_.atoms[p_.toks_[i].aux]));
+        Type& y = u_.types[n];
+        y.a = t, y.nameSpan = Parser::SpanOf(p_.toks_[i]), y.span = {start, y.nameSpan.end() - start};
+        t = n;
+        if (p_.toks_[i + 1].kind != T_Dot) break;
+      }
+      types.push_back(t);
+    }
+    if (key[0] == 't') count = types.size();
+  }
+  const DeclId d = Add(DeclKind::Event, {}, m.parent, 0, m.type, m.nameSpan, m.span, a);
+  const List l = Args(types);
+  u_.decls[d].bases = l, u_.decls[d].paramIndex = (uint16_t)count;
+}
+
+// @FieldNameConstants: class Fields { public static final String name = "name"; }, or an enum with these names
+void Lombok::Constants(Cls& c, const Ann& from) {
+  const Level level = LevelOf(from, "level");
+  string cls = conf_.constants;
+  if (level == Never || !Text(from, "innerTypeName", cls)) return;
+  if (cls.empty()) cls = conf_.constants;
+  const bool asEnum = Flag(&from, "asEnum") == 1, only = Flag(&from, "onlyExplicitlyIncluded") == 1;
+  const size_t n = u_.decls.size();
+  DeclId in = kNone;  // (one that is written is filled up)
+  for (DeclId i = c.decl + 1; i < n && in == kNone; i++)
+    if (D(i).parent == c.decl && (D(i).kind == DeclKind::Class || D(i).kind == DeclKind::Enum) && Name(i) == cls) in = i;
+  if (in != kNone && (D(in).kind == DeclKind::Enum) != asEnum) return;
+  std::vector<string> had;
+  for (DeclId i = in; i < n; i++)
+    if (D(i).parent == in && (D(i).kind == DeclKind::Field || D(i).kind == DeclKind::EnumMember)) had.push_back(Name(i));
+  if (in == kNone) {
+    in = Add(asEnum ? DeclKind::Enum : DeclKind::Class, cls, c.decl, F_Static | F_Readonly | Access(level), 0, AnnName(from), Whole(from), from);
+    if (!asEnum) Add(DeclKind::Constructor, cls, in, F_Private, 0, AnnName(from), Whole(from), from);
+  }
+  for (const Var& v : c.vars) {
+    if (Of(v.note, L_FieldExclude) || (!Of(v.note, L_FieldInclude) && (only || v.flags & F_Static || Name(v.decl).starts_with("$")))) continue;
+    string name = Name(v.decl);
+    if (conf_.upperConstants) {  // userName: USER_NAME
+      string up;
+      for (char x : name) {
+        if (IsUpper(x) && !up.empty() && up.back() != '_') up += '_';
+        up += IsLowerCh(x) ? (char)(x & ~32) : x;
+      }
+      name = up;
+    }
+    if (std::find(had.begin(), had.end(), name) != had.end()) continue;
+    if (asEnum) Add(DeclKind::EnumMember, name, in, F_Static | F_Readonly, 0, v.name, D(v.decl).span, from);
+    else Add(DeclKind::Field, name, in, F_Static | F_Readonly | F_Const, Known("java.lang.String"), v.name, D(v.decl).span, from);
+  }
 }
 
 void Lombok::Class(Cls& c) {
@@ -481,6 +558,19 @@ void Lombok::Class(Cls& c) {
       break;
     }
   Constructors(c);
+  if (const Ann* e = Of(c.note, L_StdException); e && D(c.decl).kind == DeclKind::Class && !(D(c.decl).flags & F_Record)) {
+    const Level l = LevelOf(*e, "access");
+    const Span name = D(c.decl).nameSpan;
+    const uint32_t start = p_.toks_[e->at].pos;
+    const Par text{"message", Known("java.lang.String"), {}}, cause{"cause", Known("java.lang.Throwable"), {}};
+    if (l != Never)
+      for (auto& v : std::initializer_list<std::vector<Par>>{{}, {text}, {cause}, {text, cause}})  // (the resolver leaves out what is written)
+        AddParams(Add(DeclKind::Constructor, Name(c.decl), c.decl, Access(l), 0, name, {start, name.end() - start}, *e), v, *e);
+  }
+  for (DeclId i = c.decl + 1; i < n; i++)
+    if (D(i).parent == c.decl && (D(i).kind == DeclKind::Method || D(i).kind == DeclKind::Field))
+      if (const Ann* a = Of(NoteOf(i), L_Delegate)) Delegate(i, *a);
+  if (const Ann* a = Of(c.note, L_FieldNames)) Constants(c, *a);
   if (const Ann* b = Of(c.note, L_Builder)) Builder(c, *b, kNone);
   else if (const Ann* s = Of(c.note, L_SuperBuilder); s && !(D(c.decl).flags & F_Record)) Builder(c, *s, kNone);
   for (DeclId i = c.decl + 1; i < n; i++)
@@ -510,7 +600,7 @@ void Lombok::Modifiers(Cls& c) {
 void Lombok::Accessors(Cls& c) {
   const bool record = D(c.decl).flags & F_Record, isEnum = D(c.decl).kind == DeclKind::Enum;
   const Ann* both = record || isEnum ? nullptr : Of(c.note, L_Data) ? Of(c.note, L_Data) : Of(c.note, L_Value);
-  const Ann *getter = record ? nullptr : Of(c.note, L_Getter), *setter = record || isEnum ? nullptr : Of(c.note, L_Setter), *with = Of(c.note, L_With);
+  const Ann *getter = record ? nullptr : Of(c.note, L_Getter), *setter = record || isEnum ? nullptr : Of(c.note, L_Setter), *with = Of(c.note, L_With), *by = Of(c.note, L_WithBy);
   if (!getter) getter = both;
   if (!setter && both && both->kind == L_Data) setter = both;
   TypeId self = 0;
@@ -527,6 +617,7 @@ void Lombok::Accessors(Cls& c) {
       return false;
     };
     const Span whole = D(v.decl).span;
+    const bool fixed = v.flags & F_Readonly && v.init && !Of(v.note, L_BuilderDefault);  // (@Builder takes that value out of the field first)
     if (const Ann* own = Of(v.note, L_Getter); own || (getter && !skip)) {
       const Ann& a = own ? *own : *getter;
       const Level l = level(*this, a);
@@ -540,11 +631,18 @@ void Lombok::Accessors(Cls& c) {
         Method(c.methods, style.fluent ? v.plain : Accessor(v.plain, "set", "set", isBool), c.decl, Access(l) | F_Setter | (v.flags & F_Static),
                style.chain && !isStatic ? me() : Known("void"), v.name, whole, a, {{v.plain, v.type, v.name}});
     }
-    if (const Ann* own = Of(v.note, L_With); (own || with) && !skip && !(v.flags & F_Readonly && v.init)) {
+    if (const Ann* own = Of(v.note, L_With); (own || with) && !skip && !fixed) {
       const Ann& a = own ? *own : *with;
       const Level l = level(*this, a);
       if (l != Never && !had("with", "with", 1, false))
         Method(c.methods, Accessor(v.plain, "with", "with", isBool), c.decl, Access(l), me(), v.name, whole, a, {{v.plain, v.type, v.name}});
+    }
+    if (const Ann* own = Of(v.note, L_WithBy); (own || by) && !skip && !fixed) {
+      const Ann& a = own ? *own : *by;
+      const Level l = level(*this, a);
+      bool there = false;
+      for (auto& n : Names(v.plain, "with", "with", isBool, false)) there |= Has(c.methods, n + "By", 1);
+      if (l != Never && !there) Method(c.methods, Accessor(v.plain, "with", "with", isBool) + "By", c.decl, Access(l), me(), v.name, whole, a, {{"transformer", Changer(v.type), {}}});
     }
   }
 }
@@ -821,6 +919,8 @@ void Apply(sv text, LombokConfig& c) {
     else if (key == "lombok.log.fieldisstatic") c.logStatic = clear || !SameName(value, "false");
     else if (key == "lombok.log.custom.declaration") c.customLog = clear ? string() : value.substr(0, value.find_first_of(" ("));
     else if (key == "lombok.builder.classname") c.builder = clear || value.empty() ? plain.builder : value;
+    else if (key == "lombok.fieldnameconstants.innertypename") c.constants = clear || value.empty() ? plain.constants : value;
+    else if (key == "lombok.fieldnameconstants.uppercase") c.upperConstants = !clear && yes;
     else if (key == "lombok.accessors.prefix") {
       if (clear || op == '=') c.prefix.clear();
       if (op == '-') std::erase(c.prefix, value);
@@ -922,11 +1022,12 @@ std::vector<Span> Lombok::Texts(uint32_t field) const {
     if (D(d).kind == DeclKind::Field && !(D(d).flags & F_Generator) && D(d).nameSpan.pos == field) f = d;
   if (f == kNone) return v;
   for (auto& n : p_.noted_) {
-    if (n.decl != D(f).parent) continue;
+    const bool method = D(n.decl).kind == DeclKind::Method && D(n.decl).parent == D(f).parent;
+    if (n.decl != D(f).parent && !method) continue;
     for (uint32_t i = 0; i < n.count; i++) {
       const Ann& a = p_.anns_[n.first + i];
-      if (a.kind != L_ToString && a.kind != L_Equals) continue;
-      for (const char* key : {"of", "exclude"}) {
+      if (method ? a.kind != L_Lock : a.kind != L_ToString && a.kind != L_Equals) continue;
+      for (const char* key : {method ? "value" : "of", "exclude"}) {
         const Arg x = ArgOf(a, key);
         string s;
         for (uint32_t k = x.a; k < x.b; k++)
@@ -950,10 +1051,11 @@ LombokRename LombokIf(const string& text, const wstring& path, Span field, sv ne
     Parser p(t, opt, u, config.get());
     if (!p.Run()) return false;
     for (auto& d : u.decls) {
-      if (!(d.flags & F_Generator) || d.kind != DeclKind::Method || d.nameSpan.pos != field.pos) continue;
+      const bool constant = d.kind == DeclKind::Field || d.kind == DeclKind::EnumMember;
+      if (!(d.flags & F_Generator) || (d.kind != DeclKind::Method && !constant) || d.nameSpan.pos != field.pos) continue;
       string in;
       for (DeclId k = d.parent; k != kNone; k = u.decls[k].parent) in += string(u.Str(u.decls[k].name)) + "/";
-      to[{in, d.flags & (F_Getter | F_Setter)}].push_back(string(u.Str(d.name)));
+      to[{in, constant ? F_Const : d.flags & (F_Getter | F_Setter)}].push_back(string(u.Str(d.name)));
     }
     static const LombokConfig plain;
     if (texts) r.texts = Lombok(p, config ? *config : plain).Texts(field.pos);
@@ -963,13 +1065,13 @@ LombokRename LombokIf(const string& text, const wstring& path, Span field, sv ne
   if (!look(text, was, true) || !look(then, is, false)) return {};
   for (auto& [key, names] : was) {
     const std::vector<string>& now = is[key];
-    const bool getter = key.second & F_Getter;
+    const bool getter = key.second & F_Getter, constant = key.second & F_Const;
     // (from the end: the method for one element of a @Singular comes first, and is not there when its name is not clear)
     for (size_t i = 0; i < names.size(); i++) {
       const size_t back = names.size() - i;
       const string to = back <= now.size() ? now[now.size() - back] : string();
-      auto it = std::find_if(r.made.begin(), r.made.end(), [&](auto& m) { return m.name == names[i] && m.getter == getter; });
-      if (it == r.made.end()) r.made.push_back({names[i], to, getter});
+      auto it = std::find_if(r.made.begin(), r.made.end(), [&](auto& m) { return m.name == names[i] && m.getter == getter && m.constant == constant; });
+      if (it == r.made.end()) r.made.push_back({names[i], to, getter, constant});
       else if (it->to != to) it->to.clear();
     }
   }

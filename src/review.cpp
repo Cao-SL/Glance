@@ -23,6 +23,7 @@ struct Job {
   wstring path, top;
   bool own = false;
   uint64_t limit = 0;  // kSeed: skip files larger than this (0 = the general limit)
+  int tries = 0;       // (without memory: tried again a few times)
 };
 struct Tracked {
   wstring path;  // original case
@@ -542,6 +543,7 @@ void FilterIgnored(Core& c, std::vector<Job>& jobs) {
       if (ignored.count(Lower(jobs[i].path))) drop[i] = true;
   }
   std::vector<Job> kept;
+  kept.reserve(jobs.size());  // (from here on it cannot fail half way)
   for (size_t i = 0; i < jobs.size(); i++)
     if (!drop[i]) kept.push_back(std::move(jobs[i]));
   jobs = std::move(kept);
@@ -564,26 +566,60 @@ void Publish(const std::shared_ptr<Core>& c) {
   });
 }
 
+// Waits a moment (no memory just now); false when the folder is closed.
+bool Rest(Core& c) {
+  std::unique_lock lk(c.qmu);
+  return !c.cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return c.quit; });
+}
+
+void RunJobs(const std::shared_ptr<Core>& c, bool& again);
 void Run(std::shared_ptr<Core> c) {
-  LoadIndex(*c);
-  Publish(c);
+  // (nothing is recorded, and above all nothing saved, before the index is known: it would be overwritten)
+  while (!job::Try([&] { LoadIndex(*c); }))
+    if (!Rest(*c)) return;
+  c->dirty |= !job::Try([&] { Publish(c); });
+  for (bool again = true; again;)
+    if (!job::Try([&] { RunJobs(c, again); }) && !Rest(*c)) return;
+}
+
+void Do(const std::shared_ptr<Core>& c, const Job& j);
+void RunJobs(const std::shared_ptr<Core>& c, bool& again) {
   for (;;) {
     std::vector<Job> jobs;
+    size_t n = 0;
+    // no memory: what is left goes back into the queue (reserved in there: moving it takes none)
+    job::OnThrow back([&] {
+      std::lock_guard lk(c->qmu);
+      if (n < jobs.size() && ++jobs[n].tries >= 5) n++;
+      job::Critical may;
+      job::Try([&] { c->q.insert(c->q.begin(), jobs.begin() + std::min(n, jobs.size()), jobs.end()); });
+    });
     {
       std::unique_lock lk(c->qmu);
-      c->cv.wait(lk, [&] { return c->quit || !c->q.empty(); });
-      if (c->quit) return;
+      c->cv.wait(lk, [&] { return c->quit || !c->q.empty() || c->dirty; });
+      if (c->quit) return (void)(again = false);
       jobs.assign(c->q.begin(), c->q.end());
       c->q.clear();
     }
     FilterIgnored(*c, jobs);
-    for (size_t n = 0; n < jobs.size(); n++) {
-      Job& j = jobs[n];
+    for (; n < jobs.size(); n++) {
       {
         std::lock_guard lk(c->qmu);
-        if (c->quit) return;
+        if (c->quit) return (void)(again = false);
       }
       if (n % 64 == 0) PrefetchHead(*c, jobs, n, std::min(jobs.size(), n + 64));
+      Do(c, jobs[n]);
+    }
+    c->head.clear();
+    if (c->dirty) {
+      SaveIndex(*c);
+      Publish(c);
+      c->dirty = false;
+    }
+  }
+}
+
+void Do(const std::shared_ptr<Core>& c, const Job& j) {
       wstring key = Lower(j.path);
       switch (j.kind) {
         case kSeed: {
@@ -630,14 +666,6 @@ void Run(std::shared_ptr<Core> c) {
           break;
         }
       }
-    }
-    c->head.clear();
-    if (c->dirty) {
-      c->dirty = false;
-      SaveIndex(*c);
-      Publish(c);
-    }
-  }
 }
 
 void PushTo(const std::shared_ptr<Core>& c, Job j) {
@@ -697,7 +725,9 @@ void Open(const wstring& root) {
   c->openedAt = WallMs();
   c->maxBytes = (uint64_t)std::clamp(settings::GetInt(L"review", L"maxFileKB", 2048), 16, 65536) * 1024;
   g = c;
-  std::thread(Run, c).detach();
+  StartJob([c] { Run(c); }, [c] {  // (no thread for it: changes are not recorded while this folder is open)
+    if (g == c) Close();
+  });
 }
 
 void Seed(const std::vector<wstring>& paths, uint64_t maxBytes) {
@@ -746,12 +776,19 @@ bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std:
   };
   auto r = std::make_shared<R>();
   std::shared_ptr<Core> c = g;  // (the folder's tracker as it is now: closed meanwhile, its revert still ends)
+  // (what each says until it is through: a file without memory for it is left as it is)
+  for (auto& p : paths) r->errors.push_back(PathName(p) + L": 内存不足，未还原。");
   return RunSoon([r, c, paths] {
-    for (auto& p : paths) {
-      wstring err;
-      if (c && !RevertIn(c, p, &err)) r->errors.push_back(PathName(p) + L": " + err);
-    }
-  }, [r, done = std::move(done)] { done(r->errors); });
+    for (size_t i = 0; i < paths.size(); i++)
+      job::Try([&] {
+        wstring err;
+        if (!c || RevertIn(c, paths[i], &err)) r->errors[i].clear();
+        else r->errors[i] = PathName(paths[i]) + L": " + err;
+      });
+  }, [r, done = std::move(done)] {
+    std::erase_if(r->errors, [](const wstring& e) { return e.empty(); });
+    done(r->errors);
+  }, kNoMemDone);
 }
 
 namespace {
@@ -789,10 +826,12 @@ bool RevertIn(const std::shared_ptr<Core>& g, const wstring& path, wstring* err)
       if (err) *err = L"本地历史无法保存 " + path + L" 的当前内容，也无法把它移到回收站 (该位置可能不支持回收站)，文件未改动。";
       return false;
     }
+    job::Critical may;  // (the file may be in the Recycle Bin now: it is to come back)
     SHCreateDirectoryExW(nullptr, PathParent(path).c_str(), nullptr);
     if (!WriteAtomic(path, bytes, err)) return false;
   }
-  PushTo(g, {kChanged, path, L"", false});  // the watcher reports it too; this keeps the list snappy
+  // the watcher reports it too; this keeps the list snappy
+  job::Try([&] { PushTo(g, {kChanged, path, L"", false}); });
   return true;
 }
 }  // namespace

@@ -107,6 +107,7 @@ struct HierItem {
 };
 struct HierAnswer {
   std::vector<HierItem> items;
+  bool noMemory = false;   // (nothing else is said then)
   bool found = true;       // false: the asked place is not there any more
   bool more = false;       // there were more than are given
   bool noBody = false;     // Outgoing: only a declaration without a body is known
@@ -151,6 +152,7 @@ void StopSignature();
 bool Work(const std::vector<DocState>& docs, const wstring& path, uint32_t pos, DWORD waitMs,
           std::function<void(const Semantics&, const index::IndexWorkspace&, const Query&)> work, std::function<void(bool ok)> done);
 void CancelWork();  // the one under way is no longer wanted: its `done` is not called
+bool NoMemory();    // within a callback: there is no answer for lack of memory
 
 // Documents were closed or saved: drops what was kept of them. Cheap; call it whenever that may have happened.
 void Sync(const std::vector<DocState>& docs);

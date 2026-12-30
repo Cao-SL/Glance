@@ -293,10 +293,11 @@ static void ParallelFor(size_t n, const std::function<void(size_t)>& fn) {
     for (size_t k; (k = next++) < n;) fn(k);
   };
   size_t workers = std::min<size_t>(n, std::clamp<size_t>(std::thread::hardware_concurrency(), 2, 8));
-  std::vector<std::thread> ts;
-  for (size_t i = 1; i < workers; i++) ts.emplace_back(work);
+  job::Crew crew;
+  job::OnThrow stop([&] { next = n; });
+  for (size_t i = 1; i < workers; i++) crew.Add(work);
   work();
-  for (auto& t : ts) t.join();
+  crew.Join();
 }
 
 // Next NUL-terminated field of `o` from `p`.
@@ -616,6 +617,15 @@ static std::vector<StatePtr> Compute(const wstring& root) {
   return out;
 }
 
+bool s_lost = false;  // (UI thread) the last one got no memory: asked again every few seconds, without a word
+void RefreshLost() {
+  if (!s_lost) return;
+  std::unique_lock lk(s_mu);
+  const wstring r = s_pendingRoot;
+  lk.unlock();
+  Refresh(r);
+}
+
 std::atomic<int> s_lastMs{0};
 int LastRefreshMs() { return s_lastMs; }
 
@@ -628,7 +638,7 @@ void Refresh(const wstring& root) {
     s_again = true;
     return;
   }
-  std::thread([] {
+  StartJob([] {
     for (;;) {
       s_again = false;
       wstring r;
@@ -640,6 +650,7 @@ void Refresh(const wstring& root) {
       auto st = Compute(r);
       s_lastMs = (int)(NowMs() - t0);
       RunOnUI([st, r] {
+        s_lost = false;
         if (g_wb && g_wb->root != r) return;  // folder changed meanwhile
         wstring sel = s_current->top;
         s_repos = st;
@@ -661,7 +672,19 @@ void Refresh(const wstring& root) {
       }
       RunOnUI([r] { Refresh(r); });
     }
-  }).detach();
+  }, [] {  // what is shown stays as it was; asked again meanwhile: once more
+    s_running = false;
+    if (s_again.exchange(false)) {
+      wstring r;
+      {
+        std::lock_guard lk(s_mu);
+        r = s_pendingRoot;
+      }
+      Refresh(r);
+    } else if (!std::exchange(s_lost, true) && s_current->repo && g_wb->status->message.find(kNoMemText) == wstring::npos) {
+      TellNoMemory(L"没有刷新 Git 状态");  // (what it was asked for after has said so itself already)
+    }
+  });
 }
 
 wchar_t DecoFor(const wstring& path) {
@@ -945,6 +968,7 @@ void ScmView::BuildRows() {
     const wstring& key;
     ~Restore() {
       if (key.empty() && kind == kGroup) return;
+      job::Critical c;
       for (int i = 0; i < (int)v->rows_.size(); i++) {
         const Row& r = v->rows_[i];
         if (r.kind != kind) continue;
@@ -1554,6 +1578,10 @@ void ScmView::ToggleCommit(int ci) {
       for (auto& lc : log_) {
         if (lc.hash != hash) continue;
         lc.loading = false;
+        if (TellNoMemory(r, L"无法读取提交的文件")) {
+          lc.expanded = false;  // (read again when it is opened again)
+          continue;
+        }
         lc.loaded = true;
         lc.files.clear();
         // "M\0path\0" or "R100\0old\0new\0"
@@ -1597,6 +1625,7 @@ void ScmView::ToggleCommit(int ci) {
 void ScmView::OpenCommit(const LogCommit& c) {
   wstring abbrev = c.abbrev;
   GitAsync(state_->top, L"show --stat --patch --format=fuller " + c.hash, [abbrev](ProcResult s) {
+    if (TellNoMemory(s, L"无法读取提交")) return;
     g_wb->OpenVirtual(L"提交 " + abbrev, s.out, L"diff", L"git show " + abbrev);
   });
 }
@@ -1613,6 +1642,7 @@ void ScmView::OpenCommitFile(const LogCommit& c, const LogFile& f) {
   wstring top = state_->top;
   auto unified = [top, args, title, tip, path = f.path, abbrev = c.abbrev] {
     GitAsync(top, args, [title, tip, top, path, abbrev](ProcResult s) {
+      if (TellNoMemory(s, L"无法读取差异")) return;
       if (s.out.empty()) return g_wb->Notify(L"此文件在该提交中没有可显示的差异。", 1);
       // a submodule: the commits between the two it pointed to, rather than git's two "Subproject commit" lines
       wstring from, to;
@@ -1637,6 +1667,7 @@ void ScmView::OpenCommitFile(const LogCommit& c, const LogFile& f) {
   wstring file = top + L"\\" + f.path;
   GitAsync(top, L"show " + QuoteArg(hash + L"^:" + before), [=](ProcResult a) {
     GitAsync(top, L"show " + QuoteArg(hash + L":" + after), [=](ProcResult b) {
+      if (TellNoMemory(a, L"无法读取差异") || TellNoMemory(b, L"无法读取差异")) return;
       // a side that does not exist (added / deleted file, root commit) reads as empty
       string l, r;
       if ((!a.ok() && !b.ok()) || (a.ok() && !DecodeText(a.out, l)) || (b.ok() && !DecodeText(b.out, r))) return unified();
@@ -3146,7 +3177,7 @@ void ScmView::Discard(const std::vector<const git::Change*>& all) {
       ScmView* v = g_wb ? g_wb->scm : nullptr;
       if (!v || v->discardGen_ != gen || !IEq(g_wb->root, root)) return;  // (a newer one, or another folder now)
       v->DiscardAsk(q, *look, files, untracked, tracked, top, subs);
-    }, 150);
+    }, [] { TellNoMemory(L"没有放弃更改"); }, 150);
     if (*late) g_wb->Notify(L"正在检查要放弃的文件（网络位置）…");
     return;
   }
@@ -3185,8 +3216,9 @@ void ScmView::DiscardAsk(wstring q, const DiscardLook& look, std::vector<wstring
   // anything is overwritten or removed; untracked files go to the Recycle Bin, and stay where it cannot take them.
   busy_ = true;
   Invalidate();
-  std::thread([files = std::move(files), untracked = std::move(untracked), tracked = std::move(tracked), top,
-               subs = std::move(subs)] {
+  // (no memory to keep one of them: std::bad_alloc from Keep ends it here, with nothing overwritten)
+  auto stayed = std::make_shared<std::vector<wstring>>();
+  StartJob([files = std::move(files), untracked = std::move(untracked), stayed] {
     bool slow = false;  // the store is held up (another window, a prune): the rest is only queued, not waited for
     for (auto& f : files) {
       if (slow) {
@@ -3197,29 +3229,31 @@ void ScmView::DiscardAsk(wstring q, const DiscardLook& look, std::vector<wstring
       lhist::Keep(f, "prediscard");
       slow = GetTickCount64() - t > 3000;
     }
-    std::vector<wstring> stayed;
     for (auto& p : untracked)
-      if (!MoveToRecycleBin(p) && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) stayed.push_back(p);
-    RunOnUI([stayed = std::move(stayed), tracked, top, subs] {
-      ScmView* v = g_wb ? g_wb->scm : nullptr;
-      if (!v) return;
-      v->busy_ = false;
-      v->Invalidate();
-      if (!stayed.empty())
-        g_wb->Notify((stayed.size() == 1 ? L"\"" + PathName(stayed[0]) + L"\" 无法移到回收站"
-                                         : Format(L"%d 个未跟踪的文件无法移到回收站", (int)stayed.size())) +
-                         L" (该位置可能不支持回收站)，已保留，未删除。",
-                     2);
-      if (!tracked.empty()) {
-        wstring args = L"checkout --";
-        for (auto& p : tracked) args += L" " + QuoteArg(p);
-        v->RunGit(args, L"", [](bool) {
-          for (auto& d : g_wb->Docs()) g_wb->ReloadIfChanged(d.get());
-        }, top);
-      } else git::Refresh(g_wb->root);
-      if (!subs.empty()) v->DiscardSubmodules(subs, top);
-    });
-  }).detach();
+      if (!MoveToRecycleBin(p) && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) stayed->push_back(p);
+  }, [stayed, tracked = std::move(tracked), top, subs = std::move(subs)] {
+    ScmView* v = g_wb ? g_wb->scm : nullptr;
+    if (!v) return;
+    v->busy_ = false;
+    v->Invalidate();
+    if (!stayed->empty())
+      g_wb->Notify((stayed->size() == 1 ? L"\"" + PathName((*stayed)[0]) + L"\" 无法移到回收站"
+                                        : Format(L"%d 个未跟踪的文件无法移到回收站", (int)stayed->size())) +
+                       L" (该位置可能不支持回收站)，已保留，未删除。",
+                   2);
+    if (!tracked.empty()) {
+      wstring args = L"checkout --";
+      for (auto& p : tracked) args += L" " + QuoteArg(p);
+      v->RunGit(args, L"", [](bool) {
+        for (auto& d : g_wb->Docs()) g_wb->ReloadIfChanged(d.get());
+      }, top);
+    } else git::Refresh(g_wb->root);
+    if (!subs.empty()) v->DiscardSubmodules(subs, top);
+  }, [untracked = !untracked.empty()] {
+    if (ScmView* v = g_wb ? g_wb->scm : nullptr) v->busy_ = false, v->Invalidate();
+    TellNoMemory(untracked ? L"没有放弃对已跟踪文件的更改，未跟踪的文件可能已有一部分移到回收站" : L"没有放弃更改");
+    git::Refresh(g_wb->root);
+  });
 }
 
 void ScmView::StageAll(bool stage) {
@@ -3338,6 +3372,7 @@ void ScmView::PickBranch() {
   wstring top = state_->top;
   GitAsync(top, L"for-each-ref --sort=-committerdate --format=%(refname)%09%(committerdate:relative) refs/heads refs/remotes",
            [this, top](ProcResult r) {
+             if (TellNoMemory(r, L"无法读取分支")) return;
              std::vector<PickItem> items;
              PickItem nb;
              nb.label = L"创建新分支...";
@@ -3390,6 +3425,7 @@ void ScmView::PickLocalBranch(const wstring& placeholder, std::function<void(con
   wstring current = state_->detached ? L"" : state_->branch;
   GitAsync(state_->top, L"for-each-ref --sort=-committerdate --format=%(refname:short)%09%(committerdate:relative)%09%(subject) refs/heads",
            [placeholder, pick, current](ProcResult r) {
+             if (TellNoMemory(r, L"无法读取分支")) return;
              std::vector<PickItem> items;
              for (auto& line : Split(Widen(r.out), L'\n')) {
                auto f = Split(line, L'\t');
@@ -3473,6 +3509,7 @@ void ScmView::PickStash(int mode) {
   if (!state_ || !state_->repo) return g_wb->Notify(L"当前文件夹不是 Git 仓库。", 1);
   wstring top = state_->top;
   GitAsync(top, L"stash list --format=%gd%x09%cr%x09%gs%x09%H", [this, top, mode](ProcResult r) {
+    if (TellNoMemory(r, L"无法读取储藏列表")) return;
     std::vector<PickItem> items;
     for (auto& line : Split(Widen(r.out), L'\n')) {
       auto f = Split(line, L'\t');
@@ -3496,6 +3533,7 @@ void ScmView::PickStash(int mode) {
           if (s.ok()) g_wb->Notify(mode == 0 ? L"已恢复储藏的更改并删除该储藏。" : mode == 1 ? L"已应用储藏的更改 (储藏仍保留)。" : L"已删除储藏。");
           else if (out.find(L"CONFLICT") != wstring::npos)
             g_wb->Notify(L"恢复储藏时出现冲突：储藏仍保留，请在\"合并冲突\"中解决冲突。", 1);
+          else if (s.code == kProcNoMemory) ReportFailure(L"储藏操作没有完成", s);
           else g_wb->Notify(L"储藏操作失败: " + Trim(out).substr(0, 600), 2);
           ReloadOpenDocs();
           git::Refresh(g_wb->root);
@@ -3506,13 +3544,15 @@ void ScmView::PickStash(int mode) {
           if (!hash.empty() && Trim(Widen(v.out)) != hash) {
             busy_ = false;
             Invalidate();
+            if (TellNoMemory(v, L"储藏操作没有完成")) return;
             return g_wb->Notify(L"储藏列表已经变化，请重新选择。", 1);
           }
           if (mode == 2) return GitAsync(top, cmd + QuoteArg(ref), done);
           // --index also restores what was staged. It refuses (changing nothing) when the index cannot be
           // restored as it was; then the changes come back unstaged, like plain "git stash pop".
           GitAsync(top, cmd + L"--index " + QuoteArg(ref), [top, cmd, ref, done](ProcResult s) {
-            if (s.ok() || (s.out + s.err).find("CONFLICT") != string::npos) return done(std::move(s));
+            // (without memory: it may have been done all the same, and a second one would take the next stash)
+            if (s.ok() || s.code == kProcNoMemory || (s.out + s.err).find("CONFLICT") != string::npos) return done(std::move(s));
             GitAsync(top, cmd + QuoteArg(ref), done);
           });
         });
@@ -3530,6 +3570,7 @@ void ScmView::UndoLastCommit() {
   wstring top = state_->top;
   // subject, number of parents, and whether the commit is already on the upstream branch
   GitAsync(top, L"log -1 --format=%s%x09%p%x09%H", [this, top](ProcResult r) {
+    if (TellNoMemory(r, L"无法读取上次提交")) return;
     auto f = Split(Trim(Widen(r.out)), L'\t');
     if (!r.ok() || f.empty()) return g_wb->Notify(L"还没有任何提交。", 1);
     if (f.size() < 2 || Trim(f[1]).empty()) return g_wb->Notify(L"这是仓库的第一个提交，无法撤销。", 1);
@@ -3537,6 +3578,7 @@ void ScmView::UndoLastCommit() {
     if (f.size() < 3 || Trim(f[2]).empty()) return g_wb->Notify(L"无法读取上次提交。", 2);
     wstring subject = f[0], hash = Trim(f[2]);
     GitAsync(top, L"branch -r --contains " + hash, [this, top, subject, hash](ProcResult c) {
+      if (TellNoMemory(c, L"无法确认上次提交是否已推送")) return;
       bool pushed = c.ok() && !Trim(Widen(c.out)).empty();
       wstring q = L"撤销上次提交 \"" + subject + L"\"？\n\n提交中的更改会保留在暂存区，不会丢失。";
       if (pushed) q += L"\n\n注意：该提交已推送到远程，撤销后本地分支将落后于远程。";
@@ -3580,6 +3622,7 @@ void ScmView::ShowLog() {
                wstring hash = f[0];
                it.accept = [top, hash] {
                  GitAsync(top, L"show --stat --patch --format=fuller " + hash, [hash](ProcResult s) {
+                   if (TellNoMemory(s, L"无法读取提交")) return;
                    g_wb->OpenVirtual(L"提交 " + hash, s.out, L"diff", L"git show " + hash);
                  });
                };
@@ -3824,6 +3867,8 @@ wstring NameList(const std::vector<wstring>& v) {
 void ScmView::ReportFailure(const wstring& what, const ProcResult& r) {
   wstring msg = GitMessage(r);
   if (msg.empty()) msg = Format(L"git 退出码 %d", r.code);
+  if (r.code == kProcNoMemory)  // (what git printed was lost, or a later step was not begun)
+    return g_wb->Notify(what + L": 内存不足。git 可能已经执行，请以刷新后的状态为准。", 2);
   // the most common refusal, in plain words: nothing happened, the listed files are in the way
   wstring lead;
   if (msg.find(L"would be overwritten") != wstring::npos)
@@ -3846,16 +3891,14 @@ void ScmView::ReportRemoteFailure(const wstring& what, const wstring& remote, co
 void ScmView::Background(std::function<ProcResult()> work, std::function<void(const ProcResult&)> done) {
   busy_ = true;
   Invalidate();
-  std::thread([this, work, done] {
-    ProcResult r = work();
-    RunOnUI([this, r, done] {
-      busy_ = false;
-      Invalidate();
-      if (done) done(r);
-      ReloadOpenDocs();
-      git::Refresh(g_wb->root);
-    });
-  }).detach();
+  auto r = std::make_shared<ProcResult>();
+  StartJob([work, r] { *r = work(); }, [this, r, done] {
+    busy_ = false;
+    Invalidate();
+    if (done) done(*r);
+    ReloadOpenDocs();
+    git::Refresh(g_wb->root);
+  }, NoMemResult([r] { *r = NoMemoryResult(); }));
 }
 
 float ScmView::BannerH() const {
@@ -4002,7 +4045,7 @@ void ScmView::ResetTo(const LogCommit& c, int mode) {
   wstring top = state_->top, hash = c.hash, abbrev = c.abbrev, subject = c.subject, who = CurrentName();
   bool detached = state_->detached;
   // what the reset affects, read fresh: commits leaving the branch (and those of them on no remote), changed files
-  std::thread([this, top, hash, abbrev, subject, who, detached, mode] {
+  StartJob([this, top, hash, abbrev, subject, who, detached, mode] {
     wstring head = Trim(Widen(Git(top, L"rev-parse --verify HEAD").out));
     int leaving = _wtoi(Trim(Widen(Git(top, L"rev-list --count " + hash + L"..HEAD").out)).c_str());
     int unpushed = _wtoi(Trim(Widen(Git(top, L"rev-list --count " + hash + L"..HEAD --not --remotes").out)).c_str());
@@ -4046,7 +4089,7 @@ void ScmView::ResetTo(const LogCommit& c, int mode) {
         else ReportFailure(L"重置失败", r);
       });
     });
-  }).detach();
+  }, [] { TellNoMemory(L"没有重置"); });
 }
 
 void ScmView::DeleteTag(const wstring& name) {
@@ -4224,7 +4267,7 @@ void ScmView::ForcePushBranch(const wstring& name) {
   auto info = std::make_shared<Info>();
   std::unordered_set<wstring> defaults = IEq(rinfo_.top, top) ? rinfo_.defaults : std::unordered_set<wstring>();
   // local reads only (no network): what the remote branch looked like at the last fetch
-  std::thread([this, top, name, info, defaults] {
+  StartJob([this, top, name, info, defaults] {
     ProcResult r = Git(top, L"for-each-ref --format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref) " + QuoteArg(L"refs/heads/" + name));
     auto f = Split(Trim(Widen(r.out)), L'\t');
     while (f.size() < 3) f.push_back(L"");
@@ -4263,7 +4306,7 @@ void ScmView::ForcePushBranch(const wstring& name) {
         else ReportRemoteFailure(L"强制推送分支 " + name + L" 到 " + info->up + L" 失败", info->remote, r);
       });
     });
-  }).detach();
+  }, [] { TellNoMemory(L"没有推送"); });
 }
 
 void ScmView::DeleteRemoteBranch(const wstring& full) {
@@ -4747,7 +4790,7 @@ bool PromptMessage(const wstring& title, const wstring& label, wstring& value,
   static bool reg = false;
   if (!reg) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc = MsgPromptProc;
+    wc.lpfnWndProc = job::UiProc<MsgPromptProc>;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"GlancePromptMsg";
@@ -5001,14 +5044,17 @@ void ScmView::TidyCommit(const LogCommit& c, int kind, const wstring& arg) {
   p->kind = kind, p->top = state_->top, p->abbrev = c.abbrev, p->subject = c.subject;
   if (kind == 3 || kind == 4) p->force = arg;
   wstring hash = c.hash;
-  std::thread([this, p, hash, arg] {
+  StartJob([this, p, hash, arg] {
     PrepareTidy(*p, hash);
     RunOnUI([this, p, arg] {
       // (another repository may have been selected meanwhile)
       if (state_ && IEq(state_->top, p->top)) ConfirmTidy(p, arg);
       tidying_ = false;  // from here on the busy state of the running operation guards
     });
-  }).detach();
+  }, [this] {
+    tidying_ = false;
+    TellNoMemory(L"没有整理提交");
+  });
 }
 
 void ScmView::PrepareTidy(TidyPlan& p, const wstring& hash) {
@@ -5310,6 +5356,7 @@ ProcResult ScmView::ApplyTidy(const TidyPlan& p, const string& message) {
     if (it == now.end()) return Outcome(kNoTip);
     string tip = it->second;
     if (Hash(Git(top, L"rev-parse --verify -q " + Widen(tip) + L"^{tree}")) != p.headTree) return Outcome(kTreeDiffers);
+    job::Critical may;  // (the step that counts, and what it is reported from)
     wstring why = (p.kind == 3 ? L"glance: move up " : L"glance: move down ") + p.abbrev;
     ProcResult u = Git(top, L"update-ref -m " + QuoteArg(why) + L" " + QuoteArg(L"refs/heads/" + p.branch) + L" " + Widen(tip) + L" " +
                                 Widen(p.head));
@@ -5349,6 +5396,7 @@ ProcResult ScmView::ApplyTidy(const TidyPlan& p, const string& message) {
   string tip = it->second;
   if (Hash(Git(top, L"rev-parse --verify -q " + Widen(tip) + L"^{tree}")) != p.headTree) return Outcome(kTreeDiffers);
   // compare-and-swap: refused when the branch moved since it was read
+  job::Critical may;  // (the step that counts, and what it is reported from)
   wstring why = (p.kind == 0 ? L"glance: reword " : L"glance: squash ") + p.abbrev;
   ProcResult u = Git(top, L"update-ref -m " + QuoteArg(why) + L" " + QuoteArg(L"refs/heads/" + p.branch) + L" " + Widen(tip) + L" " +
                               Widen(p.head));
@@ -5365,6 +5413,7 @@ ProcResult ScmView::ApplySplit(const TidyPlan& p) {
   const wstring& top = p.top;
   if (Dirty(top)) return Outcome(kDirty);
   const string& parent = p.target.parents[0];
+  job::Critical may;  // (steps that belong together)
   if (p.route == 0) {
     wstring why = L"glance: split " + p.abbrev;
     ProcResult u = Git(top, L"update-ref -m " + QuoteArg(why) + L" " + QuoteArg(L"refs/heads/" + p.branch) + L" " + Widen(parent) + L" " +
@@ -5515,7 +5564,7 @@ void ShowTextDialog(const wstring& title, const wstring& label, const wstring& t
   static bool reg = false;
   if (!reg) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc = MsgPromptProc;
+    wc.lpfnWndProc = job::UiProc<MsgPromptProc>;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"GlancePromptText";
@@ -5747,7 +5796,7 @@ void ScmView::AmendCommit(bool noEdit) {
     std::vector<wstring> remotes;  // remote-tracking branches that have the commit already
   };
   auto h = std::make_shared<Head>();
-  std::thread([this, top, noEdit, h] {
+  StartJob([this, top, noEdit, h] {
     ProcResult r = Git(top, L"log -1 --format=%H%x00%h%x00%B HEAD");
     size_t a = r.out.find('\0'), b = a == string::npos ? a : r.out.find('\0', a + 1);
     if (r.ok() && b != string::npos) {
@@ -5820,7 +5869,11 @@ void ScmView::AmendCommit(bool noEdit) {
       q->noVerify = OptNoVerify();
       RunCommit(q);
     });
-  }).detach();
+  }, [this] {
+    amendPending_ = false;
+    Invalidate();
+    TellNoMemory(L"没有修改上次提交");
+  });
 }
 
 void ScmView::RunCommit(std::shared_ptr<CommitReq> q) {
@@ -5847,11 +5900,14 @@ void ScmView::RunCommit(std::shared_ptr<CommitReq> q) {
     wstring trace = TracePath();
     std::vector<wstring> env{L"GIT_TRACE=" + trace};
     ProcResult r = RunCapture(GitCmd(args), q->top, noEdit ? nullptr : &q->message, true, 10 * 60 * 1000, &env);
-    string t;
-    ReadAll(trace, t, 8 << 20);
+    // (what it is reported with: without memory for that the commit is still the one it is)
+    job::Try([&] {
+      string t;
+      ReadAll(trace, t, 8 << 20);
+      if (!r.ok() && !GitOwnFailure(r)) q->hook = HookFromTrace(t);
+      if (r.ok()) q->newAbbrev = Trim(Widen(Git(q->top, L"rev-parse --short HEAD").out));
+    });
     DeleteFileW(trace.c_str());
-    if (!r.ok() && !GitOwnFailure(r)) q->hook = HookFromTrace(t);
-    if (r.ok()) q->newAbbrev = Trim(Widen(Git(q->top, L"rev-parse --short HEAD").out));
     return r;
   }, [this, q](const ProcResult& r) { FinishCommit(*q, r); });
 }

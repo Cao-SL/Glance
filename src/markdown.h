@@ -101,6 +101,7 @@ class MarkdownView : public Pane {
 
   // parsing: small texts on the UI thread, large ones on a worker (the first screen from a quick parse of the start)
   std::shared_ptr<int> alive_;  // (a worker's result is dropped when the view is gone)
+  bool parsedAll_ = true;       // false: the parse of the present text got no memory
   uint64_t parseSeq_ = 0;       // a worker's result is dropped unless it is still the latest parse started
   bool parsing_ = false, reparse_ = false, partial_ = false, placed_ = false;
   int pendingLine_ = -1;  // a scroll-sync line beyond the partial parse: applied when the whole text is in

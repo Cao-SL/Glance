@@ -16,6 +16,8 @@ void Rebuild(const wstring& root);
 // included: once changes pause, a worker brings the list to what a rebuild would give (see files.cpp). onReady follows
 // when the list or the content of an indexed source file changed. Ignored when `root` is not the indexed folder.
 void Update(const wstring& root, const std::vector<wstring>& paths);
+// Changes that wait for a pause are applied now. True while there are any, or while they are being applied. Any thread.
+bool Hurry();
 std::shared_ptr<const List> Get();
 // Gives a list back: a large one nobody else holds is freed on a worker thread (it takes a while).
 void Release(std::shared_ptr<const List>&& list);

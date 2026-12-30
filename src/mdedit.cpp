@@ -1283,8 +1283,10 @@ wstring PasteImage(EditorGroup& g) {
   s_lastPaste = L"pending";
   *late = RunSoon([job] {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // (the shell's folder creation)
+    ScopeExit end([co] {
+      if (SUCCEEDED(co)) CoUninitialize();
+    });
     WritePaste(*job);
-    if (SUCCEEDED(co)) CoUninitialize();
   }, [job, wd, gp, late, what, fail] {
     s_pasteBusy = false;
     if (!job->err.empty()) return (void)fail(job->err);
@@ -1303,7 +1305,9 @@ wstring PasteImage(EditorGroup& g) {
       return;
     }
     s_lastPaste = InsertPasted(*in, *job, what, *late);
-  });
+  }, NoMemResult([job] {
+    if (job->err.empty()) job->err = kNoMemText;
+  }));
   if (*late) g_wb->Notify(L"正在保存粘贴的图片…");
   return s_lastPaste;
 }
@@ -1464,7 +1468,7 @@ void WcSchedule(const WcKey& k) {
   if (s_wcTimer && s_wcPending == k) return;
   if (s_wcTimer) KillTimer(nullptr, s_wcTimer);
   s_wcPending = k;
-  s_wcTimer = SetTimer(nullptr, 0, 400, WcTimer);
+  s_wcTimer = SetTimer(nullptr, 0, 400, job::UiTimer<WcTimer>);
 }
 
 void WcTimer(HWND, UINT, UINT_PTR id, DWORD) {
@@ -1481,7 +1485,7 @@ void WcTimer(HWND, UINT, UINT_PTR id, DWORD) {
   uint64_t lines = KeyLines(*g, k);
   auto text = std::make_shared<string>(KeyText(*g, k));
   s_wcBusy = true;
-  std::thread([k, text, lines] {
+  StartJob([k, text, lines] {
     uint64_t t0 = NowMs();
     Stats st = CountText(*text);
     st.lines = lines;
@@ -1492,7 +1496,7 @@ void WcTimer(HWND, UINT, UINT_PTR id, DWORD) {
       s_wcRuns++, s_wcMs = ms;
       if (g_wb) g_wb->UpdateStatus();
     });
-  }).detach();
+  }, [] { s_wcBusy = false; });
 }
 
 // ================================================================ commands

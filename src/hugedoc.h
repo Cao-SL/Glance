@@ -102,7 +102,7 @@ class HugeDoc : public std::enable_shared_from_this<HugeDoc> {
   std::vector<uint64_t> checkpoints_;  // byte offset of every 64th original line
   std::atomic<uint64_t> origLines_{0}, indexedBytes_{0};
   std::atomic<bool> indexed_{false}, stop_{false}, saving_{false};
-  std::thread indexer_;
+  job::Thread indexer_;
   int gen_ = 0;
   // pieces
   struct Line {

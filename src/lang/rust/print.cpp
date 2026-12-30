@@ -24,7 +24,7 @@ string Check::NoMarks(string s, FileId f) {
     while (z < s.size() && isdigit((unsigned char)s[z])) z++;
     const auto& srcs = MadeBy(f).x->srcs;
     const FileId g = k < srcs.size() ? ws.FileAt(srcs[k]) : kNone;
-    auto c = g == kNone ? nullptr : project->Get(CrateOf(g));
+    auto c = g == kNone ? nullptr : CrateBy(CrateOf(g));
     s.replace(p, z - p, c ? c->name : string("crate"));
   }
   string r;  // (the pieces a macro puts together have spaces between them)
@@ -233,14 +233,14 @@ size_t SkipAttributes(sv s, size_t p, size_t end) {
 // The name of the type or trait a member is in, with "::"
 string Check::Around(const Item& i) {
   if (i.k != Item::Decl || i.d == kNone) return {};
-  const Info& in = *File(i.f);
-  const DeclId p = in.u->decls[i.d].parent;
-  if (p == kNone) return {};
-  const Decl& x = in.u->decls[p];
-  if (x.kind == DeclKind::EnumMember) return Around({Item::Decl, i.f, p}) + in.S(x.name) + "::";
+  const Item up = Up(i);
+  if (!up) return {};
+  const Info& in = *File(up.f);
+  const Decl& x = in.u->decls[up.d];
+  if (x.kind == DeclKind::EnumMember) return Around(up) + in.S(x.name) + "::";
   if (x.kind == DeclKind::Struct || x.kind == DeclKind::Enum || x.kind == DeclKind::Interface) return in.S(x.name) + "::";
   if (!IsImpl(x)) return {};
-  auto t = TextOf(i.f);
+  auto t = TextOf(up.f);
   if (!t || !x.type) return {};
   const Span s = in.u->types[x.type].span;
   string self = s.len < 80 ? OneLine(Cut(*t, s.pos, s.len)) : in.S(x.name);

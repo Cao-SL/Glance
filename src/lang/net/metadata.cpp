@@ -200,8 +200,10 @@ std::shared_ptr<const Assembly> Assembly::Open(const wstring& path, string* err)
     try {
       a = std::make_shared<AssemblyImpl>();
       if (!a->t.Open(path, why) || !a->Load(why)) a = nullptr;
+    } catch (const std::bad_alloc&) {  // (never "no such assembly": that would be remembered)
+      throw;
     } catch (const std::exception&) {
-      a = nullptr, why = "out of memory";
+      a = nullptr, why = "damaged";
     }
   };
   if (!Guarded(run)) a = nullptr;
@@ -214,6 +216,8 @@ static bool ReadGuarded(const AssemblyImpl& a, uint32_t token, Unit& u, std::vec
   auto run = [&] {
     try {
       ok = token >> 24 == T_TypeDef && ReadType(a, token & 0xFFFFFF, u, details);
+    } catch (const std::bad_alloc&) {
+      throw;
     } catch (const std::exception&) {
       ok = false;
     }

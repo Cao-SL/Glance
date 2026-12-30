@@ -795,6 +795,14 @@ class CodeWriter {
     End(0, Done(j.t, (int)order.size()), Format(L"ok pages=%d total=%d", (int)order.size(), count));
   }
 
+ public:
+  void NoMemory() {
+    if (spool_) spool_->Cancel();
+    DropFile();
+    End(2, L"打印失败: 内存不足", L"error memory");
+  }
+
+ private:
   void Cancelled() {
     if (spool_) spool_->Cancel();
     DropFile();
@@ -905,14 +913,17 @@ class CodeWriter {
 void StartText(std::shared_ptr<TextJob> j) {
   Running() = j;
   Show(j, L"正在准备打印…");
-  std::thread([j] {
-    {
-      CodeWriter w(*j);
-      w.keep = j;
-      w.Run();
-    }
+  StartJob([j] {
+    ScopeExit over([&] { j->workerDone = true; });
+    CodeWriter w(*j);
+    w.keep = j;
+    if (job::Try([&] { w.Run(); })) return;
+    job::Critical c;
+    w.NoMemory();
+  }, [j] {
     j->workerDone = true;
-  }).detach();
+    Finish(j, 2, L"打印失败: 内存不足", L"error memory");
+  });
 }
 
 // ---------------------------------------------------------------- Markdown (UI thread, in slices)
@@ -1048,8 +1059,9 @@ void CALLBACK MdTick(HWND, UINT, UINT_PTR id, DWORD) {
   }
   if (j->inStep) return;
   j->inStep = true;
-  MdStep(j);
+  const bool done = job::Try([&] { MdStep(j); });
   j->inStep = false;
+  if (!done && Running() == j) MdEnd(j, 2, L"打印失败: 内存不足", L"error memory", true);
 }
 
 void StartMd(std::shared_ptr<MdJob> j) {
@@ -1062,7 +1074,7 @@ void StartMd(std::shared_ptr<MdJob> j) {
   j->view->PrintSetup(j->t.right - j->t.left, 0.95f);
   j->view->SetDoc(j->pv);
   Show(j, L"正在打印… 排版");
-  j->timer = SetTimer(nullptr, 0, 15, MdTick);
+  j->timer = SetTimer(nullptr, 0, 15, job::UiTimer<MdTick>);
 }
 
 void CancelJob() {

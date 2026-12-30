@@ -1,0 +1,27 @@
+## search
+  searching=0 replacing=0 files=0 matches=0 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status= error=内存不足，搜索没有完成
+  afterwards
+  searching=0 replacing=0 files=3 matches=120 showReplace=0 replaceAllEnabled=0 skippedLarge=0 status=
+## replace in all files: none is touched, and it says so
+  searching=0 replacing=0 files=3 matches=120 showReplace=1 replaceAllEnabled=1 skippedLarge=0 status=未替换任何内容。 3 个文件未修改: text\f1.txt: 内存不足，未修改；text\f2.txt: 内存不足，未修改；text\f3.txt: 内存不足，未修改。
+  f1 as it was
+  f2 as it was
+  afterwards
+  searching=0 replacing=0 files=0 matches=0 showReplace=1 replaceAllEnabled=0 skippedLarge=0 status=已在 3 个文件中替换 120 处。
+  f1 replaced
+  f2 replaced
+## references
+  status=查找引用没有完成: 内存不足
+  word=Repo files=1 refs=5 busy=0
+## rename: nothing is changed
+  nomemory: 内存不足，无法重命名
+  0 files changed
+## staging
+  status=git add 失败: 内存不足
+   M text/f3.txt
+  M  text/f3.txt
+## the history of a file
+  status=无法读取文件历史: 内存不足
+## the window itself: unsaved text is saved at once
+  lives: True, it met it
+  1

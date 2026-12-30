@@ -25,12 +25,13 @@ HugeDoc::~HugeDoc() {
 void HugeDoc::Discard(std::shared_ptr<HugeDoc> d) {
   if (!d || d.use_count() > 1 || !IsNetworkPath(d->path)) return;  // (let go right here: the destructor)
   d->stop_ = true;
-  std::thread([d = std::move(d)]() mutable {
+  job::Critical c;  // (called by destructors)
+  StartJob([d = std::move(d)]() mutable {
     if (d->indexer_.joinable()) d->indexer_.join();  // (a read of the indexer may wait for the share)
     d->Unmap();
     // the last reference on the UI thread, behind what the indexer posted there (it holds the raw document)
     RunOnUI([d = std::move(d)] {});
-  }).detach();
+  }, kNoMemQuiet);
 }
 
 std::shared_ptr<HugeDoc> HugeDoc::Grown(wstring* err) const {
@@ -302,7 +303,10 @@ void HugeDoc::StartIndexAt(uint64_t fromLine, uint64_t fromPos) {
   dirty_ = false;
   int gen = ++gen_;
   if (indexer_.joinable()) indexer_.join();
-  indexer_ = std::thread([this, gen, fromLine, fromPos] { IndexProc(gen, fromLine, fromPos); });
+  // (no memory for it: the lines found by then are all there are, and it cannot be edited)
+  indexer_ = job::Thread([this, gen, fromLine, fromPos] {
+    if (!job::Try([&] { IndexProc(gen, fromLine, fromPos); })) RunOnUI([] { TellNoMemory(L"无法建立行索引"); });
+  });
 }
 
 void HugeDoc::IndexProc(int gen, uint64_t line, uint64_t pos) {
@@ -558,8 +562,16 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
   auto pieces = std::make_shared<std::vector<Piece>>(pieces_);
   int gen = gen_;
   // (holds the document until the end has run on the UI thread: closed meanwhile, it is not freed under the writer)
-  std::thread([this, self = shared_from_this(), pieces, target, done, gen]() mutable {
-    wstring tmp = target + L".glance-tmp";
+  struct Saved {
+    wstring tmp, err = kNoMemText;
+    bool ok = false;
+  };
+  auto res = std::make_shared<Saved>();
+  res->tmp = target + L".glance-tmp";
+  auto self = shared_from_this();
+  job::OnThrow over([&] { saving_ = false; });
+  StartJob([this, self, pieces, target, res] {
+    const wstring& tmp = res->tmp;
     wstring err;
     bool ok = true;
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -567,6 +579,7 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       err = LastErrorText();
       ok = false;
     } else {
+      ScopeExit close([h] { CloseHandle(h); });  // (before the end below looks at the file)
       string buf;
       buf.reserve(4 << 20);
       auto flush = [&] {
@@ -633,13 +646,17 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       }
       if (ok) flush();
       if (ok) FlushFileBuffers(h);
-      CloseHandle(h);
     }
-    RunOnUI([this, self = std::move(self), ok, err, tmp, target, done, gen]() mutable {
+    res->err.swap(err);
+    res->ok = ok;
+  }, [this, self, res, target, done, gen]() mutable {
+      const wstring& tmp = res->tmp;
+      const wstring& err = res->err;
+      const bool ok = res->ok;
       if (gen != gen_) return;
       bool net = IsNetworkPath(target) || IsNetworkPath(path);
       if (!ok) {
-        if (net) std::thread([tmp] { DeleteFileW(tmp.c_str()); }).detach();  // (the share may not answer)
+        if (net) StartJob([tmp] { DeleteFileW(tmp.c_str()); }, kNoMemQuiet);  // (the share may not answer)
         else DeleteFileW(tmp.c_str());
         saving_ = false;
         done(false, err);
@@ -654,7 +671,9 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
       if (!moved) DeleteFileW(tmp.c_str());
       wstring reopen = moved ? target : path;
       wstring mapErr;
-      if (Map(reopen, &mapErr)) {
+      bool mapped = false;
+      job::Try([&] { mapped = Map(reopen, &mapErr); });
+      if (mapped) {
         path = reopen;
         savedTime_ = FileTime(reopen);
         saving_ = false;
@@ -663,8 +682,7 @@ void HugeDoc::SaveAsync(const wstring& target, std::function<void(bool, wstring)
         saving_ = false;
       }
       done(moved != FALSE, moved ? L"" : e2);
-    });
-  }).detach();
+  }, kNoMemDone);
 }
 
 // The end of a save to or from a network path: the file is let go here, and the temp file moved over the target and the
@@ -677,7 +695,7 @@ void HugeDoc::FinishSaveNet(std::shared_ptr<HugeDoc> self, wstring tmp, wstring 
     cache_.clear();
   }
   struct R {
-    bool moved = false, opened = false;
+    bool started = false, moved = false, opened = false;
     wstring err, reopen;
     Opened o;
     uint64_t time = 0;
@@ -686,7 +704,9 @@ void HugeDoc::FinishSaveNet(std::shared_ptr<HugeDoc> self, wstring tmp, wstring 
   wstring was = path;
   int gen = gen_;
   RunSoon([r, old, tmp, target, was] {
+    job::Critical c;  // (between the two files: it needs little, and must get to its end)
     netio::TestDelay(target);
+    r->started = true;
     if (old != INVALID_HANDLE_VALUE) CloseHandle(old);
     r->moved = MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!r->moved) {
@@ -707,7 +727,13 @@ void HugeDoc::FinishSaveNet(std::shared_ptr<HugeDoc> self, wstring tmp, wstring 
     saving_ = false;
     if (r->opened) StartIndex();
     done(r->moved, r->moved ? L"" : r->err);
-  });
+  }, NoMemResult([this, r, old, tmp, gen] {
+    if (!r->moved) r->err = kNoMemText;
+    if (r->started) return;
+    if (gen == gen_) file_ = old;  // (as it was)
+    else if (old != INVALID_HANDLE_VALUE) CloseHandle(old);
+    StartJob([tmp] { DeleteFileW(tmp.c_str()); }, kNoMemQuiet);
+  }));
 }
 
 // ---------------------------------------------------------------- search

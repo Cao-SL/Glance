@@ -257,6 +257,7 @@ struct ExplorerView::FileOp {
   std::mutex mu;
   std::unordered_map<wstring, wstring> created;  // lower-case top-level source -> resulting path
   HRESULT hr = S_OK;
+  bool started = false;  // (false when it is over: no memory even to begin)
   bool aborted = false;
   int unrecyclable = 0;  // Delete to the Recycle Bin: items the shell would have deleted for good (refused)
 };
@@ -317,11 +318,14 @@ class OpSink : public IFileOperationProgressSink {
   ExplorerView::FileOp* op_;
   void Record(IShellItem* item, IShellItem* made, HRESULT hr) {
     if (FAILED(hr) || !item || !made) return;
-    wstring src = Lower(ItemPath(item)), dst = ItemPath(made);
-    if (src.empty() || dst.empty()) return;
-    std::lock_guard<std::mutex> lock(op_->mu);
-    for (auto& it : op_->items)
-      if (Lower(it.src) == src) op_->created[src] = dst;  // nested items of a folder are not listed: ignored
+    job::Critical c;  // (nothing may be thrown into the shell, and where an item went must not get lost)
+    job::Try([&] {
+      wstring src = Lower(ItemPath(item)), dst = ItemPath(made);
+      if (src.empty() || dst.empty()) return;
+      std::lock_guard<std::mutex> lock(op_->mu);
+      for (auto& it : op_->items)
+        if (Lower(it.src) == src) op_->created[src] = dst;  // nested items of a folder are not listed: ignored
+    });
   }
 };
 
@@ -355,20 +359,19 @@ void PrepareOp(ExplorerView::FileOp& op) {
     if (it.copyName) it.newName = CopyName(it.dstDir, PathName(it.src), IsDir(it.src), reserved);
 }
 
-void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
+void RunFileOp(ExplorerView::FileOp& o) {
+  auto* op = &o;
   if (op->prepare) {
     netio::TestDelay(op->items.empty() ? L"" : op->items[0].src);  // (test hook: a slow share)
     PrepareOp(*op);
-    if (op->items.empty()) {  // (said in OpDone)
-      RunOnUI([op] {
-        if (g_wb && g_wb->explorer) g_wb->explorer->OpDone(op);
-        else ReleaseHolds(*op);
-      });
-      return;
-    }
+    if (op->items.empty()) return void(op->started = true);  // (said in OpDone)
   }
+  op->started = true;
   HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   bool coInit = SUCCEEDED(hr);
+  ScopeExit co([&] {
+    if (coInit) CoUninitialize();
+  });
   {
     ComPtr<IFileOperation> fo;
     hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fo));
@@ -382,7 +385,7 @@ void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
       }
       fo->SetOperationFlags(flags);
       fo->SetOwnerWindow(g_mainHwnd);  // progress / conflict dialogs; the UI thread keeps running meanwhile
-      auto* sink = new OpSink(op.get());
+      auto* sink = new OpSink(op);
       DWORD cookie = 0;
       bool advised = SUCCEEDED(fo->Advise(sink, &cookie));
       int queued = 0;
@@ -412,11 +415,6 @@ void RunFileOp(std::shared_ptr<ExplorerView::FileOp> op) {
     }
   }
   op->hr = hr;
-  if (coInit) CoUninitialize();
-  RunOnUI([op] {
-    if (g_wb && g_wb->explorer) g_wb->explorer->OpDone(op);
-    else ReleaseHolds(*op);
-  });
 }
 }  // namespace
 
@@ -508,10 +506,12 @@ void ExplorerView::Load(Node* n) {
   if (Async()) return ListNet(n);
   n->kids.clear();
   n->loaded = true;
+  job::OnThrow none([&] { n->kids.clear(), n->loaded = false; });
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileExW(PathJoin(n->path, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
                               FIND_FIRST_EX_LARGE_FETCH);
   if (h == INVALID_HANDLE_VALUE) return;
+  ScopeExit close([&] { FindClose(h); });
   do {
     if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
     if (!wcscmp(fd.cFileName, L".git")) continue;
@@ -522,7 +522,6 @@ void ExplorerView::Load(Node* n) {
     k->parent = n;
     n->kids.push_back(std::move(k));
   } while (FindNextFileW(h, &fd));
-  FindClose(h);
   std::sort(n->kids.begin(), n->kids.end(), [](const auto& a, const auto& b) {
     if (a->dir != b->dir) return a->dir;
     return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0;
@@ -532,40 +531,47 @@ void ExplorerView::Load(Node* n) {
 // Re-reads a directory, keeping the expansion state of children that still exist.
 void ExplorerView::Reload(Node* n) {
   if (Async()) return ListNet(n);  // (the entries shown stay until the new listing is in)
-  std::unordered_map<wstring, std::unique_ptr<Node>> old;
-  for (auto& k : n->kids) old[k->name] = std::move(k);
+  auto was = std::move(n->kids);
+  job::OnThrow back([&] { n->kids = std::move(was), n->loaded = true; });  // (rows_ points at them)
+  dead_.reserve(dead_.size() + was.size());
+  std::unordered_map<std::wstring_view, size_t> old;
+  for (size_t i = 0; i < was.size(); i++) old[was[i]->name] = i;
   Load(n);
   for (auto& k : n->kids) {
     auto it = old.find(k->name);
-    if (it != old.end() && it->second->dir == k->dir) {
-      k = std::move(it->second);
+    if (it != old.end() && was[it->second] && was[it->second]->dir == k->dir) {
+      k = std::move(was[it->second]);
       k->parent = n;
     }
   }
-  for (auto& [name, k] : old)
+  for (auto& k : was)
     if (k) dead_.push_back(std::move(k));
 }
 
 // n's entries as listed (name, folder), keeping the nodes (expansion, loaded children) of those still there
 void ExplorerView::Merge(Node* n, std::vector<std::pair<wstring, bool>>& entries) {
-  std::unordered_map<wstring, std::unique_ptr<Node>> old;
-  for (auto& k : n->kids) old[k->name] = std::move(k);
-  n->kids.clear();
-  for (auto& [name, dir] : entries) {
+  std::unordered_map<std::wstring_view, size_t> old;
+  for (size_t i = 0; i < n->kids.size(); i++) old[n->kids[i]->name] = i;
+  std::vector<std::unique_ptr<Node>> now(entries.size());  // (null: one that was there)
+  dead_.reserve(dead_.size() + n->kids.size());
+  for (size_t i = 0; i < entries.size(); i++) {
+    auto& [name, dir] = entries[i];
     auto it = old.find(name);
-    if (it != old.end() && it->second && it->second->dir == dir) {
-      n->kids.push_back(std::move(it->second));
-      continue;
-    }
+    if (it != old.end() && n->kids[it->second]->dir == dir) continue;
     auto k = std::make_unique<Node>();
     k->name = name;
     k->path = PathJoin(n->path, name);
     k->dir = dir;
     k->parent = n;
-    n->kids.push_back(std::move(k));
+    now[i] = std::move(k);
   }
-  for (auto& [name, k] : old)
+  // (nothing here can fail: rows_ points at the nodes)
+  for (size_t i = 0; i < entries.size(); i++)
+    if (!now[i]) now[i] = std::move(n->kids[old.find(entries[i].first)->second]);
+  std::erase(now, nullptr);  // (a name listed twice)
+  for (auto& k : n->kids)
     if (k) dead_.push_back(std::move(k));
+  n->kids = std::move(now);
   std::sort(n->kids.begin(), n->kids.end(), [](const auto& a, const auto& b) {
     if (a->dir != b->dir) return a->dir;
     return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0;
@@ -633,7 +639,7 @@ void ExplorerView::ListNet(Node* n) {
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     l->ok = true;
-  }, apply, listings_ > 1 ? 0 : 150);
+  }, apply, kNoMemDone, listings_ > 1 ? 0 : 150);
   if (*late) Invalidate();  // (正在加载… on its row)
 }
 
@@ -650,8 +656,8 @@ void ExplorerView::FlattenInto(Node* n, int depth) {
 void ExplorerView::Flatten() {
   wstring focus = sel_ >= 0 && sel_ < (int)rows_.size() ? rows_[sel_]->path : L"";
   rows_.clear();
-  if (root_) FlattenInto(root_.get(), 0);
   sel_ = -1;
+  if (root_) FlattenInto(root_.get(), 0);
   // keep the focus and the selection by path; hidden (collapsed) or vanished items leave the selection
   std::unordered_set<wstring> keep;
   for (int i = 0; i < (int)rows_.size(); i++) {
@@ -1424,7 +1430,7 @@ void ExplorerView::NewEntry(bool folder) {
       }
       if (*late) g_wb->Notify(L"已创建 " + name);
       if (!folder) g_wb->OpenFile(path);
-    });
+    }, NoMemResult([r] { r->ok = r->exists = false, r->err = kNoMemText; }));
     if (*late) g_wb->Notify(L"正在创建 " + name + L"（网络位置）…");
     return;
   }
@@ -1470,6 +1476,7 @@ bool ExplorerView::RenameFile(const wstring& path, const wstring& name) {
   if (Node* n = Find(path, false)) return RenameTo(n, name);
   // (its folder was never opened in the tree)
   const wstring target = PathJoin(PathParent(path), name);
+  if (net_) return RenameNet(path, target, false);
   if (!MoveFileExW(path.c_str(), target.c_str(), 0)) {
     g_wb->Notify(L"重命名失败: " + LastErrorText(), 2);
     return false;
@@ -1537,7 +1544,9 @@ bool ExplorerView::RenameNet(const wstring& from, const wstring& target, bool wa
       Invalidate();
     }
     if (*late) g_wb->Notify(L"已重命名为 " + PathName(target));
-  });
+  }, NoMemResult([r] {
+    if (!r->ok) r->err = kNoMemText;  // (moved: only its own error text was still to be made)
+  }));
   if (*late) g_wb->Notify(L"正在重命名 " + PathName(from) + L"（网络位置）…");
   return true;
 }
@@ -1722,11 +1731,23 @@ void ExplorerView::StartOp(std::shared_ptr<FileOp> op) {
   }
   for (auto& h : op->holds) netio::RenameBegin(h);
   busy_ = true;
+  job::OnThrow over([&] { busy_ = false, ReleaseHolds(*op); });
   // the shell works on its own thread: large trees show its progress dialog while the editor stays responsive
-  std::thread(RunFileOp, op).detach();
+  StartJob([op] { RunFileOp(*op); },
+           [op] {
+             if (g_wb && g_wb->explorer) g_wb->explorer->OpDone(op);
+             else ReleaseHolds(*op);
+           },
+           NoMemResult([op] { op->hr = E_OUTOFMEMORY; }));  // (OpDone looks at what is on disk, and says it failed)
 }
 
 void ExplorerView::OpDone(std::shared_ptr<FileOp> op) {
+  job::OnThrow over([&] { busy_ = false, ReleaseHolds(*op); });
+  if (!op->started) {  // (nothing was done)
+    busy_ = false;
+    ReleaseHolds(*op);
+    return TellNoMemory(L"文件操作没有进行");
+  }
   if (op->prepare && !Prepared(*op)) {  // (its checks on the worker found nothing to do)
     busy_ = false;
     ReleaseHolds(*op);
@@ -1747,8 +1768,12 @@ void ExplorerView::OpDone(std::shared_ptr<FileOp> op) {
     *c = CheckOp(*op, docs, active);
   };
   auto done = [this, op, c] { OpApply(op, *c); };
-  if (!op->net) return work(), done();
-  RunSoon(work, done, 0);  // (not waited for at all: the shell took its time already, and the saves that waited
+  auto blind = [this, op] {  // (the open files it moved are not followed)
+    OpApply(op, {});
+    TellNoMemory(L"无法检查文件操作的结果");
+  };
+  if (!op->net) return job::Try(work) ? done() : blind();
+  RunSoon(work, done, blind, 0);  // (not waited for at all: the shell took its time already, and the saves that waited
                            // for the move add their own wait once it is applied)
 }
 
@@ -2039,16 +2064,17 @@ void ExplorerView::StartContext(bool tree, std::vector<wstring> targets, wstring
   ctxBusy_ = true;
   ctxStatus_.clear();
   wstring root = root_->path;
-  std::thread([this, tree, targets = std::move(targets), outFile = std::move(outFile), ask, gen, genp, root] {
+  StartJob([this, tree, targets = std::move(targets), outFile = std::move(outFile), ask, gen, genp, root] {
     uint64_t t0 = NowMs();
     bool told = false;
+    std::function<void()> tell = [genp, gen, tree] {
+      if (genp->load() == gen && g_wb) g_wb->Notify(tree ? L"正在读取目录结构…" : L"正在收集文件内容…");
+    };
     auto cancelled = [&] {
       if (genp->load() != gen) return true;
       if (!told && NowMs() - t0 > kCtxProgressMs) {
         told = true;
-        RunOnUI([genp, gen, tree] {
-          if (genp->load() == gen && g_wb) g_wb->Notify(tree ? L"正在读取目录结构…" : L"正在收集文件内容…");
-        });
+        RunOnUI(tell);
       }
       return false;
     };
@@ -2088,7 +2114,12 @@ void ExplorerView::StartContext(bool tree, std::vector<wstring> targets, wstring
     RunOnUI([this, gen, genp, r] {
       if (genp->load() == gen) DeliverContext(gen, r);
     });
-  }).detach();
+  }, [this, gen, genp] {
+    if (genp->load() != gen) return;
+    ctxBusy_ = false;
+    ctxStatus_ = L"内存不足，未复制";
+    TellNoMemory(L"无法复制");
+  });
 }
 
 void ExplorerView::DeliverContext(uint64_t gen, std::shared_ptr<CtxResult> r) {

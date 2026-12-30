@@ -58,6 +58,24 @@
 using namespace Scintilla;
 using namespace Scintilla::Internal;
 
+namespace {
+
+// Glance: puts a counter back when the scope ends, also by an exception (no memory): the document would refuse every
+// later change.
+class Entered {
+	int &count;
+	const int before;
+public:
+	explicit Entered(int &count_) noexcept : count(count_), before(count_) {}
+	Entered(const Entered &) = delete;
+	Entered &operator=(const Entered &) = delete;
+	~Entered() {
+		count = before;
+	}
+};
+
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 // False warnings from g++ 14.1 for UTF-8 accumulation code where UTF8MaxBytes allocated.
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
@@ -314,6 +332,7 @@ void Document::TentativeUndo() {
 		return;
 	CheckReadOnly();
 	if (enteredModification == 0) {
+		const Entered entered(enteredModification);
 		enteredModification++;
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
@@ -1481,6 +1500,7 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 	if (enteredModification != 0) {
 		return false;
 	}
+	const Entered entered(enteredModification);
 	enteredModification++;
 	if (!cb.IsReadOnly()) {
 		if (cb.IsCollectingUndo() && cb.CanRedo()) {
@@ -1528,6 +1548,7 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 	if (enteredModification != 0) {
 		return 0;
 	}
+	const Entered entered(enteredModification);
 	enteredModification++;
 	insertionSet = false;
 	insertion.clear();
@@ -1606,6 +1627,7 @@ Sci::Position Document::Undo() {
 	Sci::Position newPos = -1;
 	CheckReadOnly();
 	if ((enteredModification == 0) && (cb.IsCollectingUndo())) {
+		const Entered entered(enteredModification);
 		enteredModification++;
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
@@ -1678,6 +1700,7 @@ Sci::Position Document::Redo() {
 	Sci::Position newPos = -1;
 	CheckReadOnly();
 	if ((enteredModification == 0) && (cb.IsCollectingUndo())) {
+		const Entered entered(enteredModification);
 		enteredModification++;
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
@@ -2621,6 +2644,7 @@ bool SCI_METHOD Document::SetStyleFor(Sci_Position length, char style) {
 	if (enteredStyling != 0) {
 		return false;
 	}
+	const Entered entered(enteredStyling);
 	enteredStyling++;
 	const ChangedRange cr = cb.SetStyleFor(endStyled, length, style);
 	if (!cr.Empty()) {
@@ -2637,6 +2661,7 @@ bool SCI_METHOD Document::SetStyles(Sci_Position length, const char *styles) {
 	if (enteredStyling != 0) {
 		return false;
 	}
+	const Entered entered(enteredStyling);
 	enteredStyling++;
 	const ChangedRange cr = cb.SetStyles(endStyled, styles, length);
 	endStyled += length;

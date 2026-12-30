@@ -1,0 +1,9 @@
+prefix=/ucrt64
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=/ucrt64/include
+
+Name: zed
+Description: as MSYS2 installs it
+Version: 3
+Cflags: -I${includedir}/zed

@@ -983,6 +983,9 @@ bool Finish(Work& w, const std::atomic<bool>* cancel) {
   std::atomic<size_t> next{0};
   auto encode = [&] {
     HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // (the UI thread has COM already: fails, harmless)
+    ScopeExit end([co] {
+      if (SUCCEEDED(co)) CoUninitialize();
+    });
     {
       ComPtr<IWICImagingFactory> wic = Wic();
       for (size_t i; wic && (i = next++) < w.maths.size() && !stop();) {
@@ -997,13 +1000,12 @@ bool Finish(Work& w, const std::atomic<bool>* cancel) {
         std::vector<uint8_t>().swap(m.px);
       }
     }
-    if (SUCCEEDED(co)) CoUninitialize();
   };
   unsigned threads = w.maths.size() < 64 ? 1 : std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-  std::vector<std::thread> pool;
-  for (unsigned t = 1; t < threads; t++) pool.emplace_back(encode);
+  job::Crew pool;
+  for (unsigned t = 1; t < threads; t++) pool.Add(encode);
   encode();
-  for (auto& t : pool) t.join();
+  pool.Join();
   if (stop()) return false;
   // local images, in document order, as long as the total allows
   std::vector<string> imgSrc(w.images.size());
@@ -1165,7 +1167,7 @@ void Progress(Job& j) {
 void StartFinish(const std::shared_ptr<Job>& j) {
   j->painter.reset();  // (Direct2D objects are let go of on the UI thread)
   Progress(*j);
-  std::thread([j] {
+  StartJob([j] {
     bool done = Finish(j->w, &j->cancel);
     if (done && !j->cancel) Produce(*j);
     RunOnUI([j, done] {
@@ -1175,7 +1177,14 @@ void StartFinish(const std::shared_ptr<Job>& j) {
       wstring msg = Deliver(*j);
       if (g_wb) g_wb->Notify(msg, j->ok ? 0 : 2);
     });
-  }).detach();
+  }, [j] {
+    if (j->cancel || Running() != j) return;
+    Running().reset();
+    if (g_wb && j->wait) g_wb->EndWait(std::exchange(j->wait, 0));
+    if (!j->ok) return TellNoMemory((LastMessage() = j->page ? L"无法导出 HTML" : L"无法复制为富文本").c_str());
+    if (!j->page) Deliver(*j);  // (all there, but for its message)
+    if (g_wb) g_wb->Notify(LastMessage() = j->page ? L"已导出 HTML: " + j->path : j->msg);
+  });
 }
 
 void CALLBACK Tick(HWND, UINT, UINT_PTR id, DWORD) {
@@ -1220,7 +1229,7 @@ wstring Run(const std::shared_ptr<Job>& j, const string& markdown, bool* ok, boo
     StartFinish(j);
     return L"";
   }
-  j->timer = SetTimer(nullptr, 0, USER_TIMER_MINIMUM, Tick);
+  j->timer = SetTimer(nullptr, 0, USER_TIMER_MINIMUM, job::UiTimer<Tick>);
   if (!j->timer) {  // (no timer: drawn here and now)
     DrawSome(j->w, *j->painter, 0);
     StartFinish(j);

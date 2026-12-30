@@ -164,11 +164,15 @@ Found At(Binder& b, const Ref& ref, uint32_t pos) {
 
 string Generated(Binder& b, Sym s) { return "\xE7\x94\xB1 Lombok " + b.MadeBy(s) + " \xE7\x94\x9F\xE6\x88\x90"; }  // 由 Lombok @Getter 生成
 
+// 由 Lombok @Delegate 委托给 engine
+string Delegated(Binder& b, const Member& m) { return "\xE7\x94\xB1 Lombok @Delegate \xE5\xA7\x94\xE6\x89\x98\xE7\xBB\x99 " + string(b.NameOf(b.SourceOf(m.via))); }
+
 Target TargetOf(Binder& b, const Member& m) {
   const Decl& d = b.D(m.sym);
   Target t;
   t.file = b.FileOf(m.sym), t.name = d.nameSpan, t.whole = d.span, t.kind = d.kind, t.flags = d.flags, t.label = b.Label(m);
   if (d.flags & F_Generator) t.label += "  (" + Generated(b, m.sym) + ")";
+  if (m.via && b.SourceOf(m.via)) t.label += "  (" + Delegated(b, m) + ")";
   return t;
 }
 
@@ -254,6 +258,55 @@ bool Writes(const Unit& u, const BodyIndex& x, ExprId e) {
 }
 
 bool Cancelled(const Query& q) { return q.cancel && *q.cancel; }
+
+// What @Delegate ties together: a class has the method of one type (`from`) for that of another one it implements
+// (`to`), and what `types` and `excludes` list goes by the name and parameters of what the field has. Of `m`: the other
+// ends, on the side of `to` with `up`.
+void ByDelegate(Binder& b, const Query& q, const Member& m, bool up, std::vector<Member>& out) {
+  if (b.D(m.sym).flags & (F_Static | F_Private)) return;
+  const string name(b.NameOf(m.sym));
+  const Key key = KeyOf(b, m.sym);
+  std::vector<FileId> files;
+  b.ws.FilesMentioning("Delegate", JavaFrontend(), files);
+  size_t n = 0;
+  auto pair = [&](const Member& from, const Member& to) {
+    if (!from.sym || !to.sym || from.sym == to.sym || !(KeyOf(b, (up ? from : to).sym) == key)) return;
+    const Member& o = up ? to : from;
+    if (std::find(out.begin(), out.end(), o) == out.end()) out.push_back(o);
+  };
+  for (FileId f : files) {
+    if (Cancelled(q) || ++n > 400) return;
+    const Src* s = b.LoadFile(f);
+    if (!s) continue;
+    for (DeclId d = (DeclId)s->u->decls.size(); d-- && s->u->decls[d].flags & F_Generator;) {
+      const Decl note = s->u->decls[d];
+      if (note.kind != DeclKind::Event) continue;
+      const Sym cls{s->id, note.parent};
+      const Ty self = b.Self(cls);
+      for (const Member& has : b.Delegates(self)) {
+        if (b.NameOf(has.sym) != name || has.via.decl != d) continue;
+        const std::vector<Ty> above = b.Closure(self);
+        for (size_t i = 1; i < above.size(); i++)
+          if (above[i]->kind == TyKind::Class) {
+            const Src& x = b.SrcOf(above[i]->sym);
+            x.x->Named(name, [&](DeclId o) {
+              if (const Sym to{x.id, o}; x.u->decls[o].parent == above[i]->sym.decl && x.u->decls[o].kind == DeclKind::Method && b.Overrides(has.sym, has.site, to, above[i])) pair(has, {to, above[i]});
+            });
+          }
+      }
+      const Ty of = b.TypeIn(*s, note.type);
+      std::vector<Member> field, listed;
+      if (note.bases.count) b.Methods(of, name, field);
+      for (uint32_t k = 0; k < note.bases.count && !field.empty(); k++) {
+        listed.clear();
+        b.Methods(b.TypeIn(*s, s->u->lists[note.bases.first + k]), name, listed);
+        for (auto& x : field)
+          for (auto& y : listed)
+            if (x.sym && y.sym && b.Overrides(x.sym, x.site, y.sym, y.site)) pair(x, y);
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------- what is derived from a type
 // Declared types in the stubs of the files that mention it, and what is derived from those; with `bodies` also local and
@@ -399,6 +452,7 @@ class Java final : public Semantics {
       out.doc = b.DocOf(s);
       if (out.doc.empty() && f.viaNew && f.cls) out.doc = b.DocOf(f.cls);
       if (b.D(s).flags & F_Generator) out.doc = Generated(b, s) + (out.doc.empty() ? "" : "\n" + out.doc);
+      if (const Member& m = f.syms[0]; m.via && b.SourceOf(m.via)) out.doc = Delegated(b, m) + (out.doc.empty() ? "" : "\n" + out.doc);
     }
     return !Cancelled(q);
   }
@@ -428,6 +482,7 @@ class Java final : public Semantics {
       if (d.kind != DeclKind::Method || d.flags & (F_Static | F_Private)) continue;
       if (up) {
         Overridden(b, m, false, v);
+        ByDelegate(b, q, m, true, v);
       } else {
         const Sym cls = b.Parent(m.sym);
         std::vector<DeclRef> named;
@@ -449,6 +504,7 @@ class Java final : public Semantics {
           if (own) s->x->Named(b.NameOf(m.sym), one);
           else one(r.decl);
         }
+        ByDelegate(b, q, m, false, v);
         Bodies(b, q, cls, {}, &m, out);
       }
     }
@@ -501,7 +557,7 @@ class Java final : public Semantics {
         const Sym p = b->Parent(s.sym);
         if (d.kind != DeclKind::Field && !(d.kind == DeclKind::Method && d.flags & F_Implicit) && !(d.kind == DeclKind::Param && p && b->D(p).kind == DeclKind::Constructor && b->D(p).flags & F_Implicit)) continue;
         for (DeclId g = (DeclId)x.u->decls.size(); g-- && x.u->decls[g].flags & F_Generator;)
-          if (x.u->decls[g].kind == DeclKind::Method && x.u->decls[g].nameSpan.pos == d.nameSpan.pos) want({s.sym.src, g});
+          if (const DeclKind k = x.u->decls[g].kind; (k == DeclKind::Method || k == DeclKind::Field || k == DeclKind::EnumMember) && x.u->decls[g].nameSpan.pos == d.nameSpan.pos) want({s.sym.src, g});
       }
     for (auto& [f, span] : sources) {
       Occurrence o;
@@ -732,6 +788,8 @@ void Java::Members(const Query& q, std::vector<Target>& out, size_t limit) const
         if (!b.Accessible(m)) return;
         add(m);
       });
+      if ((!type || ref) && k < all.size())
+        for (const Member& m : b.Delegates(c)) add(m);
       if (type && b.D(c->sym).kind == DeclKind::Enum) {
         made("values", b.Show(c) + "[] values()", DeclKind::Method);
         made("valueOf", b.Show(c) + " valueOf(String name)", DeclKind::Method);
@@ -890,6 +948,7 @@ void Java::Members(const Query& q, std::vector<Target>& out, size_t limit) const
           if (i && (x.flags & F_Private || (x.flags & F_Static && x.kind == DeclKind::Method && b.IsInterface(all[i]->sym)))) return;
           if (b.Accessible({s, all[i]})) add({s, all[i]});
         });
+        for (const Member& m : b.Delegates(all[i])) add(m);
         if (b.D(all[i]->sym).kind == DeclKind::Enum) {
           made("values", b.Show(all[i]) + "[] values()", DeclKind::Method);
           made("valueOf", b.Show(all[i]) + " valueOf(String name)", DeclKind::Method);

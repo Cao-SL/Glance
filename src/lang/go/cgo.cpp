@@ -7,6 +7,7 @@
 #pragma optimize("s", on)
 #include "../cpp/binder.h"
 #include "binder.h"
+#include "pkgconfig.h"
 
 namespace lang {
 const Frontend* CppFrontend();
@@ -14,11 +15,18 @@ const Frontend* CppFrontend();
 
 namespace lang::go {
 
+struct Given {  // -DNAME=value
+  string name, value;
+  FileId file = kNone;  // where it is written: a line #cgo; kNone: in a .pc file
+  Span at;
+};
+
 // What one Go file sees.
 struct CSide {
   std::unique_ptr<cpp::Binder> b;
   Src* go = nullptr;
   std::unordered_map<string, Val> seen;
+  std::vector<Given> given;
   int depth = 0;
 };
 void CSideFree::operator()(CSide* c) const { delete c; }
@@ -63,6 +71,7 @@ type ptrdiff_t = C.%D
 type intptr_t = C.%D
 type uintptr_t = C.%S
 type wchar_t = C.%W
+type _GoString_ = string
 type int8_t = int8
 type int16_t = int16
 type int32_t = int32
@@ -123,11 +132,54 @@ std::vector<Span> Preamble(sv t, const Unit& u) {
 
 struct Flags {
   std::vector<wstring> dirs, quote, system;
-  std::vector<std::pair<string, string>> defines;
+  std::vector<string> forced;  // -include, as written
+  std::vector<Given> defines;
 };
 
+std::vector<string> SrcDir(std::vector<string> words, const wstring& dir) {
+  for (string& p : words)
+    for (size_t k; (k = p.find("${SRCDIR}")) != string::npos;) p.replace(k, 9, Narrow(dir));
+  return words;
+}
+
+// `line`: where the words are written, at `pos` in `file`
+void Take(std::vector<string> words, const wstring& dir, Flags& f, FileId file = kNone, sv line = {}, uint32_t pos = 0) {
+  words = SrcDir(std::move(words), dir);
+  for (size_t i = 0; i < words.size(); i++) {
+    const string& w = words[i];
+    auto arg = [&](sv o) { return w.size() > o.size() ? w.substr(o.size()) : i + 1 < words.size() ? words[++i] : string(); };
+    auto path = [&](const string& p) {
+      const wstring q = Widen(p);
+      if (q.empty() || (q.size() > 1 && q[1] == L':')) return q.empty() ? q : FullPath(q);
+      return q[0] == L'/' || q[0] == L'\\' ? NormPath(q) : FullPath(PathJoin(dir, q));
+    };
+    auto put = [&](std::vector<wstring>& to, sv o) {
+      if (wstring p = path(arg(o)); !p.empty()) to.push_back(std::move(p));
+    };
+    if (w.starts_with("-iquote")) put(f.quote, "-iquote");
+    else if (w.starts_with("-isystem")) put(f.system, "-isystem");
+    else if (w.starts_with("-idirafter")) put(f.system, "-idirafter");
+    else if (w == "-include" || w == "-imacros") f.forced.push_back(arg(w));
+    else if (w.starts_with("-I")) put(f.dirs, "-I");
+    else if (w.starts_with("-U")) {
+      const string n = arg("-U");
+      std::erase_if(f.defines, [&](const Given& d) { return d.name == n; });
+    } else if (w.starts_with("-D")) {
+      const string d = arg("-D");
+      const size_t eq = d.find('=');
+      Given g{d.substr(0, eq), eq == string::npos ? "1" : d.substr(eq + 1)};
+      if (g.name.empty()) continue;
+      for (size_t k = 0; g.at.empty() && (k = line.find(g.name, k)) != sv::npos; k++)
+        if ((!k || !Wordy(line[k - 1]) || (k > 1 && line[k - 1] == 'D' && line[k - 2] == '-')) && (k + g.name.size() == line.size() || !Wordy(line[k + g.name.size()])))
+          g.file = file, g.at = {pos + (uint32_t)k, (uint32_t)g.name.size()};
+      std::erase_if(f.defines, [&](const Given& o) { return o.name == g.name; });
+      f.defines.push_back(std::move(g));
+    }
+  }
+}
+
 // The lines #cgo of a comment: read when they are for this system, and taken out of the text.
-void Directives(string& c, const Context& ctx, const wstring& dir, Flags& f) {
+void Directives(string& c, const Context& ctx, const wstring& dir, const wstring& root, FileId file, Flags& f) {
   for (size_t at = 0; at < c.size();) {
     size_t e = c.find('\n', at);
     if (e == string::npos) e = c.size();
@@ -142,41 +194,10 @@ void Directives(string& c, const Context& ctx, const wstring& dir, Flags& f) {
       const size_t w = head.find_last_of(" \t") + 1;
       const string what = head.substr(w), cond = head.substr(0, w);
       const bool fits = cond.find_first_not_of(" \t") == string::npos || ConstraintFits(ctx, "// +build" + cond);
-      if (colon != string::npos && fits && (what == "CFLAGS" || what == "CPPFLAGS")) {
-        std::vector<string> words;
-        string word;
-        char quote = 0;
-        bool any = false;
-        for (size_t i = colon + 1; i <= line.size(); i++) {
-          const char x = i < line.size() ? line[i] : ' ';
-          if (quote) {
-            if (x == quote) quote = 0;
-            else word += x;
-          } else if (x == '"' || x == '\'') {
-            quote = x, any = true;
-          } else if ((unsigned char)x <= ' ') {
-            if (any || !word.empty()) words.push_back(word);
-            word.clear(), any = false;
-          } else {
-            word += x;
-          }
-        }
-        for (size_t i = 0; i < words.size(); i++) {
-          auto arg = [&](sv o) { return words[i].size() > o.size() ? words[i].substr(o.size()) : i + 1 < words.size() ? words[++i] : string(); };
-          auto path = [&](string p) {
-            for (size_t k; (k = p.find("${SRCDIR}")) != string::npos;) p.replace(k, 9, Narrow(dir));
-            const wstring q = Widen(p);
-            return q.empty() ? q : (q.size() > 1 && q[1] == L':') || q[0] == L'/' || q[0] == L'\\' ? NormPath(q) : FullPath(PathJoin(dir, q));
-          };
-          if (words[i].starts_with("-iquote")) f.quote.push_back(path(arg("-iquote")));
-          else if (words[i].starts_with("-isystem")) f.system.push_back(path(arg("-isystem")));
-          else if (words[i].starts_with("-I")) f.dirs.push_back(path(arg("-I")));
-          else if (words[i].starts_with("-D")) {
-            const string d = arg("-D");
-            const size_t eq = d.find('=');
-            f.defines.push_back({d.substr(0, eq), eq == string::npos ? "1" : d.substr(eq + 1)});
-          }
-        }
+      if (colon != string::npos && fits) {
+        const std::vector<string> words = FlagWords(sv(line).substr(colon + 1));
+        if (what == "CFLAGS" || what == "CPPFLAGS") Take(words, dir, f, file, line, (uint32_t)a + 4);
+        else if (what == "pkg-config") Take(PkgConfigFlags(SrcDir(words, dir), root), dir, f);
       }
     }
     at = e + 1;
@@ -218,7 +239,10 @@ std::shared_ptr<cpp::Store::Set> SetFor(const std::shared_ptr<cpp::Store>& store
     key += '|';
     for (auto& d : *v) key += Narrow(d) + ";";
   }
-  for (auto& [n, v] : f.defines) key += n + "=" + v + ";";
+  key += '|';
+  for (auto& n : f.forced) key += n + ";";
+  key += '|';
+  for (auto& d : f.defines) key += d.name + "=" + d.value + ";";
   std::lock_guard l(g_mu);
   for (size_t i = 0; i < g_kept.size(); i++)
     if (g_kept[i].key == key && g_kept[i].base == base && g_kept[i].store.lock() == store) {
@@ -231,7 +255,14 @@ std::shared_ptr<cpp::Store::Set> SetFor(const std::shared_ptr<cpp::Store>& store
   cfg->dirs.insert(cfg->dirs.begin(), f.dirs.begin(), f.dirs.end());
   cfg->quoteDirs.insert(cfg->quoteDirs.begin(), f.quote.begin(), f.quote.end());
   cfg->systemDirs.insert(cfg->systemDirs.begin(), f.system.begin(), f.system.end());
-  cfg->defines.insert(cfg->defines.end(), f.defines.begin(), f.defines.end());
+  for (auto& d : f.defines) cfg->defines.push_back({d.name, d.value});
+  // -include: from the folder of the package (where the compiler runs), then as "name" would be
+  for (auto& n : f.forced) {
+    const wstring w = Widen(n);
+    wstring p = w.size() > 1 && w[1] == L':' ? FullPath(w) : FullPath(PathJoin(dir, w));
+    if (!IsFile(p)) p = cpp::FindInclude(*cfg, PathJoin(dir, L"cgo.c"), n, false);
+    if (!p.empty()) cfg->forced.push_back(std::move(p));
+  }
   auto set = std::make_shared<cpp::Store::Set>(cfg);
   // The headers of this machine are those of Visual C++, the compiler of cgo is another one: both can be.
   auto& defs = set->defs;
@@ -248,7 +279,7 @@ std::shared_ptr<cpp::Store::Set> SetFor(const std::shared_ptr<cpp::Store>& store
     if (ctx.os == "openbsd") is("__OpenBSD__");
     if (ctx.os == "netbsd") is("__NetBSD__");
   }
-  for (auto& [n, v] : f.defines) defs.never.erase(n);
+  for (auto& d : f.defines) defs.never.erase(d.name);
   g_kept.insert(g_kept.begin(), Kept{store, base, std::move(key), set});
   if (g_kept.size() > 3) g_kept.pop_back();
   return set;
@@ -324,12 +355,24 @@ class Convert {
     f_ = d.f, info_ = &b_.I(d), text_ = b_.Text(d.f);
     made_->c->doc = Cut(x.doc.pos, x.doc.end());
     const DeclId a = New(DeclKind::Variable, x, name, F_Const | F_Readonly);
-    string body = b_.Slice(d.f, x.body.pos, x.body.end());
+    Constant(a, b_.Slice(d.f, x.body.pos, x.body.end()), x.nameSpan.end() < text_.size() && text_[x.nameSpan.end()] == '(');
+    return made_;
+  }
+  std::shared_ptr<Made> Macro(const Given& g) {
+    Decl x;
+    x.nameSpan = x.span = g.at;
+    f_ = b_.home, text_ = b_.Text(f_);
+    Constant(New(DeclKind::Variable, x, g.name, F_Const | F_Readonly), g.value, false);
+    return made_;
+  }
+
+ private:
+  void Constant(DeclId a, const string& body, bool function) {
     made_->c->text = body;
     sv t = body;
     while (t.size() > 1 && t[0] == '(' && t.back() == ')' && t.find_first_of("()", 1) == t.size() - 1) t = t.substr(1, t.size() - 2);
     int64_t v;
-    if (x.nameSpan.end() < text_.size() && text_[x.nameSpan.end()] == '(') {
+    if (function) {
     } else if (t.size() > 1 && t[0] == '"' && t.back() == '"') {
       u_.decls[a].type = Simple("untyped string");
     } else if (Number(t, v)) {
@@ -338,10 +381,7 @@ class Convert {
     } else if (!t.empty() && (isdigit((unsigned char)t[0]) || t[0] == '.' || t[0] == '-') && t.find_first_not_of("0123456789.eE+-fFlL") == sv::npos) {
       u_.decls[a].type = Simple("untyped float");
     }
-    return made_;
   }
-
- private:
   Atom A(sv s) {
     if (s.empty()) return 0;
     u_.atoms.emplace_back(s);
@@ -755,7 +795,7 @@ CSide* Binder::CSideOf(Src* s) {
   auto text = std::make_shared<string>(CText(*s->parsed.text, Preamble(*s->parsed.text, *s->stub.u)));
   // The flags of all files of the package count.
   Flags flags;
-  Directives(*text, ctx_, s->dir, flags);
+  Directives(*text, ctx_, s->dir, ws_.Root(), s->id, flags);
   if (Pkg& p = *PkgOf(s); p.table)
     for (uint32_t i = 0; i < p.table->files.size() && i < 500 && !Stop(); i++) {
       if (!p.table->files[i].fits) continue;
@@ -763,10 +803,11 @@ CSide* Binder::CSideOf(Src* s) {
       if (!o || o == s || std::none_of(o->stub.u->imports.begin(), o->stub.u->imports.end(), [&](auto& im) { return o->stub.u->Str(im.module) == "C"; })) continue;
       if (const auto t = b.store->TextFor(ws_, b.store->PathId(o->path))) {
         string more = CText(*t, Preamble(*t, *o->stub.u));
-        Directives(more, ctx_, o->dir, flags);
+        Directives(more, ctx_, o->dir, ws_.Root(), o->id, flags);
       }
     }
   b.set = SetFor(b.store, ws_.Root(), s->dir, ctx_, flags);
+  c->given = std::move(flags.defines);
   auto u = std::make_shared<Unit>();
   ParseOptions o;
   o.path = L"cgo.c", o.cancel = cancel_;
@@ -876,7 +917,24 @@ Val Binder::CName(const View* v, sv name) {
     }
   }
   if (b.stopped) return {};
-  if (found.empty()) return c->seen[string(name)] = builtin();
+  auto own = [&](Src* s, Made& made) {
+    s->noFull = true, s->c = std::move(made.c), s->c->side = c;
+    if (!cPkg_) cPkg_ = &pkg_.emplace_back(), cPkg_->table = std::make_shared<Table>();
+    s->pkg = cPkg_;
+  };
+  if (found.empty()) {
+    for (const Given& g : c->given)
+      if (g.name == name) {
+        Src*& s = cSrc_["-D" + std::to_string(g.file) + ":" + std::to_string(g.at.pos) + ":" + g.name + "=" + g.value];
+        if (!s) {
+          auto made = Convert(*c).Macro(g);
+          s = New(g.file, g.file == kNone ? wstring(L"cgo") : ws_.PathOf(g.file), made->u);
+          own(s, *made);
+        }
+        return c->seen[string(name)] = ValOf({&s->stub, 1});
+      }
+    return c->seen[string(name)] = builtin();
+  }
 
   std::vector<Sym> syms;
   Val alias;
@@ -893,9 +951,7 @@ Val Binder::CName(const View* v, sv name) {
       if (known != cBuiltinAt_.end() && known->second.D().kind == DeclKind::TypeAlias) v2.fixed = ShowWritten(known->second.v, known->second.D().type, cBuiltin_);
       auto made = macro ? v2.Macro(d, name) : v2.Run(d, name);
       s = New(file, b.files[d.f].name, made->u);
-      s->noFull = true, s->c = std::move(made->c), s->c->side = c;
-      if (!cPkg_) cPkg_ = &pkg_.emplace_back(), cPkg_->table = std::make_shared<Table>();
-      s->pkg = cPkg_;
+      own(s, *made);
     }
     syms.push_back({&s->stub, 1});
     if (macro && found.size() == 1 && !syms[0].D().type) {  // #define X Y, #define X struct Y
@@ -964,6 +1020,8 @@ void Binder::CMembers(const View* v, const std::function<bool(Sym)>& put) {
         if (!add(n)) return;
       }
     }
+    for (auto& g : c->given)
+      if (!add(g.name)) return;
   }
   for (DeclId d = 1; d < cBuiltin_->stub.u->decls.size(); d++)
     if (cBuiltin_->stub.u->decls[d].parent == 0 && !add(string(cBuiltin_->stub.u->Str(cBuiltin_->stub.u->decls[d].name)))) return;
@@ -973,6 +1031,7 @@ void DropCgo() {
   std::vector<Kept> old;
   std::lock_guard l(g_mu);
   old.swap(g_kept);
+  DropPkgConfig();
 }
 
 }  // namespace lang::go

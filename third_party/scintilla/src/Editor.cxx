@@ -5555,16 +5555,27 @@ void Editor::SetAnnotationHeights(Sci::Line start, Sci::Line end) {
 
 void Editor::SetDocPointer(Document *document) {
 	//Platform::DebugPrintf("** %x setdoc to %x\n", pdoc, document);
-	pdoc->RemoveWatcher(this, nullptr);
-	pdoc->Release();
-	if (!document) {
-		pdoc = new Document(DocumentOption::Default);
-	} else {
-		pdoc = document;
+	// Glance: what needs memory comes first: without it the editor keeps the document it has.
+	Document *next = document ? document : new Document(DocumentOption::Default);
+	next->AddRef();
+	std::unique_ptr<IContractionState> nextContraction;
+	try {
+		nextContraction = ContractionStateCreate(next->IsLarge());
+		nextContraction->InsertLines(0, next->LinesTotal() - 1);
+		if (next != pdoc) {
+			next->AddWatcher(this, nullptr);
+		}
+	} catch (...) {
+		next->Release();
+		throw;
 	}
-	pdoc->AddRef();
+	if (next != pdoc) {
+		pdoc->RemoveWatcher(this, nullptr);
+	}
+	pdoc->Release();
+	pdoc = next;
 	modelState.reset();
-	pcs = ContractionStateCreate(pdoc->IsLarge());
+	pcs = std::move(nextContraction);
 
 	// Ensure all positions within document
 	sel.Clear();
@@ -5575,14 +5586,8 @@ void Editor::SetDocPointer(Document *document) {
 
 	vs.ReleaseAllExtendedStyles();
 
-	SetRepresentations();
-
 	scrollToAfterWrap.reset();
 
-	// Reset the contraction state to fully shown.
-	pcs->Clear();
-	pcs->InsertLines(0, pdoc->LinesTotal() - 1);
-	SetAnnotationHeights(0, pdoc->LinesTotal());
 	view.llc.Deallocate();
 	NeedWrapping();
 
@@ -5591,7 +5596,8 @@ void Editor::SetDocPointer(Document *document) {
 
 	view.ClearAllTabstops();
 
-	pdoc->AddWatcher(this, nullptr);
+	SetRepresentations();
+	SetAnnotationHeights(0, pdoc->LinesTotal());
 	SetScrollBars();
 	Redraw();
 }

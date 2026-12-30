@@ -74,6 +74,7 @@ struct Crate {
 class Project {
  public:
   explicit Project(const wstring& root) : root_(root) {}
+  uint64_t Id() const { return id_; }  // another one for each: crates are numbered anew
 
   // The package whose folder a file is in; null: none.
   std::shared_ptr<const Package> PackageOf(const wstring& file);
@@ -108,6 +109,7 @@ class Project {
   const wstring root_;
   std::recursive_mutex mu_;
   uint64_t born_ = NowMs();
+  const uint64_t id_ = [] { static std::atomic<uint64_t> n{0}; return ++n; }();
   std::unordered_map<wstring, std::pair<bool, uint64_t>> exists_;
   std::unordered_map<wstring, std::shared_ptr<const Toml>> tomls_;
   std::unordered_map<wstring, std::shared_ptr<const Package>> packages_, byDir_;
@@ -116,6 +118,7 @@ class Project {
   std::unordered_map<wstring, uint32_t> byRoot_;
   std::unordered_map<string, uint32_t> externs_;  // "crate id|name"
   std::unordered_map<uint32_t, std::unordered_map<string, Tri>> features_;
+  std::unordered_map<wstring, std::vector<uint32_t>> cratesOf_;
   bool listed_ = false;
   std::unordered_map<string, std::vector<std::pair<string, wstring>>> registry_;  // name -> version, folder
   bool sysKnown_ = false;

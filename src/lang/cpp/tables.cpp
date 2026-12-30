@@ -782,19 +782,17 @@ void Store::Warm(const Workspace& ws, Set& set, std::vector<uint32_t> todo, cons
       l.lock();
       busy--;
       if (t && (!cancel || !*cancel))
-        for (uint32_t i : t->includes)
-          if (seen.insert(i).second) todo.push_back(i);
+        job::Try([&] {
+          for (uint32_t i : t->includes)
+            if (seen.insert(i).second) todo.push_back(i);
+        });
       cv.notify_all();
     }
   };
-  std::vector<std::thread> more;
+  job::Crew more;
   const unsigned n = std::min(3u, std::max(1u, std::thread::hardware_concurrency() / 2));
-  try {
-    for (unsigned i = 0; i < n; i++) more.emplace_back(work);
-  } catch (const std::system_error&) {
-  }
+  for (unsigned i = 0; i < n; i++) more.Add(work);
   work();
-  for (auto& t : more) t.join();
 }
 
 std::shared_ptr<const Info> Store::InfoOf(const Workspace& ws, uint32_t id, const std::atomic<bool>* cancel) {

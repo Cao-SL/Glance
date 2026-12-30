@@ -26,6 +26,7 @@ struct TermShared {
   std::mutex mu;
   string pending;
   bool posted = false;
+  bool lost = false;  // no memory for some of the output
 };
 
 struct TermSession {
@@ -34,7 +35,7 @@ struct TermSession {
   HPCON pc = nullptr;
   HANDLE inW = nullptr, outR = nullptr;
   PROCESS_INFORMATION pi{};
-  std::thread reader, waiter;
+  job::Thread reader, waiter;
   std::shared_ptr<TermShared> shared = std::make_shared<TermShared>();
   VTerm* vt = nullptr;
   VTermScreen* screen = nullptr;
@@ -267,40 +268,48 @@ bool TermSession::Start(int r, int c) {
       CloseHandle(job);
       job = nullptr;
     }
-    ResumeThread(pi.hThread);
     quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   }
 
   std::weak_ptr<TermShared> weak = shared;
   HANDLE out = outR;
   TermSession* self = this;
-  reader = std::thread([weak, out, self] {
-    std::vector<char> buf(64 * 1024);
+  // (it reads to the end whatever happens: the program would hang on a full pipe, and so would closing it)
+  auto buf = std::make_shared<std::vector<char>>(64 * 1024);
+  std::function<void()> tell = [weak, self] {
+    if (auto sh = weak.lock()) self->panel->OnSessionOutput(self);
+  };
+  reader = job::Thread([weak, out, tell, buf] {
     for (;;) {
       DWORD n = 0;
-      if (!ReadFile(out, buf.data(), (DWORD)buf.size(), &n, nullptr) || n == 0) break;
+      if (!ReadFile(out, buf->data(), (DWORD)buf->size(), &n, nullptr) || n == 0) break;
       auto sh = weak.lock();
       if (!sh) break;
       bool post = false;
       {
         std::lock_guard lk(sh->mu);
-        sh->pending.append(buf.data(), n);
+        if (!job::Try([&] { sh->pending.append(buf->data(), n); })) sh->lost = true;
         if (!sh->posted) sh->posted = post = true;
       }
-      if (post) RunOnUI([weak, self] {
-        if (auto sh2 = weak.lock()) self->panel->OnSessionOutput(self);
-      });
+      if (post && !job::Try([&] { RunOnUI(tell); })) {
+        std::lock_guard lk(sh->mu);
+        sh->posted = false;
+      }
     }
   });
   HANDLE proc = pi.hProcess, quitEv = quit;
-  waiter = std::thread([weak, proc, self, quitEv] {
+  std::function<void()> ended = [weak, self] {
+    if (auto sh = weak.lock()) self->panel->OnSessionExit(self);
+  };
+  waiter = job::Thread([proc, quitEv, ended] {
     WaitForSingleObject(proc, INFINITE);
     // a task's last output may still be on its way through the pseudo console: give it a moment before the result
     if (quitEv) WaitForSingleObject(quitEv, 150);
-    RunOnUI([weak, self] {
-      if (auto sh = weak.lock()) self->panel->OnSessionExit(self);
-    });
+    job::Critical may;
+    RunOnUI(ended);
   });
+  if (!reader.joinable() || !waiter.joinable()) return false;  // (what was started ends with the session)
+  if (task) ResumeThread(pi.hThread);
   return true;
 }
 
@@ -641,11 +650,14 @@ bool TerminalPanel::FindVisible(int id, const wstring& needle, float& x, float& 
 
 void TerminalPanel::OnSessionOutput(TermSession* s) {
   string data;
+  bool lost;
   {
     std::lock_guard lk(s->shared->mu);
     data.swap(s->shared->pending);
+    lost = std::exchange(s->shared->lost, false);
     s->shared->posted = false;
   }
+  if (lost) data += "\r\n\x1b[90m[内存不足，部分输出没有显示]\x1b[0m\r\n";
   if (data.empty()) return;
   if (s->tap) s->tap(data);
   vterm_input_write(s->vt, data.data(), data.size());

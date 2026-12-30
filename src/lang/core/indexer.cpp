@@ -392,6 +392,7 @@ class Run {
   void Parse(const std::vector<Todo>& todo) {
     std::atomic<size_t> next{0};
     auto work = [&] {
+      job::OnThrow stop([&] { next = todo.size(); });  // (no memory: the others stop too)
       string raw, text;
       Unit u;
       for (size_t i; !se_->cancel && !capped_ && (i = next++) < todo.size();) {
@@ -402,13 +403,13 @@ class Run {
     // Mostly waiting for the disk (and the virus scanner): a second thread nearly halves the time. More would be the user's.
     unsigned n = g_threads ? g_threads : std::clamp(std::thread::hardware_concurrency() / 3, 1u, 3u);
     n = (unsigned)std::min<size_t>(n, todo.size() / 16 + 1);
-    std::vector<std::thread> more;
+    job::Crew more;
     for (unsigned k = 1; k < n; k++)
-      more.emplace_back([&] {
+      more.Add([&] {
         work();
       });
     work();
-    for (auto& t : more) t.join();
+    more.Join();
     if (!se_->cancel) Flush();
   }
 
@@ -521,6 +522,7 @@ class Run {
 };
 
 void OnDamage();
+constexpr int kTries = 3;  // a run that got no memory
 
 void Worker(std::shared_ptr<Session> se) {
   g_onDamage = OnDamage;
@@ -539,7 +541,7 @@ void Worker(std::shared_ptr<Session> se) {
     std::lock_guard l(g_statMu);
     if (!se->cancel) g_stats.openMs = Ms() - t;
   }
-  for (;;) {
+  for (int failed = 0;;) {
     std::shared_ptr<const fileindex::List> list;
     std::unordered_set<wstring> noted;
     bool full, first;
@@ -573,17 +575,32 @@ void Worker(std::shared_ptr<Session> se) {
       g_stats.waitMs = Ms() - t;
     }
     SetPace(Pace::Low);
-    bool changed = false;
+    bool changed = false, again = false;
     try {
       Run run(se);
       run.Go(std::move(list), noted, full);
       changed = run.changed;
-    } catch (const std::exception&) {  // (out of memory: what was committed stays)
+      failed = 0;
+    } catch (const std::bad_alloc&) {  // (what was committed stays)
+      se->store->Unlock();
+      changed = true;
+      again = ++failed <= kTries;
+    } catch (const std::exception&) {
       se->store->Unlock();
     }
     SetPace(Pace::Normal);
     TrimNow();
     _heapmin();
+    if (again) {  // a part of the files: still being made until it was tried again (kTries times)
+      Doing(L"no memory: again soon");
+      for (int i = 0; i < failed * 30 && !se->cancel; i++) Sleep(100);
+      auto files = fileindex::Get();
+      std::lock_guard l(g_mu);
+      if (se->cancel) return;
+      if (!g_dirty) g_list = std::move(files);
+      g_dirty = g_full = true;
+      continue;
+    }
     {
       std::lock_guard l(g_mu);
       if (se->cancel) return;
@@ -605,7 +622,17 @@ void OnDamage() {
   Rebuild(root);
 }
 
-void Start(const std::shared_ptr<Session>& se) { std::thread(Worker, se).detach(); }
+void Start(const std::shared_ptr<Session>& se) {
+  StartJob([se] { Worker(se); }, [se] {  // (not even a run could be made: the next change of a file starts one)
+    {
+      std::lock_guard l(g_mu);
+      if (se->cancel) return;
+      g_worker = g_building = g_first = g_dirty = false;
+      g_full = true;
+    }
+    if (onReady) onReady();
+  });
+}
 }  // namespace
 
 void Open(const wstring& root) {
@@ -1002,7 +1029,10 @@ wstring Remote(const wstring& arg) {
       std::lock_guard l(g_testMu);
       g_verify = L"running";
     }
-    std::thread(Verify, fileindex::Get(), root).detach();
+    StartJob([list = fileindex::Get(), root] { Verify(list, root); }, [] {
+      std::lock_guard l(g_testMu);
+      g_verify = L"no memory";
+    });
     return L"started";
   }
   if (op == L"verifyresult") {

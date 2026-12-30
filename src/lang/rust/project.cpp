@@ -495,6 +495,7 @@ uint32_t Project::CrateAt(const wstring& file) {
 
 std::vector<uint32_t> Project::CratesOf(const wstring& file) {
   std::lock_guard l(mu_);
+  if (auto it = cratesOf_.find(file); it != cratesOf_.end()) return it->second;
   std::vector<uint32_t> v;
   auto pkg = PackageOf(file);
   if (!pkg) return v;
@@ -504,6 +505,8 @@ std::vector<uint32_t> Project::CratesOf(const wstring& file) {
     auto in = [&](uint32_t c) { return PathUnder(file, PathParent(crates_[c]->root)) ? PathParent(crates_[c]->root).size() : 0; };
     return in(a) > in(b);
   });
+  if (cratesOf_.size() > 4000) cratesOf_.clear();
+  cratesOf_[file] = v;
   return v;
 }
 

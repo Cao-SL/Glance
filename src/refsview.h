@@ -86,6 +86,7 @@ class RefsView : public Pane {
   struct Tree {
     State state = State::None;
     bool gone = false;  // the place asked about is not there any more
+    bool noMemory = false;
     std::vector<std::unique_ptr<Node>> roots;
   };
   struct Symbol {
@@ -93,6 +94,7 @@ class RefsView : public Pane {
     Loc origin;           // where to ask again
     bool around = false;  // asked at a place rather than a name: the function / type around it will do
     State refs = State::None;
+    bool noMemory = false;  // the last answer: there was none
     std::vector<File> files;
     bool more = false;
     // Asked in a comparison: the references in the compared files are places in its texts, not in the files on disk.

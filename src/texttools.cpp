@@ -566,7 +566,7 @@ struct Job {
   size_t total = 0;
   std::atomic<size_t> progress{0};
   std::atomic<bool> cancel{false};
-  bool userCancel = false, changed = false;
+  bool userCancel = false, changed = false, noMemory = false;
   uint64_t started = 0;
 };
 std::shared_ptr<Job> g_job;
@@ -600,7 +600,7 @@ void Work(Job& j) {
       json::Process(pc.text, o, pc.res);
     } catch (const std::bad_alloc&) {
       pc.res = {};
-      pc.res.tooBig = true;
+      j.noMemory = true;
     }
     if (!pc.res.ok) break;
   }
@@ -674,6 +674,7 @@ void Finish(const std::shared_ptr<Job>& j) {
   if (j->userCancel) return Say(L"cancelled", wstring(L"已取消 JSON ") + Verb(j->mode) + L"。");
   if (j->changed || d->version != j->version || (j->mode != Mode::Validate && d->readOnly))
     return Say(L"discarded", wstring(L"JSON ") + Verb(j->mode) + L"期间文档有改动，未做更改。请再试一次。", 1);
+  if (j->noMemory) return Say(L"no-memory", L"内存不足，JSON 没有" + wstring(Verb(j->mode)) + (j->mode == Mode::Validate ? L"。" : L"，未做更改。"), 2);
   for (size_t i = 0; i < j->pieces.size(); i++) {
     const json::Result& r = j->pieces[i].res;
     if (r.ok) continue;
@@ -822,11 +823,11 @@ void RunJson(Mode mode) {
   g_job = j;
   g_last = L"running";
   g_msg.clear();
-  SetTimer(g_mainHwnd, kTickTimer, 150, Tick);
-  std::thread([j] {
-    Work(*j);
-    RunOnUI([j] { Finish(j); });
-  }).detach();
+  SetTimer(g_mainHwnd, kTickTimer, 150, job::UiTimer<Tick>);
+  StartJob([j] { Work(*j); }, [j] { Finish(j); }, [j] {
+    j->noMemory = true;
+    Finish(j);
+  });
 }
 
 // ================================================================ line tools

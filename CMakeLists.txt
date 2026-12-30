@@ -76,6 +76,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   # PDB is written next to the exe (not shipped); crash.log stacks are symbolized from it when present.
   target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
+# The lambda processor of /std:c++20 takes the copy of a captured reference ([=] or [name] with const wstring& name) for
+# noexcept: without memory for it the program ends there, whatever catches (MSVC 14.44). The earlier one is right. Not for
+# the languages (src/lang/*/): they capture by reference, and it does not take all of their code. (Appended: /O1 stays.)
+# When it says C2440 "initializer list": a [copy] lambda in a [&] lambda in a [copy] lambda: write out what the middle one captures.
+file(GLOB COPY_SRC ${CMAKE_SOURCE_DIR}/src/*.cpp ${CMAKE_SOURCE_DIR}/src/lang/*.cpp)
+set_property(SOURCE ${COPY_SRC} APPEND PROPERTY COMPILE_OPTIONS /Zc:lambda-)
 
 # ---- Installer (installer/setup.cpp): the stub, then Glance-Setup.exe = stub + compressed glance.exe ----
 add_executable(glance-setup-stub WIN32 ${CMAKE_SOURCE_DIR}/installer/setup.cpp ${CMAKE_SOURCE_DIR}/installer/setup.rc)

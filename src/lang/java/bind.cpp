@@ -420,7 +420,7 @@ Ty Binder::Target(ExprId e) {
   if (!p) {
     if (const DeclId d = body_->initOf[e]; d != kNone) {
       const Decl& x = u.decls[d];
-      return x.type && x.kind != DeclKind::EnumMember ? TypeIn(*cur_, x.type) : nullptr;
+      return x.type && x.kind != DeclKind::EnumMember && !(x.kind == DeclKind::Local && IsVal(*cur_, x.type)) ? TypeIn(*cur_, x.type) : nullptr;
     }
     if (const DeclId d = body_->returnOf[e]; d != kNone) {
       const Decl& f = u.decls[d];

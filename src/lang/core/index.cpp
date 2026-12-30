@@ -718,11 +718,11 @@ void TrimSoon() {
   static std::atomic<bool> waiting{false};
   last = NowMs();
   if (waiting.exchange(true)) return;
-  std::thread([] {
+  StartJob([] {
     do Sleep(2000);
     while (NowMs() - last < 8000);
     waiting = false;
     TrimNow();
-  }).detach();
+  }, [] { waiting = false; });
 }
 }  // namespace lang::core

@@ -102,7 +102,7 @@ LRESULT CALLBACK AskHook(int code, WPARAM wp, LPARAM lp) {
 // 覆盖 / 取消 for d: the file changed on disk since it was read. True: overwrite.
 bool AskOverwrite(Doc* d) {
   d->diskAsking = true;
-  g_askHook = SetWindowsHookExW(WH_CBT, AskHook, nullptr, GetCurrentThreadId());
+  g_askHook = SetWindowsHookExW(WH_CBT, job::UiHook<AskHook>, nullptr, GetCurrentThreadId());
   int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改。\n\n覆盖: 把你修改的 " +
                         FormatCount(d->hexEdits ? d->hexEdits->bytes.size() : 0) + L" 个字节写入磁盘上的文件（其余字节保持磁盘上现在的内容）\n"
                         L"取消: 这次不保存，修改仍保留",
@@ -145,8 +145,10 @@ struct NetHexSave {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return outcome = Failed, err = L"无法写入文件: " + LastErrorText(), void();
+    ScopeExit close([h] { CloseHandle(h); });
     bool ok = true;
     string run;
+    run.reserve(std::min<size_t>(bytes.size(), 1u << 20) + 1);  // (nothing may fail between two writes)
     uint64_t runAt = 0;
     auto flush = [&] {
       if (run.empty() || !ok) return;
@@ -163,7 +165,6 @@ struct NetHexSave {
       run += (char)v;
     }
     flush();
-    CloseHandle(h);
     if (!ok) return void(outcome = Failed);
     after = FileTime(path);
     afterSize = FileSize(path);
@@ -261,7 +262,7 @@ bool NetSave(Doc* d) {
   s->waited = netio::WaitMs(true);
   if (!RunSoon([s] { s->Run(); }, [s] {
         if (s->late) NetSaveDone(s);
-      }, s->waited))
+      }, NoMemResult([s] { s->outcome = NetHexSave::Failed, s->err = L"保存失败: 内存不足"; }), s->waited))
     return NetSaveDone(s);
   s->late = true;
   s->token = netio::SaveBegin(keep, s->path, s->waited);
@@ -327,7 +328,7 @@ void OpenAsHex(const wstring& raw) {
       InitDocAs(d.get(), false, r->size, r->mtime);
       g_wb->Docs().push_back(d);
       g->ShowDoc(d, true);
-    }, netio::WaitMs(false));
+    }, NoMemResult([r] { r->attr = INVALID_FILE_ATTRIBUTES, r->err = kNoMemText; }), netio::WaitMs(false));
     if (late) g_wb->Notify(L"正在打开 " + PathName(path) + L"（网络位置）…");
     return;
   }
@@ -396,9 +397,11 @@ bool Save(Doc* d) {
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return g_wb->Notify(L"无法写入文件: " + LastErrorText(), 2), false;
   // in place, a write per run of adjacent changed bytes: the rest of the file is never read or copied
+  ScopeExit close([h] { CloseHandle(h); });
   bool ok = true;
   wstring err;
   string run;
+  run.reserve(std::min<size_t>(e.bytes.size(), 1u << 20) + 1);  // (nothing may fail between two writes)
   uint64_t runAt = 0;
   auto flush = [&] {
     if (run.empty() || !ok) return;
@@ -415,7 +418,6 @@ bool Save(Doc* d) {
     run += (char)b.now;
   }
   flush();
-  CloseHandle(h);
   if (!ok) return g_wb->Notify(L"保存失败: " + err, 2), false;  // (the changes stay: writing them again is harmless)
   size_t n = e.bytes.size();
   e.bytes.clear();
@@ -647,6 +649,7 @@ void HexView::LoadNet(const std::vector<uint64_t>& missing) {
     netio::TestDelay(r->path);
     HANDLE h = OpenShared(r->path);
     if (h == INVALID_HANDLE_VALUE) return void(r->err = LastErrorText());
+    ScopeExit close([h] { CloseHandle(h); });
     r->opened = true;
     r->attr = GetFileAttributesW(r->path.c_str());
     for (auto& blk : r->blocks) {
@@ -660,7 +663,6 @@ void HexView::LoadNet(const std::vector<uint64_t>& missing) {
         blk.data.clear();
       }
     }
-    CloseHandle(h);
   }, [this, r, alive, gen, late] {
     if (!alive.lock() || gen != gen_) return;  // (the view went away, or shows another file / version now)
     reading_ = readLate_ = false;
@@ -683,7 +685,7 @@ void HexView::LoadNet(const std::vector<uint64_t>& missing) {
       }
     }
     if (*late) Changed();  // (repaint: the rows, and the status bar's byte value; in time: the caller goes on with them)
-  }, netSlow_ ? 0 : netio::WaitMs(false));
+  }, NoMemResult([r] { r->opened = false, r->err = kNoMemText; }), netSlow_ ? 0 : netio::WaitMs(false));
   if (*late) {
     readLate_ = true;
     netSlow_ = true;
@@ -914,6 +916,7 @@ void HexView::CopyNet(uint64_t lo, uint64_t n, bool asText) {
     netio::TestDelay(r->path);
     HANDLE h = OpenShared(r->path);
     if (h == INVALID_HANDLE_VALUE) return void(r->err = LastErrorText());
+    ScopeExit close([h] { CloseHandle(h); });
     r->bytes.resize(r->n);
     size_t done = 0;
     r->ok = true;
@@ -927,7 +930,6 @@ void HexView::CopyNet(uint64_t lo, uint64_t n, bool asText) {
       if (!got) break;
       done += got;
     }
-    CloseHandle(h);
     r->bytes.resize(done);
   }, [this, r, alive, wd, typed = std::move(typed), asText, more, late] {
     if (!alive.lock() || !wd.lock() || doc_ != wd.lock()) return;  // (the view went away or shows another file)
@@ -937,7 +939,7 @@ void HexView::CopyNet(uint64_t lo, uint64_t n, bool asText) {
     SetClipboardText(hwnd, asText ? AsciiText(r->bytes) : HexText(r->bytes));
     if (more) g_wb->Notify(L"选区超过 4 MB，只复制了前 4 MB。", 1);
     else if (*late) g_wb->Notify(L"已复制 " + FormatCount(r->bytes.size()) + L" 个字节。");  // (replaces 正在读取…)
-  }, netio::WaitMs(false));
+  }, NoMemResult([r] { r->ok = false, r->err = kNoMemText; }), netio::WaitMs(false));
   if (*late) g_wb->Notify(L"正在读取选定的字节（网络位置）…");
 }
 

@@ -27,18 +27,19 @@ void Add(Items& v, const Item& i) {
 class Asker {
  public:
   Asker(const Workspace& ws, FileId f, const std::atomic<bool>* cancel) : c(ws, f, cancel), ok(ws.FrontendOf(f) == RustFrontend() && c.Ready()) {}
-  Asker(const Workspace& ws, const Check::Call& call, const std::atomic<bool>* cancel) : c(ws, call.f, call.at, cancel), ok(c.Ready()) {}
+  Asker(const Workspace& ws, const Check::Call& call, const std::atomic<bool>* cancel) : c(ws, call, cancel), ok(c.Ready()) {}
   Check c;
   const bool ok;
   std::vector<TypeId> holder;  // of a Named type: the type it is an argument of
 
   // On the name of a lifetime
   Item Lifetime(sv name, uint32_t pos) {
-    const Info& in = c.B();
-    for (DeclId d = c.ScopeAt(in, pos); d != kNone; d = in.u->decls[d].parent) {
-      const auto [b, e] = in.Kids(d);
+    const DeclId at = c.ScopeAt(c.B(), pos);
+    for (Item i = at == kNone ? Item() : Item{Item::Decl, c.body(), at}; i; i = c.Up(i)) {
+      const Info& in = *c.File(i.f);
+      const auto [b, e] = in.Kids(i.d);
       for (auto k = b; k != e; ++k)
-        if (const Decl& x = in.u->decls[*k]; x.kind == DeclKind::TypeParam && x.flags & F_Lifetime && in.S(x.name) == name) return {Item::Decl, c.body(), *k};
+        if (const Decl& x = in.u->decls[*k]; x.kind == DeclKind::TypeParam && x.flags & F_Lifetime && in.S(x.name) == name) return {Item::Decl, i.f, *k};
     }
     return {};
   }
@@ -106,8 +107,8 @@ class Asker {
   Item SelfItem(T t, const Item& scope) {
     t = c.Shallow(t);
     if (t && (t->k == TK::Adt || t->k == TK::Param)) return t->def;
-    for (DeclId d = scope.d; d != kNone; d = c.B().u->decls[d].parent)
-      if (IsImpl(c.B().u->decls[d])) return {Item::Decl, scope.f, d};
+    for (Item i = scope.d == kNone ? Item() : scope; i; i = c.Up(i))
+      if (IsImpl(c.D(i))) return i;
     return {};
   }
 
@@ -496,7 +497,30 @@ Span WordAt(const string& t, uint32_t pos) {
   return b == e || isdigit((unsigned char)t[b]) ? Span{} : Span{b, e - b};
 }
 
-bool FindMacroPlace(Asker& a, uint32_t pos, InMacro& m) {
+// The functions a macro is called in, itself or through others. false: there may be more.
+constexpr size_t kMaxFns = 12, kMaxFnFiles = 24;
+bool InFunctions(const Workspace& ws, Asker& a, const Item& macro, const std::vector<string>& names, const std::atomic<bool>* cancel, std::vector<Check::Call>& out) {
+  const auto def = a.c.DefOf(macro);
+  if (!def || names.empty()) return true;
+  std::vector<FileId> files{a.c.body()};
+  for (auto& n : names) ws.FilesMentioning(n, RustFrontend(), files);
+  std::vector<Check::Call> v;
+  size_t n = 0;
+  for (size_t k = 0; k < files.size(); k++) {
+    if (std::find(files.begin(), files.begin() + k, files[k]) != files.begin() + k) continue;
+    if (cancel && *cancel) return false;
+    if (v.size() >= kMaxFns || n++ >= kMaxFnFiles) break;
+    if (files[k] == a.c.body()) {
+      a.c.BodyCallsOf(*def, names, kMaxFns, v);
+    } else if (Asker b(ws, files[k], cancel); b.ok) {
+      b.c.BodyCallsOf(*def, names, kMaxFns, v);
+    }
+  }
+  out.insert(out.end(), v.begin(), v.end());
+  return v.size() < kMaxFns && n <= kMaxFnFiles;
+}
+
+bool FindMacroPlace(const Query& q, Asker& a, uint32_t pos, InMacro& m) {
   Check& c = a.c;
   const Info& in = c.B();
   Item macro;
@@ -511,7 +535,7 @@ bool FindMacroPlace(Asker& a, uint32_t pos, InMacro& m) {
   if (!m.token.len) return false;
   m.path = c.PathOf(c.body());
   if (const Item called = c.MacroNamed(c.body(), m.token)) return m.decls.push_back(called), true;
-  if (macro) m.all = c.CallsOf(macro, kMaxMade, m.calls);
+  if (std::vector<string> names; macro) m.all = c.CallsOf(macro, kMaxMade, m.calls, &names), m.all &= InFunctions(*q.ws, a, macro, names, q.cancel, m.calls);
   else m.calls.push_back({c.body(), call});
   return !m.calls.empty();
 }
@@ -533,7 +557,7 @@ void FindDecls(Asker& a, InMacro& m) {
   for (auto& k : m.calls) {
     c.MoreSteps();
     if (c.Stop()) return;
-    const uint32_t import = c.ImportAt(k.f, k.at);
+    const uint32_t import = k.len ? kNone : c.ImportAt(k.f, k.at);
     const FileId f = import == kNone ? kNone : c.Made(k.f, import);
     if (f == kNone) continue;
     std::vector<uint32_t> ats;
@@ -558,7 +582,7 @@ void InCalls(const Query& q, Asker& a, InMacro& m, bool decls, bool types, const
     const Ref* best = refs[0];
     for (const Ref* r : refs)  // (what is given to a macro can be a name and uses of it)
       if (r->kind == RefKind::Decl) best = best->kind == RefKind::Decl ? best : r;
-    if (decls && best->kind == RefKind::Decl && !IsLocal(b, *best)) return FindDecls(a, m);
+    if (decls && !k.len && best->kind == RefKind::Decl && !IsLocal(b, *best)) return FindDecls(a, m);
     for (const Ref* r : refs) {
       if (best->kind == RefKind::Decl && r->kind != RefKind::Decl) continue;
       b.c.MoreSteps();
@@ -566,6 +590,103 @@ void InCalls(const Query& q, Asker& a, InMacro& m, bool decls, bool types, const
     }
   }
 }
+
+// ---------------------------------------------------------------- macros called in functions
+// What is written out more than once is looked at in the first places only.
+class InBody {
+ public:
+  InBody(const Query& q, Asker& a) : q_(q), a_(a) {}
+
+  // The function around the place, written out. null: there is nothing to write out in it.
+  Asker* At(uint32_t pos) {
+    Check& c = a_.c;
+    if (c.B().bodyCalls.empty()) return nullptr;
+    const DeclId d = c.HolderAt(pos);
+    if (d == kNone) return nullptr;
+    if (auto it = of_.find(d); it != of_.end()) return it->second.get();
+    if (of_.size() > 8) of_.clear();
+    auto& to = of_[d];
+    c.MoreSteps();
+    Check::Call k;
+    if (!c.WrittenOf(d, k)) return nullptr;
+    auto b = std::make_unique<Asker>(*q_.ws, k, q_.cancel);
+    if (b->ok) to = std::move(b);
+    return to.get();
+  }
+
+  // Whether the first answer may not be all there is to it.
+  bool Needed(const Ref& r, const Answer& x, bool types) {
+    Check& c = a_.c;
+    if (c.B().bodyCalls.empty()) return false;
+    if (x.items.empty() || !x.sure || c.Given(r.span.pos)) return true;
+    const Unit& u = *c.B().u;
+    if (r.kind == RefKind::Expr) {
+      const Expr& e = u.exprs[r.id];
+      if ((e.kind == ExprKind::Name || e.kind == ExprKind::NamedArg) && e.op != kBind && c.GivenAbove(c.HolderAt(r.span.pos), r.span.pos, u.Str(e.name))) return true;
+    }
+    if (!types || !(r.kind == RefKind::Expr || (r.kind == RefKind::Decl && u.decls[r.id].flags & F_Local))) return false;
+    const T t = c.Shallow(x.type);
+    return !t || c.Open(t);
+  }
+
+  // What the name is where it stands in the function that is written out. When a declaration is made of it, that is what it is, unless it is
+  // asked for `all`. false: nothing is known there either.
+  bool Each(uint32_t pos, bool types, const std::function<bool(Asker&, const Ref&, const Answer&)>& each, bool all = false) {
+    Asker* b = At(pos);
+    if (!b) return false;
+    std::vector<uint32_t> ats;
+    b->c.ImagesOf(a_.c.PathOf(a_.c.body()), pos, ats);
+    std::vector<const Ref*> refs;
+    bool decl = false;
+    for (uint32_t at : ats)
+      if (const Ref* r = RefAt(*b->c.B().u, at); r && r->span.has(at) && refs.size() < 16 && std::find(refs.begin(), refs.end(), r) == refs.end()) refs.push_back(r), decl |= r->kind == RefKind::Decl;
+    bool any = false;
+    for (const Ref* r : refs) {
+      if (decl && !all && r->kind != RefKind::Decl) continue;
+      b->c.MoreSteps();
+      const Answer x = b->Look(*r, types);
+      if (x.items.empty() && !x.type) continue;
+      any = true;
+      if (!each(*b, *r, x)) break;
+    }
+    return any;
+  }
+
+  // The first of these.
+  Asker* First(uint32_t pos, bool types, Answer& out, Span* token = nullptr) {
+    Asker* to = nullptr;
+    Each(pos, types, [&](Asker& b, const Ref& r, const Answer& x) {
+      if (to && (x.items.empty() || !out.items.empty())) return true;
+      to = &b, out = x;
+      if (token) token->len = r.span.len;
+      return out.items.empty() || (types && !out.type);
+    });
+    return to;
+  }
+
+  // The same for an operator.
+  bool Oper(uint32_t pos, bool types, const std::function<void(Asker&, const Answer&, const Asker::Oper&)>& each) {
+    Asker* b = At(pos);
+    if (!b) return false;
+    std::vector<uint32_t> ats;
+    b->c.ImagesOf(a_.c.PathOf(a_.c.body()), pos, ats);
+    for (uint32_t at : ats) {
+      b->c.MoreSteps();
+      const Asker::Oper o = b->OperAt(at);
+      if (!o.e) continue;
+      const Answer x = b->OfOper(o, types);
+      if (x.items.empty() && !x.type) continue;
+      each(*b, x, o);
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  const Query& q_;
+  Asker& a_;
+  std::unordered_map<DeclId, std::unique_ptr<Asker>> of_;
+};
 
 // One target for each place.
 void Merge(std::vector<Target>& out, std::vector<Target> v) {
@@ -579,10 +700,27 @@ class RustSema final : public Semantics {
     Asker a(*q.ws, q.file, q.cancel);
     if (!a.ok) return;
     const Ref* r = RefAt(*a.c.B().u, q.pos);
-    if (r) return a.Out(a.Look(*r, false).items, out);
-    if (const Asker::Oper o = a.OperAt(q.pos); o.e) return a.Out(a.OfOper(o, false).items, out);
+    InBody w(q, a);
+    if (r || a.c.Given(q.pos)) {
+      const Answer x = r ? a.Look(*r, false) : Answer();
+      if (!r || w.Needed(*r, x, false)) {
+        w.Each(r ? r->span.pos : q.pos, false, [&](Asker& b, const Ref&, const Answer& y) {
+          std::vector<Target> v;
+          b.Out(y.items, v);
+          Merge(out, std::move(v));
+          return true;
+        }, true);  // (all: pin!(x) takes x and declares another one)
+        if (!out.empty()) return;
+      }
+      if (r) return a.Out(x.items, out);
+    }
+    if (const Asker::Oper o = a.OperAt(q.pos); o.e) {
+      a.Out(a.OfOper(o, false).items, out);
+      if (out.empty() || a.c.Given(q.pos)) w.Oper(o.at.pos, false, [&](Asker& b, const Answer& y, const Asker::Oper&) { out.clear(), b.Out(y.items, out); });
+      return;
+    }
     InMacro m;
-    if (!FindMacroPlace(a, q.pos, m)) return;
+    if (!FindMacroPlace(q, a, q.pos, m)) return;
     std::vector<Target> v;
     InCalls(q, a, m, true, false, [&](Asker& b, const Ref&, const Answer& x) {
       b.Out(x.items, v);
@@ -600,9 +738,18 @@ class RustSema final : public Semantics {
     Asker a(*q.ws, q.file, q.cancel);
     const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
     const Asker::Oper o = a.ok && !r ? a.OperAt(q.pos) : Asker::Oper();
-    if (r || o.e) return TypeOf(a, r ? a.Look(*r, true) : a.OfOper(o, true), r != nullptr, out);
+    if (a.ok && (r || o.e || a.c.Given(q.pos))) {
+      InBody w(q, a);
+      const Answer x = r ? a.Look(*r, true) : o.e ? a.OfOper(o, true) : Answer();
+      Answer y;
+      if (o.e && !x.type) w.Oper(o.at.pos, true, [&](Asker& b, const Answer& z, const Asker::Oper&) { TypeOf(b, z, false, out); });
+      else if (!o.e && (!r || w.Needed(*r, x, true)))
+        if (Asker* b = w.First(r ? r->span.pos : q.pos, true, y)) TypeOf(*b, y, true, out);
+      if (out.empty()) TypeOf(a, x, r != nullptr, out);
+      return;
+    }
     InMacro m;
-    if (!a.ok || !FindMacroPlace(a, q.pos, m)) return;
+    if (!a.ok || !FindMacroPlace(q, a, q.pos, m)) return;
     InCalls(q, a, m, false, true, [&](Asker& b, const Ref&, const Answer& x) {
       std::vector<Target> v;
       TypeOf(b, x, true, v);
@@ -633,26 +780,38 @@ class RustSema final : public Semantics {
     const Ref* r = a.ok ? RefAt(*a.c.B().u, q.pos) : nullptr;
     if (a.ok && (!r || q.pos == r->span.end()))
       if (const Asker::Oper o = a.OperAt(q.pos); o.e && (!r || o.at.pos == q.pos)) {
-        const Answer x = a.OfOper(o, true);
-        const string t = a.c.Print(x.type);
-        if ((!x.type || t == "_") && x.items.empty()) return false;
-        out.token = o.at;
         const string op(sv(*a.c.B().text).substr(o.at.pos, o.at.len));
-        out.text = "(" + string(op == "await" ? "" : "operator ") + (op == "[" ? "[]" : op) + ")" + (x.type && t != "_" ? " " + t : string());
-        for (auto& i : x.items) out.text += "\n" + a.c.HoverText(i, nullptr);
-        if (!x.items.empty()) out.doc = a.c.DocOf(x.items[0]);
-        return !a.c.Stop();
+        auto tell = [&](Asker& a, const Answer& x) {
+          const string t = a.c.Print(x.type);
+          if ((!x.type || t == "_") && x.items.empty()) return false;
+          out.token = o.at;
+          out.text = "(" + string(op == "await" ? "" : "operator ") + (op == "[" ? "[]" : op) + ")" + (x.type && t != "_" ? " " + t : string());
+          for (auto& i : x.items) out.text += "\n" + a.c.HoverText(i, nullptr);
+          if (!x.items.empty()) out.doc = a.c.DocOf(x.items[0]);
+          return !a.c.Stop();
+        };
+        const Answer x = a.OfOper(o, true);
+        bool told = false;
+        if (!x.type || a.c.Open(x.type)) InBody(q, a).Oper(o.at.pos, true, [&](Asker& b, const Answer& y, const Asker::Oper&) { told = tell(b, y); });
+        return told || tell(a, x);
       }
-    if (!r) return a.ok && HoverInMacro(q, a, out);
-    const Answer x = a.Look(*r, true);
-    out.token = r->span;
-    return HoverOf(a, x, q.file, out);
+    if (!a.ok || (!r && !a.c.Given(q.pos))) return a.ok && HoverInMacro(q, a, out);
+    const Answer x = r ? a.Look(*r, true) : Answer();
+    out.token = r ? r->span : WordAt(*a.c.B().text, q.pos);
+    InBody w(q, a);
+    if (out.token.len && (!r || w.Needed(*r, x, true))) {
+      Answer y;
+      Asker* b = w.First(r ? r->span.pos : q.pos, true, y);
+      if (b && !y.items.empty() && HoverOf(*b, y, b->c.body(), out)) return true;
+      out.text.clear(), out.doc.clear();
+    }
+    return r && HoverOf(a, x, q.file, out);
   }
 
   // Several declarations: the first few and how many there are.
   static bool HoverInMacro(const Query& q, Asker& a, HoverInfo& out) {
     InMacro m;
-    if (!FindMacroPlace(a, q.pos, m)) return false;
+    if (!FindMacroPlace(q, a, q.pos, m)) return false;
     std::vector<string> texts;
     auto add = [&](Asker& b, const Answer& x) {
       HoverInfo h;
@@ -720,11 +879,20 @@ class RustSema final : public Semantics {
       };
       if (const Ref* r = RefAt(*a.c.B().u, q.pos)) {
         const Answer x = a.Look(*r, false);
-        if (!x.sure) return;
-        take(a, x.items);
+        InBody w(q, a);
+        Answer y;
+        Asker* b = w.Needed(*r, x, false) ? w.First(r->span.pos, false, y) : nullptr;
+        if (b && y.items.empty()) b = nullptr;
+        if (!(b ? y : x).sure) return;
+        b ? take(*b, y.items) : take(a, x.items);
+      } else if (Answer y; a.c.Given(q.pos)) {
+        InBody w(q, a);
+        Asker* b = w.First(q.pos, false, y);
+        if (!b || !y.sure) return;
+        take(*b, y.items);
       } else {
         InMacro m;
-        if (!FindMacroPlace(a, q.pos, m)) return;
+        if (!FindMacroPlace(q, a, q.pos, m)) return;
         std::vector<std::vector<Place>> of;
         InCalls(q, a, m, true, false, [&](Asker& b, const Ref& r, const Answer& x) {
           if (r.kind == RefKind::Decl) return take(b, x.items), true;
@@ -763,7 +931,7 @@ class RustSema final : public Semantics {
     };
     // The names in what a call makes: they are written in the macro or in the call.
     std::unordered_set<uint64_t> expanded;
-    size_t bytes = 0;
+    size_t bytes = 0, fns = 0;
     auto expand = [&](const Check::Call& k) {
       if (!more || (q.cancel && *q.cancel) || expanded.size() >= kMaxMade || bytes > (24u << 20) || !expanded.insert((uint64_t)k.f << 32 | k.at).second) return;
       Asker b(*q.ws, k, q.cancel);
@@ -777,7 +945,7 @@ class RustSema final : public Semantics {
         const sv n = Plain(Cut(text, r.span.pos, r.span.len));
         if (std::find(names.begin(), names.end(), n) == names.end()) continue;
         const auto* run = by.x->At(r.span.pos);
-        if (!run || !run->src || run->src >= files.size() || (run->src == 1 && by.wrapped)) continue;
+        if (!run || !run->src || run->src >= files.size() || (run->src == 1 && (by.wrapped || by.import == kNone))) continue;
         FileId& f = files[run->src];
         if (f == kNone) f = run->src == 1 ? k.f : q.ws->FileAt(by.x->srcs[run->src]);
         if (f == kNone || told.count((uint64_t)f << 32 | run->pos)) continue;
@@ -809,16 +977,45 @@ class RustSema final : public Semantics {
         if (m.kind == ImportKind::Reexport && std::find(names.begin(), names.end(), n) == names.end()) later_.push_back(string(n));
       }
       const sv text = *a.c.B().text;
+      InBody w(q, a);
       for (auto& o : made)
-        if (o.file == f && std::none_of(u.refs.begin(), u.refs.end(), [&](auto& r) { return r.span.pos == o.span.pos; }) && first(f, o.span.pos) && !found(o)) return void(more = false);
+        if (o.file == f && !a.c.Given(o.span.pos) && std::none_of(u.refs.begin(), u.refs.end(), [&](auto& r) { return r.span.pos == o.span.pos; }) && first(f, o.span.pos) && !found(o)) return void(more = false);
       for (auto& r : u.refs) {
         if (q.cancel && *q.cancel) return;
         if (!wanted(text.substr(r.span.pos, r.span.len))) continue;
         a.c.MoreSteps();
-        if (!matches(a, a.Look(r, false).items)) continue;
+        const Answer x = a.Look(r, false);
         Occurrence o;
         o.file = f, o.span = r.span, o.isDecl = r.kind == RefKind::Decl, o.write = writes(a, r);
-        if (!found(o)) return void(more = false);
+        bool is = matches(a, x.items);
+        if (w.Needed(r, x, false)) {
+          bool also = false;
+          if (w.Each(r.span.pos, false, [&](Asker& b, const Ref& s, const Answer& y) {
+                if (y.items.empty()) return true;
+                if (const bool m = matches(b, y.items); m && !also) also = true, o.isDecl |= s.kind == RefKind::Decl, o.write |= writes(b, s);
+                return !also;
+              }, true)) is = also || (is && x.items.empty());
+        }
+        if (is && !found(o)) return void(more = false);
+      }
+      std::vector<Span> given;  // names in what a macro is given that are nothing the parser knows, and in the macros of functions
+      for (ExprId e : a.c.B().bodyCalls) given.push_back(u.exprs[e].span);
+      if (!given.empty()) given.insert(given.end(), a.c.LocalMacros().begin(), a.c.LocalMacros().end());
+      for (const Span s : given) {
+        for (sv n : here)
+          for (size_t p = s.pos; (p = text.find(n, p)) != sv::npos && p < s.end(); p += n.size()) {
+            const Span v = WordAt(*a.c.B().text, (uint32_t)p);
+            if (v.end() != p + n.size() || (q.cancel && *q.cancel)) continue;
+            if (const Ref* r = RefAt(u, v.pos); (r && r->span.has(v.pos)) || told.count((uint64_t)f << 32 | v.pos) || !a.c.Given(v.pos)) continue;
+            Occurrence o;
+            o.file = f, o.span = v;
+            bool is = false;
+            w.Each(v.pos, false, [&](Asker& b, const Ref& s, const Answer& y) {
+              if (matches(b, y.items)) is = true, o.isDecl = s.kind == RefKind::Decl, o.write = writes(b, s);
+              return !is;
+            }, true);
+            if (is && first(f, v.pos) && !found(o)) return void(more = false);
+          }
       }
       if ((a.c.B().macros.empty() && a.c.B().calls.empty()) || !PathUnder(a.c.PathOf(f), q.ws->Root())) return;
       std::vector<Check::Call> calls;
@@ -827,7 +1024,12 @@ class RustSema final : public Semantics {
       for (DeclId d : a.c.B().macros)
         if (const auto m = a.c.DefOf({Item::Decl, f, d}); m && std::any_of(here.begin(), here.end(), [&](sv n) { return m->Has(Hash(n)); })) {
           a.c.MoreSteps();
-          a.c.CallsOf({Item::Decl, f, d}, kMaxMade, calls);
+          std::vector<string> through;
+          a.c.CallsOf({Item::Decl, f, d}, kMaxMade, calls, &through);
+          if (fns < 60) {
+            const size_t before = calls.size();
+            InFunctions(*q.ws, a, {Item::Decl, f, d}, through, q.cancel, calls), fns += calls.size() - before;
+          }
           const Span body = u.decls[d].body;  // the macros it calls
           for (sv n : here)
             for (size_t p = body.pos; (p = a.c.B().text->find(n, p)) != string::npos && p < body.end(); p += n.size()) {
@@ -865,9 +1067,16 @@ class RustSema final : public Semantics {
   void Implementations(const Query& q, bool up, std::vector<Target>& out) const override {
     Asker a(*q.ws, q.file, q.cancel);
     if (!a.ok) return;
-    if (const Ref* r = RefAt(*a.c.B().u, q.pos)) return ImplementationsOf(q, a, a.Look(*r, false), up, out);
+    const Ref* r = RefAt(*a.c.B().u, q.pos);
+    if (r || a.c.Given(q.pos)) {
+      const Answer x = r ? a.Look(*r, false) : Answer();
+      InBody w(q, a);
+      Answer y;
+      Asker* b = !r || w.Needed(*r, x, false) ? w.First(r ? r->span.pos : q.pos, false, y) : nullptr;
+      return b && !y.items.empty() ? ImplementationsOf(q, *b, y, up, out) : ImplementationsOf(q, a, x, up, out);
+    }
     InMacro m;
-    if (!FindMacroPlace(a, q.pos, m)) return;
+    if (!FindMacroPlace(q, a, q.pos, m)) return;
     auto add = [&](Asker& b, const Answer& x) {
       std::vector<Target> v;
       ImplementationsOf(q, b, x, up, v);
@@ -973,11 +1182,19 @@ class RustSema final : public Semantics {
   void Members(const Query& q, std::vector<Target>& out, size_t limit) const override {
     Asker a(*q.ws, q.file, q.cancel);
     if (!a.ok) return;
+    // Names: also those that macros declare. Members: what one gives may tell more about what is in front of the dot.
+    InBody w(q, a);
+    if (Asker* b = w.At(q.pos))
+      if (const uint32_t at = b->c.ImageAt(q.pos); at != kNone) MembersAt(q, *b, at, out, limit);
+    if (out.empty()) MembersAt(q, a, q.pos, out, limit);
+  }
+
+  static void MembersAt(const Query& q, Asker& a, uint32_t pos, std::vector<Target>& out, size_t limit) {
     Check& c = a.c;
     const Info& in = c.B();
     const Unit& u = *in.u;
     const string& text = *in.text;
-    uint32_t p = std::min<uint32_t>(q.pos, (uint32_t)text.size());
+    uint32_t p = std::min<uint32_t>(pos, (uint32_t)text.size());
     auto word = [&](char ch) { return isalnum((unsigned char)ch) || ch == '_' || (unsigned char)ch >= 0x80; };
     uint32_t k = p;
     while (k && word(text[k - 1])) k--;  // (a name that is begun)
@@ -985,7 +1202,7 @@ class RustSema final : public Semantics {
     const bool dot = p && text[p - 1] == '.' && !(p > 1 && text[p - 2] == '.'), path = p > 1 && text[p - 1] == ':' && text[p - 2] == ':';
     std::unordered_set<string> have;
     const Item scope = a.ScopeOf(p ? p - 1 : 0), module = c.ModuleOf(scope.f, scope.d);
-    const uint32_t crate = c.CrateOf(q.file);
+    const uint32_t crate = c.CrateOf(c.body());
     auto put = [&](sv name, const Item& i, bool shadow = true) {
       if (out.size() >= limit || i.k != Item::Decl || name.empty() || name == "_" || (IsMade(i.f) && name.starts_with("__const_")) || (shadow && !have.insert(string(name)).second)) return;
       Target t = a.At(i, true);
@@ -1170,7 +1387,7 @@ class RustSema final : public Semantics {
         for (TypeId t = 1; t < u.types.size(); t++)
           if (u.types[t].kind == TypeKind::Index && u.types[t].span.end() == end) {
             Bound b;
-            if (c.LowerBound(q.file, u.types[t].b, scope, b)) ofTrait(a, b.trait, put);
+            if (c.LowerBound(c.body(), u.types[t].b, scope, b)) ofTrait(a, b.trait, put);
             return;
           }
       }
@@ -1239,14 +1456,15 @@ class RustSema final : public Semantics {
       if (IsFn(u.decls[d].kind) && u.decls[d].name) fn = d;
     std::vector<DeclId> locals;
     for (auto& [h, d] : in.locals)
-      if (u.decls[d].kind != DeclKind::Label && u.decls[d].visible.has(q.pos) && (fn == kNone || u.decls[d].span.pos >= u.decls[fn].span.pos)) locals.push_back(d);
+      if (u.decls[d].kind != DeclKind::Label && u.decls[d].visible.has(pos) && c.SameHand(u.decls[d].nameSpan.pos, k) && (fn == kNone || u.decls[d].span.pos >= u.decls[fn].span.pos)) locals.push_back(d);
     std::sort(locals.begin(), locals.end(), std::greater<>());
-    for (DeclId d : locals) put(in.S(u.decls[d].name), {Item::Decl, q.file, d});
-    for (DeclId d = scope.d; d != module.d; d = u.decls[d].parent) {
-      const auto [b, e] = in.Kids(d);
+    for (DeclId d : locals) put(in.S(u.decls[d].name), {Item::Decl, c.body(), d});
+    for (Item i = scope; i && i.d != kNone && i != module; i = c.Up(i)) {
+      const Info& o = *c.File(i.f);
+      const auto [b, e] = o.Kids(i.d);
       for (auto f = b; f != e; ++f) {
-        const Decl& x = u.decls[*f];
-        if ((x.kind == DeclKind::TypeParam && !(x.flags & F_Lifetime)) || (IsBlock(u.decls[d]) && x.name && x.kind != DeclKind::Local)) put(in.S(x.name), {Item::Decl, q.file, *f});
+        const Decl& x = o.u->decls[*f];
+        if ((x.kind == DeclKind::TypeParam && !(x.flags & F_Lifetime)) || (IsBlock(o.u->decls[i.d]) && x.name && x.kind != DeclKind::Local)) put(o.S(x.name), {Item::Decl, i.f, *f});
       }
     }
     auto all = [&](sv name, const Item& m) {
@@ -1259,7 +1477,7 @@ class RustSema final : public Semantics {
       }
     };
     for (DeclId d = scope.d; d != kNone && d != module.d; d = u.decls[d].parent)
-      if (IsBlock(u.decls[d])) c.Everything({Item::Decl, q.file, d}, {Item::Decl, q.file, d}, all);
+      if (IsBlock(u.decls[d])) c.Everything({Item::Decl, c.body(), d}, {Item::Decl, c.body(), d}, all);
     c.Everything(module, module, all);
     auto macros = [&](FileId f, auto&& self, int n) -> void {  // #[macro_use] mod macros;
       const Info* o = c.File(f);

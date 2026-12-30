@@ -694,7 +694,7 @@ void HugeView::Find(const FindOpts& o, int dir, std::function<void(bool)> done) 
   bool forward = dir >= 0;
   HugeView* self = this;
   g_wb->Notify(L"正在搜索...");
-  std::thread([doc, o, line, col, forward, token, done, self] {
+  StartJob([doc, o, line, col, forward, token, done, self] {
     HugeDoc::Hit hit;
     bool found = doc->Find(o, line, col, forward, hit, *token);
     if (*token) return;
@@ -719,5 +719,13 @@ void HugeView::Find(const FindOpts& o, int dir, std::function<void(bool)> done) 
       }
       done(found);
     });
-  }).detach();
+  }, [doc, done, self, token] {
+    if (*token) return;
+    for (auto* v : s_views)
+      if (v == self && v->doc_ == doc) {
+        v->searching_ = false;
+        TellNoMemory(L"搜索没有完成");
+        return done(false);
+      }
+  });
 }

@@ -91,6 +91,7 @@ int LastRefreshMs();
 bool IsInternalPath(const wstring& path);
 // Re-runs `git status` for every repository in the background (coalesced); onChanged fires on the UI thread.
 void Refresh(const wstring& root);
+void RefreshLost();  // again, when the last one got no memory
 // Makes the next Refresh look for repositories in subdirectories again (the list is cached otherwise).
 void Rescan();
 extern std::function<void()> onChanged;

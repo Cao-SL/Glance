@@ -255,6 +255,11 @@ void RefsView::LoadRefs() {
     if (!alive.lock() || gen != gen_) return;
     busy_ = false;
     lastMs_ = (double)(NowMs() - askedAt_);
+    s->noMemory = lang::service::NoMemory();
+    if (s->noMemory) {  // (what was found before stays)
+      s->refs = State::Ready;
+      return Flatten();
+    }
     std::optional<Loc> had;  // (what is selected stays selected)
     if (mode_ == Mode::Refs && sel_ >= 0 && rows_[sel_].ref >= 0) had = s->files[rows_[sel_].file].refs[rows_[sel_].ref].at;
     if (!found) {
@@ -329,7 +334,7 @@ void RefsView::Load() {
     busy_ = false;
     lastMs_ = (double)(NowMs() - askedAt_);
     std::vector<std::unique_ptr<Node>>& to = node ? node->kids : tree->roots;
-    if (!node) tree->gone = !a.found;
+    if (!node) tree->gone = !a.found, tree->noMemory = a.noMemory;
     Partial();
     to.clear();
     for (HierItem& i : a.items) to.push_back(MakeNode(std::move(i), node));
@@ -490,7 +495,7 @@ void RefsView::FilesChanged(const std::vector<wstring>& paths) {
         for (auto& [path, lines] : *files)
           if (!g_wb->FindDoc(path)) SyncLines(path, *lines);
         Invalidate();
-      },
+      }, kNoMemQuiet,
       0);
 }
 
@@ -573,7 +578,8 @@ void RefsView::Flatten() {
           }
           walk(n.kids, depth + 1);
           const HierAnswer& a = n.said;
-          if (!a.found) note(depth + 1, L"代码已改动，请刷新");
+          if (a.noMemory) note(depth + 1, L"内存不足，没有查找完，请刷新");
+          else if (!a.found) note(depth + 1, L"代码已改动，请刷新");
           else if (a.noBody) note(depth + 1, L"只有声明，没有函数体");
           else if (n.kids.empty() && !a.unresolved)
             note(depth + 1, dir == 0 ? L"没有找到调用方" : dir == 1 ? L"没有调用其他函数" : dir == 2 ? L"没有派生类型" : L"没有基类型");
@@ -949,9 +955,11 @@ wstring RefsView::EmptyText() const {
     return L"在编辑器中把光标放在一个名称上，按 Shift+F12 查找它的所有引用，按 Shift+Alt+H 查看函数的调用层次结构；类型层次结构在编辑器的右键菜单中。";
   if (mode_ == Mode::Refs) {
     if (cur_->refs != State::Ready) return {};
+    if (cur_->noMemory) return L"内存不足，没有查找完。请刷新。";
     return cur_->count ? (filter_ == 1 ? L"没有写入的地方。" : L"没有声明。") : L"没有找到引用。";
   }
   if (CurTree()->state != State::Ready) return {};
+  if (CurTree()->noMemory) return L"内存不足，没有查找完。请刷新。";
   if (CurTree()->gone) return L"最初查找的位置已经改动或不存在。请在编辑器中重新查找。";
   if (mode_ == Mode::Calls) return cur_->around ? L"光标处不是函数，也不在函数中。" : Quoted(cur_->word) + L" 不是函数或方法，没有调用关系。";
   return cur_->around ? L"光标处没有类型，也不在类型中。" : L"无法确定 " + Quoted(cur_->word) + L" 的类型。";

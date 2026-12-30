@@ -138,6 +138,14 @@ static void DetectIndent(Doc* d, const char* p, size_t n) {
   }
 }
 
+// The loader's document; a text that did not get into it whole is dropped (throws std::bad_alloc).
+static intptr_t Loaded(Scintilla::ILoader* loader, int status) {
+  void* doc = status == SC_STATUS_OK ? loader->ConvertToDocument() : nullptr;
+  if (doc) return (intptr_t)doc;
+  loader->Release();
+  throw std::bad_alloc();
+}
+
 static void FinishLoad(std::weak_ptr<Doc> wd, intptr_t sdoc) {
   DocPtr d = wd.lock();
   if (!d) {
@@ -148,6 +156,15 @@ static void FinishLoad(std::weak_ptr<Doc> wd, intptr_t sdoc) {
   d->loading = false;
   for (int i = 0; i < g_wb->GroupCount(); i++) g_wb->Group(i)->DocLoaded(d.get());
   g_wb->UpdateStatus();
+}
+
+static void FailLoad(std::weak_ptr<Doc> wd) {
+  DocPtr d = wd.lock();
+  if (!d) return;
+  d->loading = false;
+  for (int i = g_wb->GroupCount() - 1; i >= 0; i--)
+    if (EditorGroup* g = g_wb->Group(i)) g->CloseDoc(d.get(), false);
+  TellNoMemory((L"无法打开 " + d->path).c_str());
 }
 
 bool LoadDoc(const DocPtr& d, wstring* err) {
@@ -182,36 +199,39 @@ bool LoadDocBytes(const DocPtr& d, std::shared_ptr<string> data, wstring* err) {
   int opts = d->plain ? SC_DOCUMENTOPTION_STYLES_NONE : SC_DOCUMENTOPTION_DEFAULT;
   auto* loader = (Scintilla::ILoader*)HelperSci()(SCI_CREATELOADER, data->size() + 1024, opts);
   if (!loader) {
-    if (err) *err = L"无法创建文档";
+    if (err) *err = kNoMemText;
     return false;
   }
   auto work = [loader, data, fmt = d->fmt, d]() -> intptr_t {
+    int status = SC_STATUS_OK;
     if (fmt.enc == Enc::UTF8 || fmt.enc == Enc::UTF8BOM) {
       size_t bom = 0;
       DetectBom(data->data(), data->size(), &bom);
       const char* p = data->data() + bom;
       size_t n = data->size() - bom;
-      for (size_t off = 0; off < n; off += 4 << 20) loader->AddData(p + off, (Sci_Position)std::min<size_t>(4 << 20, n - off));
+      for (size_t off = 0; off < n && status == SC_STATUS_OK; off += 4 << 20) status = loader->AddData(p + off, (Sci_Position)std::min<size_t>(4 << 20, n - off));
       DetectIndent(d.get(), p, n);
     } else {
-      string u = ToUtf8(data->data(), data->size(), fmt);
+      string u;
+      if (!job::Try([&] { u = ToUtf8(data->data(), data->size(), fmt); })) return Loaded(loader, SC_STATUS_BADALLOC);
       data->clear();
       data->shrink_to_fit();
-      loader->AddData(u.data(), (Sci_Position)u.size());
+      status = loader->AddData(u.data(), (Sci_Position)u.size());
       DetectIndent(d.get(), u.data(), u.size());
     }
-    return (intptr_t)loader->ConvertToDocument();
+    return Loaded(loader, status);
   };
   if (data->size() < (2u << 20)) {
-    d->sdoc = work();
-    return true;
+    if (job::Try([&] { d->sdoc = work(); })) return true;
+    if (err) *err = kNoMemText;
+    return false;
   }
   d->loading = true;
   std::weak_ptr<Doc> wd = d;
-  std::thread([work, wd] {
+  StartJob([work, wd] {
     intptr_t sdoc = work();
     RunOnUI([wd, sdoc] { FinishLoad(wd, sdoc); });
-  }).detach();
+  }, [wd] { FailLoad(wd); });
   return true;
 }
 
@@ -224,8 +244,8 @@ DocPtr MakeTextDoc(const wstring& title, const string& utf8, const Lang* lang, b
   d->fmt.eol = DetectEol(utf8.data(), utf8.size());
   auto* loader = (Scintilla::ILoader*)HelperSci()(SCI_CREATELOADER, utf8.size() + 16,
                                                   d->plain ? SC_DOCUMENTOPTION_STYLES_NONE : SC_DOCUMENTOPTION_DEFAULT);
-  loader->AddData(utf8.data(), (Sci_Position)utf8.size());
-  d->sdoc = (intptr_t)loader->ConvertToDocument();
+  if (!loader) throw std::bad_alloc();
+  d->sdoc = Loaded(loader, loader->AddData(utf8.data(), (Sci_Position)utf8.size()));
   return d;
 }
 
@@ -241,7 +261,7 @@ bool EditorGroup::CreateGroup(HWND parent) {
   sci.Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   InstallFileDrop(sci.hwnd);  // files dragged from Explorer onto the text are opened
   ConfigureSci();
-  SetWindowSubclass(sci.hwnd, &EditorGroup::SciSubclass, 1, (DWORD_PTR)this);
+  SetWindowSubclass(sci.hwnd, &job::UiSubclass<&EditorGroup::SciSubclass>, 1, (DWORD_PTR)this);
   sticky = std::make_unique<StickyScroll>(this);
   huge = std::make_unique<HugeView>();
   huge->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
@@ -515,6 +535,9 @@ void EditorGroup::RestoreState(Doc* d) {
 }
 
 void EditorGroup::Attach(Doc* d) {
+  job::OnThrow hide([&] {  // (no memory to show it: not the text of another tab in its place)
+    if (attached_ != d) ShowWindow(sci.hwnd, SW_HIDE);
+  });
   if (attached_ != d) LangGone();
   bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false;
   if (d) {
@@ -2423,7 +2446,7 @@ LRESULT CALLBACK EditorGroup::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp
         return 0;
       }
       break;
-    case WM_NCDESTROY: RemoveWindowSubclass(h, &EditorGroup::SciSubclass, 1); break;
+    case WM_NCDESTROY: RemoveWindowSubclass(h, &job::UiSubclass<&EditorGroup::SciSubclass>, 1); break;
   }
   return DefSubclassProc(h, msg, wp, lp);
 }
@@ -2595,7 +2618,7 @@ static bool ConfirmOverwrite(Doc* d, const uint64_t* known = nullptr, bool* redo
   if (!keep) return false;
   d->diskAsking = true;
   d->diskRecheck = false;
-  g_overwriteHook = SetWindowsHookExW(WH_CBT, OverwriteHook, nullptr, GetCurrentThreadId());
+  g_overwriteHook = SetWindowsHookExW(WH_CBT, job::UiHook<OverwriteHook>, nullptr, GetCurrentThreadId());
   int r = g_wb->Ask(L"“" + d->title + L"” 已被其他程序修改（比你在编辑器中打开的版本更新）。\n\n"
                     L"覆盖: 用编辑器中的内容替换磁盘上的文件\n比较: 查看两者的差异（这次不保存）",
                     MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
@@ -2613,6 +2636,18 @@ static bool ConfirmOverwrite(Doc* d, const uint64_t* known = nullptr, bool* redo
 }
 
 bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
+  DocPtr keep = d ? g_wb->Share(d) : nullptr;
+  try {
+    return SaveNow(d, saveAs, autoSave);
+  } catch (const std::bad_alloc&) {  // (the file is as it was, or complete: WriteAtomic; the document stays unsaved)
+    job::UiNoMemory();
+    if (autoSave && keep) autosave::Failed(d, kNoMemText);
+    else TellNoMemory((L"无法保存 \"" + (keep ? keep->title : L"") + L"\"").c_str());
+    return false;
+  }
+}
+
+bool EditorGroup::SaveNow(Doc* d, bool saveAs, int autoSave) {
   if (!d) return false;
   if (d->kind == DocKind::Hex) {  // the bytes typed over, in place (never under another name, never auto-saved)
     if (saveAs) g_wb->Notify(L"十六进制视图不能另存为；Ctrl+S 把修改的字节写回原文件。", 1);
@@ -2624,6 +2659,10 @@ bool EditorGroup::Save(Doc* d, bool saveAs, int autoSave) {
   if (autoSave && (saveAs || d->path.empty() || d->kind != DocKind::Text)) return false;  // (never asks for a name)
   if (d->loading) {  // its text is not there yet (still being read): nothing to write (never an empty file)
     if (!autoSave) g_wb->Notify(L"“" + d->title + L"” 仍在加载，加载完成后再保存。", 1);
+    return false;
+  }
+  if (d->partial) {
+    if (!autoSave) g_wb->Notify(L"“" + d->title + L"” 因内存不足没有完整载入，不能保存。请关闭后重新打开。", 2);
     return false;
   }
   if (netio::Saving(d)) {  // one write of a file at a time: this save follows once the one in flight has ended
@@ -2823,7 +2862,7 @@ bool EditorGroup::SaveNet(Doc* d, std::shared_ptr<NetSave> s) {
   if (s->autoSave && wait > 30) wait = 30;
   if (!RunSoon([s] { s->Run(); }, [s] {
         if (s->late) NetSaveDone(s);
-      }, wait))
+      }, NoMemResult([s] { s->outcome = NetSave::Failed, s->err = kNoMemText; }), wait))
     return NetSaveDone(s);
   s->late = true;
   s->token = netio::SaveBegin(keep, s->target, wait);
@@ -2933,7 +2972,10 @@ void EditorGroup::Reload(Doc* d) {
       for (int i = 0; i < g_wb->GroupCount(); i++)
         if (g_wb->Group(i)->attached_ == p.get()) g = g_wb->Group(i);
       if (g) g->ReloadWith(p.get(), r->t, r->data);
-    }, 100);
+    }, NoMemResult([r] {
+      r->ok = false;
+      TellNoMemory(L"无法重新载入文件");
+    }), 100);
     return;
   }
   // the time stamp before the read: another write during the read then shows as a change (read again), never as
@@ -2960,7 +3002,10 @@ void EditorGroup::ReloadWith(Doc* d, uint64_t t, const string& data) {
   bool ro = s(SCI_GETREADONLY) != 0;
   s(SCI_SETREADONLY, 0);
   s(SCI_SETUNDOCOLLECTION, 0);
+  s(SCI_SETSTATUS, SC_STATUS_OK);
   s(SCI_SETTEXT, 0, (sptr_t)u.c_str());
+  d->partial = s(SCI_GETSTATUS) == SC_STATUS_BADALLOC;
+  s(SCI_SETSTATUS, SC_STATUS_OK);
   s(SCI_SETUNDOCOLLECTION, 1);
   s(SCI_EMPTYUNDOBUFFER);
   s(SCI_SETSAVEPOINT);
@@ -2977,6 +3022,7 @@ void EditorGroup::ReloadWith(Doc* d, uint64_t t, const string& data) {
   d->autoSaveFailed = UINT64_MAX;
   blame::Reloaded(d);
   g_wb->DocChanged(d);
+  if (d->partial) TellNoMemory((L"“" + d->title + L"” 没有完整载入").c_str());
 }
 
 void EditorGroup::SetLanguage(const Lang* l) {
@@ -3729,10 +3775,10 @@ void EditorGroup::RefreshGitBase(Doc* d) {
   };
   GitAsync(st->top, L"show " + QuoteArg(L":" + rel), [done](ProcResult r) {
     if (!g_gitBaseTestDelay) return done(r);
-    std::thread([done, r, ms = g_gitBaseTestDelay] {
+    StartJob([done, r, ms = g_gitBaseTestDelay] {
       Sleep(ms);
       RunOnUI([done, r] { done(r); });
-    }).detach();
+    }, kNoMemQuiet);
   });
 }
 
@@ -3933,7 +3979,7 @@ void EditorGroup::StageChangeLines(bool whole) {
     for (auto& r : b.rows) added += r.r >= 0 && r.selR, removed += r.l >= 0 && r.selL;
   q.lines = std::move(picks);
   g_stageLinesBusy = true;
-  std::thread([q = std::move(q), added, removed, wd = std::weak_ptr<Doc>(g_wb->Share(d))] {
+  StartJob([q = std::move(q), added, removed, wd = std::weak_ptr<Doc>(g_wb->Share(d))] {
     auto res = std::make_shared<hunk::Result>(hunk::Apply(q));
     RunOnUI([res, added, removed, wd] {
       g_stageLinesBusy = false;
@@ -3952,7 +3998,11 @@ void EditorGroup::StageChangeLines(bool whole) {
                      : added          ? Format(L"已暂存 %d 行新增的内容。", added)
                                       : Format(L"已暂存 %d 行删除。", removed));
     });
-  }).detach();
+  }, [] {
+    g_stageLinesBusy = false;
+    TellNoMemory(L"无法暂存");
+    git::Refresh(g_wb->root);
+  });
 }
 
 void EditorGroup::RevertChangeLines() {

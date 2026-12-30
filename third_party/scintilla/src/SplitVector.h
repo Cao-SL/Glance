@@ -91,13 +91,20 @@ public:
 		if (newSize > body.size()) {
 			// Move the gap to the end
 			GapTo(lengthBody);
-			gapLength += newSize - body.size();
+			const ptrdiff_t added = newSize - body.size();
 			// RoomFor implements a growth strategy but so does vector::resize so
 			// ensure vector::resize allocates exactly the amount wanted by
 			// calling reserve first.
 			body.reserve(newSize);
 			body.resize(newSize);
+			// Glance: only now, as there may be no memory for it: the gap would claim room that is not there.
+			gapLength += added;
 		}
+	}
+
+	/// Glance: make room for an insertion ahead of it, so that it can not fail for want of memory.
+	void Reserve(ptrdiff_t insertionLength) {
+		RoomFor(insertionLength);
 	}
 
 	/// Retrieve the element at a particular position.

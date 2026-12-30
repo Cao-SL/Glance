@@ -1061,12 +1061,16 @@ void CppSema::References(const Query& q, const std::function<bool(const Occurren
   }
 }
 
-// A question that runs out of memory, or into a file that changes while it is read, has no answer.
+// A question that runs into a file that changes while it is read has no answer. (One that runs out of memory ends with
+// the job that asked: a part of the references must not pass for all of them.)
 struct Guarded final : public CppSema {
   template <class F>
   static void Try(F f, std::vector<Target>& out) {
     try {
       f();
+    } catch (const std::bad_alloc&) {
+      out.clear();
+      throw;
     } catch (const std::exception&) {
       out.clear();
     }
@@ -1080,14 +1084,16 @@ struct Guarded final : public CppSema {
   bool Hover(const Query& q, HoverInfo& out) const override {
     try {
       return CppSema::Hover(q, out);
+    } catch (const std::bad_alloc&) {
+      throw;
     } catch (const std::exception&) {
       return false;
     }
   }
   void References(const Query& q, const std::function<bool(const Occurrence&)>& found) const override {
     std::vector<Target> none;
+    ScopeExit back([] { Store::GiveBack(); });  // (many files were parsed for it)
     Try([&] { CppSema::References(q, found); }, none);
-    Store::GiveBack();  // (many files were parsed for it)
   }
   void Members(const Query& q, std::vector<Target>& out, size_t limit) const override {
     Try([&] { CppSema::Members(q, out, limit); }, out);

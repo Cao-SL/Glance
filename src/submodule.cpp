@@ -142,22 +142,27 @@ bool Start(const wstring& top, const wstring& args, const wstring& label, std::f
   j->started = NowMs();
   g_job = j;
   g_shownSecond = -1;
-  SetTimer(g_mainHwnd, kTickTimer, 250, Tick);
+  SetTimer(g_mainHwnd, kTickTimer, 250, job::UiTimer<Tick>);
   g_wb->UpdateStatus();
-  std::thread([j, done] {
+  auto r = std::make_shared<ProcResult>();
+  StartJob([j, r] {
     std::unordered_set<wstring> had;
     ExistingClones(j->top, had);
-    ProcResult r = RunCancellable(GitCmd(j->args), j->top, j->cancel,
-                                  [j](const char* d, size_t n, bool) { Feed(*j, d, n); }, 60 * 60 * 1000);
-    if (!r.ok()) CleanPartialClones(j->top, had);
-    RunOnUI([j, r, done] {
-      if (g_job == j) g_job.reset();
-      KillTimer(g_mainHwnd, kTickTimer);
-      g_last = r.code == kProcCancelled ? wstring(L"cancelled") : r.ok() ? wstring(L"ok") : Format(L"failed %d", r.code);
-      g_wb->UpdateStatus();
-      if (done) done(r);
+    // (a half made clone goes also when there is no memory for what git printed)
+    job::OnThrow clean([&] {
+      job::Critical may;
+      job::Try([&] { CleanPartialClones(j->top, had); });
     });
-  }).detach();
+    *r = RunCancellable(GitCmd(j->args), j->top, j->cancel,
+                                  [j](const char* d, size_t n, bool) { Feed(*j, d, n); }, 60 * 60 * 1000);
+    if (!r->ok()) CleanPartialClones(j->top, had);
+  }, [j, r, done] {
+    if (g_job == j) g_job.reset();
+    KillTimer(g_mainHwnd, kTickTimer);
+    g_last = r->code == kProcCancelled ? wstring(L"cancelled") : r->ok() ? wstring(L"ok") : Format(L"failed %d", r->code);
+    g_wb->UpdateStatus();
+    if (done) done(*r);
+  }, NoMemResult([r] { *r = NoMemoryResult(); }));
   return true;
 }
 
@@ -311,10 +316,10 @@ void ScmView::ShowSubmoduleRange(const wstring& subTop, const wstring& label, co
                                  const wstring& to, const wstring& fromName, const wstring& toName) {
   Report q;
   q.subTop = subTop, q.label = label, q.from = from, q.to = to, q.fromName = fromName, q.toName = toName;
-  std::thread([q, title] {
+  StartJob([q, title] {
     string text = BuildReport(q);
     RunOnUI([text, title, q] { g_wb->OpenVirtual(title, text, L"diff", L"子模块 " + q.label + L" — " + q.fromName + L" → " + q.toName); });
-  }).detach();
+  }, [] { TellNoMemory(L"无法比较子模块"); });
 }
 
 void ScmView::OpenSubmoduleChange(const Row& row) {
@@ -339,10 +344,10 @@ void ScmView::OpenSubmoduleChange(const Row& row) {
   }
   wstring title = PathName(c.path) + (staged ? L" (子模块 · 已暂存)" : L" (子模块 · 工作区)");
   wstring tip = L"子模块 " + q.label + L" — " + (staged ? L"暂存区与 HEAD 比较" : L"签出的提交与暂存区比较");
-  std::thread([q, title, tip] {
+  StartJob([q, title, tip] {
     string text = BuildReport(q);
     RunOnUI([text, title, tip] { g_wb->OpenVirtual(title, text, L"diff", tip); });
-  }).detach();
+  }, [] { TellNoMemory(L"无法比较子模块"); });
 }
 
 void ScmView::OpenSubmoduleRepo(const wstring& path) {
@@ -503,7 +508,7 @@ void ScmView::PullWithSubmodules() {
   for (auto& m : state_->submodules) before[Lower(m.path)] = m.recorded;
   RunGit(L"pull", L"正在拉取...", [this, top, before](bool ok) {
     if (!ok) return;
-    std::thread([this, top, before] {
+    StartJob([this, top, before] {
       // what the index records now, for every submodule .gitmodules declares after the pull
       struct Moved {
         wstring path, from, to;
@@ -565,7 +570,7 @@ void ScmView::PullWithSubmodules() {
         if (submodule::Busy()) return g_wb->Notify(L"另一个子模块操作正在进行，请等它完成后再更新子模块。", 1);
         RunSubmoduleJob(top, L"submodule update --init --recursive --progress", L"正在更新子模块…", L"子模块已更新到拉取后记录的提交");
       });
-    }).detach();
+    }, [] { TellNoMemory(L"没有检查子模块是否需要更新"); });
   }, top);
 }
 

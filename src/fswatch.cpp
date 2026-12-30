@@ -18,6 +18,7 @@ struct WatchState {
 
 namespace {
 void Run(std::shared_ptr<WatchState> st);
+void Lost(const std::shared_ptr<WatchState>& st);
 }
 
 FsWatcher::FsWatcher(const wstring& dir, std::function<void(std::vector<wstring>)> onChange, DWORD openWaitMs)
@@ -31,7 +32,7 @@ FsWatcher::FsWatcher(const wstring& dir, std::function<void(std::vector<wstring>
     st_->alive = false;
     return;
   }
-  std::thread([st = st_] { Run(st); }).detach();
+  StartJob([st = st_] { Run(st); }, [st = st_] { Lost(st); });
   // a local folder opens at once: Alive() tells right away whether it could be opened
   WaitForSingleObject(st_->opened, openWaitMs);
 }
@@ -48,8 +49,15 @@ FsWatcher::~FsWatcher() {
 bool FsWatcher::Alive() const { return st_->alive; }
 
 namespace {
+// (UI thread) No memory for watching: as a folder that cannot be watched any more, told once.
+void Lost(const std::shared_ptr<WatchState>& st) {
+  st->alive = false;
+  SetEvent(st->opened), SetEvent(st->finished);
+  if (st->fn) st->fn({st->dir});
+}
+
 void Run(std::shared_ptr<WatchState> st) {
-  ScopeExit fin{[&] { SetEvent(st->finished); }};
+  ScopeExit fin{[&] { SetEvent(st->opened), SetEvent(st->finished); }};
   HANDLE handle = CreateFileW(st->dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
@@ -58,14 +66,22 @@ void Run(std::shared_ptr<WatchState> st) {
     return;
   }
   SetEvent(st->opened);
-  if (WaitForSingleObject(st->stop, 0) == WAIT_OBJECT_0) {  // (gone while the folder was being opened)
-    CloseHandle(handle);
-    return;
-  }
+  std::vector<BYTE> buf;
+  OVERLAPPED ov{};
+  bool armed = false;
+  ScopeExit close([&] {  // (a read under way writes into buf)
+    if (armed) {
+      CancelIoEx(handle, &ov);
+      DWORD b;
+      GetOverlappedResult(handle, &ov, &b, TRUE);
+    }
+    if (ov.hEvent) CloseHandle(ov.hEvent);
+    CloseHandle(handle);  // (now: it would keep a deleted folder pending)
+  });
+  if (WaitForSingleObject(st->stop, 0) == WAIT_OBJECT_0) return;  // (gone while the folder was being opened)
   const wstring& dir_ = st->dir;
   HANDLE stopEvent_ = st->stop;
-  std::vector<BYTE> buf(64 * 1024);
-  OVERLAPPED ov{};
+  buf.resize(64 * 1024);
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   std::set<wstring> pending;
   uint64_t lastEvent = 0;
@@ -79,7 +95,6 @@ void Run(std::shared_ptr<WatchState> st) {
   };
   const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
                        FILE_NOTIFY_CHANGE_SIZE;
-  bool armed = false;
   bool stopped = false;
   for (;;) {
     if (!armed) {
@@ -132,11 +147,6 @@ void Run(std::shared_ptr<WatchState> st) {
     }
     if (pending.size() > 5000) flush();
   }
-  if (armed) {
-    CancelIoEx(handle, &ov);
-    DWORD b;
-    GetOverlappedResult(handle, &ov, &b, TRUE);
-  }
   if (!stopped) {
     // the folder went (deleted, renamed, the share dropped) or cannot be read: told once, as a change of the folder
     // itself
@@ -144,6 +154,5 @@ void Run(std::shared_ptr<WatchState> st) {
     pending.insert(dir_);
     flush();
   }
-  CloseHandle(handle);  // (now: it would keep a deleted folder pending)
 }
 }  // namespace

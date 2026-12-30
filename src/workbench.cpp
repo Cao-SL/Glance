@@ -156,7 +156,7 @@ bool Workbench::Create(int nCmdShow) {
   LoadTheme(ThemeSettingDark());
   WNDCLASSEXW wc{sizeof wc};
   wc.style = CS_DBLCLKS;
-  wc.lpfnWndProc = MainProc;
+  wc.lpfnWndProc = job::UiProc<MainProc>;
   wc.hInstance = g_hInst;
   wc.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
   wc.hIconSm = (HICON)LoadImageW(g_hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0);
@@ -185,6 +185,19 @@ bool Workbench::Create(int nCmdShow) {
   if (!hwnd) return false;
   dpi = WindowDpi(hwnd);
   InitRunOnUI(hwnd);
+  job::OnUiNoMemory([] {
+    if (g_wb && !g_wb->closing_ && settings::GetBool(L"files", L"backupUnsaved", true)) g_wb->BackupWrite();
+  }, [] {
+    if (!g_wb) return;
+    bool unsaved = false, safe = true;
+    for (auto& d : g_wb->docs_)
+      if (d->dirty) {
+        unsaved = true;
+        auto it = g_wb->backups_.find(d.get());
+        safe &= it != g_wb->backups_.end() && it->second.live;
+      }
+    g_wb->Notify(wstring(L"内存不足，操作没有完成。") + (!unsaved ? L"" : safe ? L"未保存的更改已备份。" : L"请尽快保存更改。"), 2);
+  });
   ApplyWindowDark(hwnd, g_theme.dark);
   LoadDarkApi();
   if (pSetPreferredAppMode) pSetPreferredAppMode(g_theme.dark ? 2 : 3);
@@ -797,7 +810,10 @@ Doc* Workbench::OpenNetFile(const wstring& path, int line, int col, EditorGroup*
     for (auto& g : groups_) g->DocLoaded(d.get());  // (now its view: text, image, hex or huge)
     UpdateTitle();
     UpdateStatus();
-  }, netio::WaitMs(false));
+  }, NoMemResult([r] {
+    r->hugeDoc = nullptr;
+    r->attr = INVALID_FILE_ATTRIBUTES, r->error = 0, r->err = kNoMemText;
+  }), netio::WaitMs(false));
   if (!late) {  // answered at once: as a local file
     if (r->attr != INVALID_FILE_ATTRIBUTES && (r->attr & FILE_ATTRIBUTE_DIRECTORY)) {
       OpenFolder(path);
@@ -931,6 +947,7 @@ void Workbench::OpenDiff(const wstring& path, bool staged) {
   if (!from.empty()) args += L" " + QuoteArg(old);  // (without it git shows the new name as an added file)
   // git's own diff text (binary content, a merge conflict, side by side switched off)
   auto unified = [this, path, staged, title](const ProcResult& r) {
+    if (TellNoMemory(r, L"无法读取差异")) return;
     if (r.out.empty()) {
       if (!r.ok() && !r.err.empty()) Notify(L"git diff 失败: " + Trim(Widen(r.err)), 2);
       else OpenFile(path, -1, -1, -1, false);
@@ -1044,7 +1061,7 @@ void Workbench::ReloadCompare(const DocPtr& d) {
     if (std::find(docs_.begin(), docs_.end(), d) == docs_.end()) return;  // the tab was closed meanwhile
     if (res->ok) ShowCompareRead(d, std::move(res->l), std::move(res->r), seq);  // (else: the texts are kept)
     if (!d->diffReads && std::exchange(d->diffReadAgain, false)) ReloadCompare(d);
-  }, 0);
+  }, kNoMemDone, 0);
 }
 
 DocPtr Workbench::OpenCompareSoon(const wstring& title, const wstring& leftLabel, const wstring& rightLabel,
@@ -1077,7 +1094,7 @@ DocPtr Workbench::OpenCompareSoon(const wstring& title, const wstring& leftLabel
       if (fresh) return;
     }
     if (!d->diffReads && std::exchange(d->diffReadAgain, false)) ReloadCompare(d);
-  }, netio::WaitMs(false));
+  }, kNoMemDone, netio::WaitMs(false));
   if (!late) {  // answered at once: as OpenCompare
     if (!res->ok) {
       if (failed) failed();
@@ -1275,6 +1292,9 @@ void Workbench::CompareWithSaved(Doc* which, bool conflict) {
             c->diffRight = DocText(doc.get());
             c->diffVersion++;
             for (auto& g : groups_) g->DiffRefresh(c.get());
+          }, [side] {
+            side->reading = false;
+            side->seen = 0;  // (read again at the next look)
           }, 0);
         }
         r = DocText(doc.get());
@@ -1288,7 +1308,7 @@ void Workbench::CompareWithSaved(Doc* which, bool conflict) {
       c->diffSourceStamp = d->version * 2 + (d->dirty ? 1 : 0);
       SetTimer(hwnd, TIMER_COMPARE, 500, nullptr);
       if (*late) Notify(L"已读取磁盘上的版本: " + PathName(path));
-    }, netio::WaitMs(false));
+    }, [] { TellNoMemory(L"无法比较"); }, netio::WaitMs(false));
     if (*late) Notify(L"正在读取磁盘上的版本（网络位置）: " + PathName(path) + L" …");
     return;
   }
@@ -1367,6 +1387,7 @@ static void OpenFileCommitDiff(const wstring& top, const FileRev& v, const wstri
   if (!v.orig.empty()) args += L" " + QuoteArg(v.orig);
   auto unified = [top, args, title, tip] {
     GitAsync(top, args, [title, tip](ProcResult s) {
+      if (TellNoMemory(s, L"无法读取差异")) return;
       if (s.out.empty()) g_wb->Notify(L"此文件在该提交中没有可显示的差异。", 1);
       else g_wb->OpenVirtual(title, s.out, L"diff", tip);
     });
@@ -1375,6 +1396,7 @@ static void OpenFileCommitDiff(const wstring& top, const FileRev& v, const wstri
   wstring before = v.orig.empty() ? v.name : v.orig, after = v.name, hash = v.hash, abbrev = v.abbrev;
   GitAsync(top, L"show " + QuoteArg(hash + L"^:" + before), [=](ProcResult a) {
     GitAsync(top, L"show " + QuoteArg(hash + L":" + after), [=](ProcResult b) {
+      if (TellNoMemory(a, L"无法读取差异") || TellNoMemory(b, L"无法读取差异")) return;
       // a side that does not exist (the commit added or deleted the file, or is the root commit) reads as empty
       string l, r;
       if ((!a.ok() && !b.ok()) || (a.ok() && !DecodeText(a.out, l)) || (b.ok() && !DecodeText(b.out, r))) return unified();
@@ -1403,6 +1425,7 @@ void Workbench::CompareWithRevisionOf(const wstring& path, const wstring& top, c
   wstring name = names[0];
   names.erase(names.begin());
   GitAsync(top, L"show " + QuoteArg(rev + L":" + name), [this, path, top, rev, name, names, label](ProcResult r) {
+    if (TellNoMemory(r, L"无法读取该版本")) return;
     // not there under this name: the file may have been renamed since — try the names it had before
     if (!r.ok()) return CompareWithRevisionOf(path, top, rev, names, label);
     string left;
@@ -1459,6 +1482,7 @@ void Workbench::FileHistory(bool compare) {
   if (!st->repo) return Notify(L"此文件不在 Git 仓库中。", 1);
   wstring top = st->top, path = d->path, rel = SlashPath(PathRel(path, top));
   GitAsync(top, kFileLogArgs + QuoteArg(rel), [this, top, path, rel, compare](ProcResult log) {
+    if (TellNoMemory(log, L"无法读取文件历史")) return;
     std::vector<FileRev> revs = ParseFileLog(log.out);
     auto commits = [this, top, path, compare](const std::vector<FileRev>& revs, std::vector<PickItem>& items, bool sep) {
       for (auto& v : revs) {
@@ -1483,13 +1507,14 @@ void Workbench::FileHistory(bool compare) {
     const wchar_t* refs = L"for-each-ref --count=200 --sort=-committerdate "
                           L"--format=%(refname)%09%(committerdate:relative)%09%(subject) refs/heads refs/remotes refs/tags";
     GitAsync(top, refs, [this, top, path, rel, revs, commits](ProcResult r) {
+      if (TellNoMemory(r, L"无法读取分支和标签")) return;
       std::vector<PickItem> items;
       // the file's path now, then every other path it had in its history (a branch or tag may predate a rename)
       std::vector<wstring> names{rel};
       for (auto& v : revs)
         for (auto* n : {&v.name, &v.orig})
           if (!n->empty() && std::find(names.begin(), names.end(), *n) == names.end()) names.push_back(*n);
-      auto ref = [&](const wstring& rev, const wstring& label, const wstring& desc, const wstring& detail) {
+      auto ref = [this, &top, &path, &names, &items](const wstring& rev, const wstring& label, const wstring& desc, const wstring& detail) {
         PickItem it;
         it.icon = ic::Branch;
         it.label = label;
@@ -1598,7 +1623,7 @@ void Workbench::OpenReviewDiff(const wstring& path) {
         if (r->ok) return OpenReviewText(path, r->text);
         if (r->exists) OpenFile(path, -1, -1, -1, false);
         else Notify(L"没有可显示的差异: " + PathName(path), 1);
-      }, netio::WaitMs(false));
+      }, [] { TellNoMemory(L"无法显示差异"); }, netio::WaitMs(false));
       if (*late) Notify(L"正在读取 " + PathName(path) + L"（网络位置）…");
     };
     auto sides = sbs ? review::SidesReader(path) : nullptr;
@@ -1778,7 +1803,7 @@ bool Workbench::SaveAll() {
 // Closing the window or the folder while files are being copied, moved, deleted or rewritten would cut the
 // operation off half-way (the worker threads die with the process), so it has to finish first.
 bool Workbench::BackgroundWorkBlocks(const wchar_t* what) {
-  const wchar_t* running = explorer->Busy() ? L"文件操作（复制 / 移动 / 删除）" : search->Replacing() ? L"跨文件替换"
+  const wchar_t* running = explorer->Busy() ? L"文件操作（复制 / 移动 / 删除）" : search->Replacing() ? search->RenamePreview(false) ? L"跨文件重命名" : L"跨文件替换"
                          : folderCmp->Copying() ? L"文件夹比较的复制" : nullptr;
   if (!running) return false;
   Ask(wstring(running) + L"仍在进行，请等它完成后再" + what + L"。", MB_OK | MB_ICONINFORMATION);
@@ -1852,7 +1877,7 @@ void Workbench::ReloadIfChanged(Doc* d, bool force, const uint64_t* knownTime, c
       DocPtr p = wd.lock();
       if (p && std::find(docs_.begin(), docs_.end(), p) != docs_.end() && IEq(p->path, path))
         ReloadIfChanged(p.get(), force, &st->first, &st->second);
-    }, 100);
+    }, kNoMemQuiet, 100);
     return;
   }
   auto diskSize = [&] { return knownSize ? *knownSize : FileSize(d->path); };
@@ -1956,7 +1981,7 @@ void Workbench::CheckFilesOnDisk() {
       if (d && std::find(docs_.begin(), docs_.end(), d) != docs_.end() && IEq(d->path, it.path)) ReloadIfChanged(d.get(), false, &it.time, &it.size);
     }
     if (std::exchange(diskCheckAgain_, false)) CheckFilesOnDisk();
-  }, 100);
+  }, [this] { diskCheckBusy_ = diskCheckAgain_ = false; }, 100);
 }
 
 // ---------------------------------------------------------------- code navigation
@@ -2178,6 +2203,9 @@ void Workbench::ProbeRoot(bool lost) {
       UpdateStatus();
     }
     SetTimer(hwnd, TIMER_ROOT, 5000, nullptr);
+  }, [this, dir] {  // (not looked at: asked again)
+    rootProbing_ = false;
+    if (IEq(dir, root)) SetTimer(hwnd, TIMER_ROOT, 5000, nullptr);
   });
 }
 
@@ -2285,6 +2313,12 @@ void Workbench::ConnectFolder(const wstring& dir, bool restoreSession, std::func
     }
     OpenFolderNow(dir, restoreSession);
     if (then) then(IEq(root, dir));
+  }, [this, gen, dir, late, after] {
+    if (gen != connectGen_) return;
+    std::function<void(bool)> then = StopConnecting();
+    if (!*late) then = after;
+    TellNoMemory((L"无法打开文件夹 " + dir).c_str());
+    if (then) then(false);
   });
   *late = pending;
   if (!pending) return;
@@ -2479,7 +2513,7 @@ wstring BackupRoot(const wstring& root) {
   return PathJoin(PathJoin(PathParent(settings::Path()), L"backups"), SessionSection(root).substr(8));
 }
 
-uint64_t TextHash(const string& s) {
+uint64_t TextHash(std::string_view s) {
   uint64_t h = 1469598103934665603ull;
   for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
   return h ^ s.size();
@@ -2499,7 +2533,7 @@ void RemoveBackupDir(const wstring& dir) {
 }
 
 bool BackupCandidate(const Doc* d) {
-  return d->dirty && d->kind == DocKind::Text && d->sdoc && !d->loading && !d->readOnly && !d->binary;
+  return d->dirty && d->kind == DocKind::Text && d->sdoc && !d->loading && !d->readOnly && !d->binary && !d->partial;
 }
 }  // namespace
 
@@ -2548,48 +2582,60 @@ DocPtr Workbench::BackupUntitled(const wstring& path, const wstring& langId) {
   return doc;
 }
 
+// (also when memory has run out, job::OnUiNoMemory: the texts are not copied, and one that cannot be written keeps
+// the backup it has)
 void Workbench::BackupWrite() {
-  bool changed = false;
-  std::unordered_set<Doc*> live;
-  for (auto& d : docs_) {
-    if (!BackupCandidate(d.get())) continue;
-    string text = DocText(d.get());
-    if (text.size() > kBackupMax) continue;
-    uint64_t h = TextHash(text);
-    auto it = backups_.find(d.get());
-    if (it != backups_.end() && it->second.hash == h) {
-      live.insert(d.get());
-      continue;
+  auto write = [&](Doc* d) {  // false: no backups at all
+    auto it = backups_.find(d);
+    if (it != backups_.end()) it->second.live = true;  // (first: whatever fails below, the backup it has stays)
+    Sci& s = HelperSci();
+    s(SCI_SETDOCPOINTER, 0, d->sdoc);
+    ScopeExit off([&] { s(SCI_SETDOCPOINTER, 0, 0); });
+    const size_t len = (size_t)s(SCI_GETLENGTH);
+    if (len > kBackupMax) {
+      if (it != backups_.end()) it->second.live = false;
+      return true;
     }
+    const char* p = (const char*)s(SCI_GETCHARACTERPOINTER);
+    if (!p) return true;
+    const std::string_view text(p, len);
+    const uint64_t h = TextHash(text);
+    if (it != backups_.end() && it->second.hash == h) return true;
     if (backupDir_.empty()) {
       wstring dir = PathJoin(BackupRoot(root), Format(L"%u-%llu", GetCurrentProcessId(), GetTickCount64()));
       SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
       // no sharing: while this handle is open nobody else can open the file, which is how another window
       // (or the next start) tells a live session from a dead one
       backupLock_ = CreateFileW(PathJoin(dir, L"lock").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (backupLock_ == INVALID_HANDLE_VALUE) return;  // settings folder not writable: no backups
+      if (backupLock_ == INVALID_HANDLE_VALUE) return false;  // settings folder not writable: no backups
       backupDir_ = dir;
     }
-    int id = it != backups_.end() ? it->second.id : ++backupSeq_;
-    if (!WriteAtomic(PathJoin(backupDir_, Format(L"%d.txt", id)), text)) {
-      if (it != backups_.end()) live.insert(d.get());  // keep the previous backup rather than none
-      continue;
-    }
-    backups_[d.get()] = {h, id};
-    live.insert(d.get());
-    changed = true;
+    // (listed before its file is written: a file nobody knows of would come back as a text of its own. One that is not
+    // written is taken off the list again below, unless there is an earlier one: that is kept)
+    if (it == backups_.end()) it = backups_.emplace(d, BackupEntry{0, ++backupSeq_}).first;
+    if (!WriteAtomic(PathJoin(backupDir_, Format(L"%d.txt", it->second.id)), text)) return true;
+    it->second.hash = h;
+    it->second.live = true;
+    backupIndexDue_ = true;
+    return true;
+  };
+  for (auto& [d, e] : backups_) e.live = false;
+  for (auto& d : docs_) {
+    bool on = true;
+    if (BackupCandidate(d.get())) job::Try([&] { on = write(d.get()); });
+    if (!on) return;
   }
   for (auto it = backups_.begin(); it != backups_.end();) {
-    if (live.count(it->first)) {
+    if (it->second.live) {
       ++it;
       continue;
     }
     // saved, closed, or its changes undone
     DeleteFileW(PathJoin(backupDir_, Format(L"%d.txt", it->second.id)).c_str());
     it = backups_.erase(it);
-    changed = true;
+    backupIndexDue_ = true;
   }
-  if (!changed) return;
+  if (!backupIndexDue_) return;
   if (backups_.empty()) return BackupClear();
   string index;
   for (auto& d : docs_) {
@@ -2599,6 +2645,7 @@ void Workbench::BackupWrite() {
              "\t" + Narrow(d->lang ? d->lang->id : L"") + "\n";
   }
   WriteAtomic(PathJoin(backupDir_, L"index.tsv"), index);
+  backupIndexDue_ = false;
 }
 
 void Workbench::BackupClear() {
@@ -2607,6 +2654,7 @@ void Workbench::BackupClear() {
   if (!backupDir_.empty()) RemoveBackupDir(backupDir_);
   backupDir_.clear();
   backups_.clear();
+  backupIndexDue_ = false;
 }
 
 void Workbench::BackupAdopt() {
@@ -3322,6 +3370,10 @@ void Workbench::EncodingMenu() {
   }
 }
 
+void TellNoMemory(const wchar_t* what) {
+  if (g_wb) g_wb->Notify((what ? what : L"操作没有完成") + wstring(L": ") + kNoMemText, 2);
+}
+
 void Workbench::Notify(const wstring& msg, int level) {
   if (status) status->SetMessage(msg, level, level ? 9000 : 4500);
 }
@@ -3393,7 +3445,7 @@ bool Workbench::Prompt(const wstring& title, const wstring& label, wstring& valu
   static bool reg = false;
   if (!reg) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc = PromptProc;
+    wc.lpfnWndProc = job::UiProc<PromptProc>;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"GlancePrompt";
@@ -4399,6 +4451,18 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
       RECT s{r.left, r.top, r.left + MulDiv(r.right - r.left, nd, od), r.top + MulDiv(r.bottom - r.top, nd, od)};
       SendMessageW(f.found, WM_DPICHANGED, MAKEWPARAM(nd, nd), (LPARAM)&s);
     }
+  } else if (cmd == L"dpi") {  // dpi <n>: as if the window was moved to a monitor with that DPI (own drawing, like --test-dpi=)
+    const float was = dpi;
+    const int nd = _wtoi(arg.c_str());
+    if (nd < 96 || nd > 480) out = L"error: dpi 96..480";
+    else {
+      g_testDpi = (float)nd;
+      RECT r;
+      GetWindowRect(hwnd, &r);
+      RECT s{r.left, r.top, r.left + (LONG)((r.right - r.left) * nd / was), r.top + (LONG)((r.bottom - r.top) * nd / was)};
+      SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(nd, nd), (LPARAM)&s);
+      EnumChildWindows(hwnd, [](HWND h, LPARAM) -> BOOL { return SendMessageW(h, WM_DPICHANGED_AFTERPARENT, 0, 0), TRUE; }, 0);
+    }
   } else if (cmd == L"patch") {  // patch <file>: applies the patch text in a file, as if it were on the clipboard
     string raw;
     if (ReadAll(arg, raw, 64u << 20)) patch::Apply(Widen(raw));
@@ -4558,6 +4622,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     out = lhist::Remote(arg.substr(0, s1), s1 == wstring::npos ? L"" : Trim(arg.substr(s1 + 1)));
   }
   else if (cmd == L"autosave") out = autosave::Remote(arg);
+  else if (cmd == L"mem") out = job::Remote(arg);  // mem state|fail|over|ui|off (job.cpp: memory that runs out, a test hook)
   else if (cmd == L"net") out = netio::Remote(arg);  // net state|delay <ms> (netio.h; the delay is a test hook)
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
   else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
@@ -4622,6 +4687,10 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       } else if (wp == TIMER_COMPARE) {
         RefreshBufferCompares();
       } else if (wp == TIMER_BACKUP) {
+        job::KeepReserve();
+        if (job::PaintFailed()) RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        if (job::UiMissed()) Notify(L"内存不足，操作没有完成。", 2);
+        git::RefreshLost();
         BackupUnsaved();
       } else if (wp == TIMER_ROOT) {
         ProbeRoot(false);
@@ -4652,6 +4721,8 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COPYDATA: {
       if (closing_) return 0;  // (sent while the windows are being destroyed: the helper editor may be gone)
       auto* cd = (COPYDATASTRUCT*)lp;
+      std::optional<job::Critical> hook;  // (the test hook that refuses this thread's memory can be ended again)
+      if (cd->dwData == 2 && std::wstring_view((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t)).find(L"\nmem ") != std::wstring_view::npos) hook.emplace();
       wstring data((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
       auto parts = Split(data, L'\n');
       if (cd->dwData == 1) {  // args: cwd \n arg \n arg...
@@ -4679,8 +4750,11 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_QUERYENDSESSION:
       // Windows is shutting down or restarting: nobody gets asked, so keep the unsaved changes for next time
-      BackupUnsaved();
-      SaveSession();
+      {
+        job::Critical c;
+        BackupUnsaved();
+        SaveSession();
+      }
       return TRUE;
     case WM_CLOSE: {
       // Asked again (from the taskbar) while a question of ours is open: that one is answered first. Its caller is

@@ -628,6 +628,8 @@ T Check::MacroType(ExprId e) {
     return Make(std::move(t));
   }
   if (n == "dbg" && args.size() == 1) return args[0];
+  if (n == "option_env") return MakeKnown("core::option::Option", {str()});
+  if (n == "pin" && args.size() == 1) return MakeKnown("core::pin::Pin", {MakeRef(args[0], true)});
   if (n == "format_args") return MakeKnown("core::fmt::Arguments", {});
   if (n == "ready" && args.size() == 1) {
     const T t = Shallow(args[0]);

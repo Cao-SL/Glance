@@ -118,6 +118,7 @@ class EditorGroup : public Pane {
   // autoSave (autosave.h): 0 by hand, 1 after a delay (the text is written as it is: no save-time fixes), 2 on a
   // focus / window change or a close (fixes apply). An auto-save never asks: a problem is reported once.
   bool Save(Doc* d, bool saveAs, int autoSave = 0);
+  bool SaveNow(Doc* d, bool saveAs, int autoSave);  // (Save, which turns a lack of memory into a failed save)
   void Reload(Doc* d);
   void SetLanguage(const Lang* l);
   void SetEol(int eol);

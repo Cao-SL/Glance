@@ -346,6 +346,10 @@ bool WriteAtomic(const wstring& path, std::string_view data, wstring* err) {
   wstring tmp = path + L".glance-tmp";
   HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
+    if (const DWORD e = GetLastError(); e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_OUTOFMEMORY || e == ERROR_NO_SYSTEM_RESOURCES || e == ERROR_COMMITMENT_LIMIT) {
+      if (err) *err = LastErrorText(e);  // (not in place: that could end half way for the same reason)
+      return false;
+    }
     // Directory may not allow new files; try writing in place.
     h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -369,8 +373,8 @@ bool WriteAtomic(const wstring& path, std::string_view data, wstring* err) {
   DWORD e = GetLastError();
   CloseHandle(h);
   if (!ok) {
-    if (err) *err = LastErrorText(e);
     if (!tmp.empty()) DeleteFileW(tmp.c_str());
+    if (err) *err = LastErrorText(e);
     return false;
   }
   if (tmp.empty()) return true;
@@ -379,7 +383,9 @@ bool WriteAtomic(const wstring& path, std::string_view data, wstring* err) {
   }
   if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
   e = GetLastError();
-  DeleteFileW(tmp.c_str());
   if (err) *err = LastErrorText(e);
+  // (ReplaceFileW can fail with the old file gone already: then this is the only copy)
+  if (IsFile(path)) DeleteFileW(tmp.c_str());
+  else if (err) *err += L"（内容保留在 " + tmp + L"）";
   return false;
 }

@@ -193,6 +193,9 @@ void DiffView::Names(const At& at, DWORD waitMs, std::function<void(std::vector<
         syms_[ver] = job->syms;
         done(std::move(job->locs));
       },
+      [alive = alive_, wdoc = std::weak_ptr<Doc>(doc_), done] {
+        if (*alive && !wdoc.expired()) done({});
+      },
       waitMs);
 }
 

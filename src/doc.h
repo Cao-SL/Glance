@@ -38,6 +38,7 @@ struct Doc {
   bool readOnly = false;
   bool plain = false;    // large file: no lexing/folding
   bool loading = false;  // background load in progress
+  bool partial = false;  // memory ran out while its text was put in: never saved (a reload puts it right)
   bool deleted = false;  // file removed on disk
   bool noLineNumbers = false;  // no line number margin (a log filter view shows the source's numbers in its text)
   uint64_t mtime = 0, size = 0;

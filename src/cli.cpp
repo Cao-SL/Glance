@@ -638,7 +638,7 @@ void Execute(const std::vector<wstring>& args) {
     foldercmp::Compare(one[L"left"], one[L"right"]);
     if (w && g_wb->folderCmp && g_wb->folderCmp->Active()) {
       g_waits.push_back(w);
-      if (!g_folderPoll) g_folderPoll = SetTimer(nullptr, 0, 500, PollFolderCompare);
+      if (!g_folderPoll) g_folderPoll = SetTimer(nullptr, 0, 500, job::UiTimer<PollFolderCompare>);
       g_wb->Notify(Head(w->from) + L"正在等待：关闭文件夹比较后返回" + Tail(w->from) + L"。");
       return;
     }
@@ -785,7 +785,7 @@ wstring WriteKeys(const std::vector<std::tuple<wstring, bool, wstring>>& items) 
 
 void RunWrite(std::vector<std::tuple<wstring, bool, wstring>> items, wstring done, std::function<void()> after) {
   g_setupBusy = true;
-  std::thread([items = std::move(items), done = std::move(done), after = std::move(after)] {
+  StartJob([items = std::move(items), done = std::move(done), after = std::move(after)] {
     wstring err = WriteKeys(items);
     RunOnUI([err, done, after] {
       g_setupBusy = false;
@@ -793,7 +793,10 @@ void RunWrite(std::vector<std::tuple<wstring, bool, wstring>> items, wstring don
       if (after) after();
       g_wb->Notify(done);
     });
-  }).detach();
+  }, [] {
+    g_setupBusy = false;  // (some of them may be written: nothing of it is taken as done)
+    g_wb->Ask(L"设置 git 失败:\n\n内存不足。可能只写入了其中一部分，请重新运行此命令。", MB_OK | MB_ICONERROR);
+  });
 }
 
 wstring ConfigWhere() {
@@ -860,7 +863,7 @@ void SetupGit() {
   if (g_setupBusy) return g_wb->Notify(L"正在设置 git，请稍候。");
   g_setupBusy = true;
   g_wb->Notify(L"正在读取 git 设置…");
-  std::thread([] {
+  StartJob([] {
     auto keys = Desired();
     wstring err;
     bool ok = ReadKeys(keys, err);
@@ -869,7 +872,10 @@ void SetupGit() {
       if (!ok) return g_wb->Ask(L"无法读取 git 设置:\n\n" + err, MB_OK | MB_ICONERROR), void();
       SetupGitAsk(keys);
     });
-  }).detach();
+  }, [] {
+    g_setupBusy = false;
+    TellNoMemory(L"无法读取 git 设置");
+  });
 }
 }  // namespace
 

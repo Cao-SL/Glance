@@ -700,13 +700,13 @@ void DiffView::StartSyntax(const string* oldL, const string* oldR) {
   synCancel_ = cancel;
   synPending_ = true;
   auto alive = alive_;
-  std::thread([jobs, cancel, alive, this, gen] {
+  StartJob([jobs, cancel, alive, this, gen] {
     auto t0 = NowMs();
     auto res = std::make_shared<std::vector<std::pair<int, std::vector<uint8_t>>>>();
     bool ok = true;
     for (auto& j : *jobs) {
       std::vector<uint8_t> st;
-      if (ok && lexstyle::Run(j.lex, j.text, st, cancel.get())) res->push_back({j.side, std::move(st)});
+      if (ok && lexstyle::Run(std::exchange(j.lex, nullptr), j.text, st, cancel.get())) res->push_back({j.side, std::move(st)});
       else if (ok) ok = false;  // (Run released the lexer)
       else if (j.lex) j.lex->Release();
     }
@@ -716,7 +716,13 @@ void DiffView::StartSyntax(const string* oldL, const string* oldR) {
     RunOnUI([res, alive, this, gen, ms] {
       if (*alive) SynFinished(gen, *res, ms);
     });
-  }).detach();
+  }, [jobs, alive, this, gen] {  // (without colours)
+    for (auto& j : *jobs)
+      if (j.lex) j.lex->Release();
+    if (!*alive || gen != synGen_) return;
+    synPending_ = false;
+    synCancel_.reset();
+  });
 }
 
 void DiffView::SynFinished(uint64_t gen, std::vector<std::pair<int, std::vector<uint8_t>>>& res, int ms) {
@@ -1938,7 +1944,7 @@ void DiffView::StartHunkOp(HunkAct a, hunk::Request q, int oldB0) {
   Doc* doc = doc_.get();
   wstring path = q.path;
   auto alive = alive_;
-  std::thread([q = std::move(q), alive, this, a, path, doc, oldB0] {
+  StartJob([q = std::move(q), alive, this, a, path, doc, oldB0] {
     auto res = std::make_shared<hunk::Result>(hunk::Apply(q));
     RunOnUI([res, alive, this, a, path, doc, oldB0] {
       if (*alive) return HunkFinished(a, path, doc, oldB0, *res);
@@ -1948,7 +1954,11 @@ void DiffView::StartHunkOp(HunkAct a, hunk::Request q, int oldB0) {
         git::Refresh(g_wb->root);
       }
     });
-  }).detach();
+  }, [alive, this, a, path, doc, oldB0] {
+    hunk::Result res;
+    res.status = hunk::Result::Failed, res.message = L"操作失败: 内存不足";
+    if (*alive) HunkFinished(a, path, doc, oldB0, res);
+  });
 }
 
 // ---------------------------------------------------------------- selected lines

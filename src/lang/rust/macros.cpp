@@ -17,6 +17,13 @@ std::shared_ptr<const MacroDef> Check::DefOf(const Item& m) {
   const Info* in = File(m.f);
   const Decl x = D(m);
   if (in && x.kind == DeclKind::Macro && !(x.flags & F_ByPath) && x.body.len) {
+    const auto at = std::lower_bound(in->macros.begin(), in->macros.end(), m.d);
+    const size_t nth = at != in->macros.end() && *at == m.d ? at - in->macros.begin() : in->macros.size();
+    if (nth < in->macros.size()) {
+      std::shared_lock l(in->kept.mu);
+      if (nth < in->kept.defs.size()) d = in->kept.defs[nth].lock();
+      if (d) return defs_[KeyOf(m)] = d;
+    }
     const wstring path = PathOf(m.f), key = path + L"#d" + std::to_wstring(x.nameSpan.pos);
     const auto& u = PathUnder(path, ws.Root()) ? in->u : nullptr;
     if (!store->FindDef(key, u, d)) {
@@ -26,6 +33,11 @@ std::shared_ptr<const MacroDef> Check::DefOf(const Item& m) {
         d = ReadMacro(std::move(s), in->S(x.name));
       }
       store->KeepDef(key, u, d);
+    }
+    if (d && nth < in->macros.size()) {
+      std::unique_lock l(in->kept.mu);
+      if (in->kept.defs.empty()) in->kept.defs.resize(in->macros.size());
+      in->kept.defs[nth] = d;
     }
   }
   return defs_[KeyOf(m)] = d;
@@ -101,16 +113,24 @@ const Check::Reach& Check::ReachOf(const Item& macro, int depth) {
   return reach_[KeyOf(macro)] = std::move(r);
 }
 
+const std::vector<string>& Check::ImplMacros(uint32_t hash, sv name, const Items& files) {
+  const uint64_t key = Mix(hash, Hash(name));
+  if (auto it = implMacros_.find(key); it != implMacros_.end()) return it->second;
+  std::vector<string> names;
+  for (auto& i : files) {
+    const Info* in = File(i.f);
+    if (!in || in->macros.empty() || Stop() || names.size() > 60) continue;
+    for (DeclId d : in->macros)
+      if (const auto m = DefOf({Item::Decl, i.f, d}); m && m->gives & MacroDef::Impl && m->Has(hash) && std::find(names.begin(), names.end(), m->name) == names.end()) names.push_back(m->name);
+  }
+  return implMacros_[key] = std::move(names);
+}
+
 bool Check::HasIdent(FileId f, uint32_t hash) {
-  auto [it, fresh] = idents_.try_emplace(f);
-  if (fresh)
-    if (const Info* in = File(f)) {
-      auto& v = it->second;
-      v.reserve(in->u->idents.size());
-      for (Atom a : in->u->idents) v.push_back(Hash(Plain(in->S(a))));
-      std::sort(v.begin(), v.end());
-    }
-  return std::binary_search(it->second.begin(), it->second.end(), hash);
+  const Info* in = File(f);
+  if (!in) return false;
+  if (!in->calls.empty()) return std::binary_search(in->idents.begin(), in->idents.end(), hash);
+  return std::any_of(in->u->idents.begin(), in->u->idents.end(), [&](Atom a) { return Hash(Plain(in->S(a))) == hash; });
 }
 
 bool Check::MayGive(FileId f, uint32_t import, uint32_t name, uint32_t what) {
@@ -222,9 +242,15 @@ uint32_t Check::ImportAt(FileId f, uint32_t call) {
   return kNone;
 }
 
-Check::Check(const Workspace& w, FileId f, uint32_t call, const std::atomic<bool>* cancel) : ws(w), cancel_(cancel), body_(kNone) {
+Check::Check(const Workspace& w, const Call& k, const std::atomic<bool>* cancel) : ws(w), cancel_(cancel), body_(kNone) {
   project = Project::For(ws.Root());
   store = Store::Get();
+  if (k.len) {
+    Body(k);
+    return;
+  }
+  const FileId f = k.f;
+  const uint32_t call = k.at;
   const uint32_t import = ImportAt(f, call);
   if (import == kNone) return;
   auto x = ExpandCall(f, import, true);
@@ -243,7 +269,7 @@ Check::Check(const Workspace& w, FileId f, uint32_t call, const std::atomic<bool
   body_ = id, b_ = made.in.get();
 }
 
-bool Check::CallsOf(const Item& macro, size_t limit, std::vector<Call>& out) {
+bool Check::CallsOf(const Item& macro, size_t limit, std::vector<Call>& out, std::vector<string>* through) {
   const auto def = DefOf(macro);
   if (!def) return true;
   std::vector<string> names{def->name};
@@ -279,7 +305,7 @@ bool Check::CallsOf(const Item& macro, size_t limit, std::vector<Call>& out) {
       if (std::find(files.begin(), files.end(), m.f) != files.end()) break;
       files.push_back(m.f);
     }
-    if (auto c = project->Get(CrateOf(macro.f)))
+    if (auto c = CrateBy(CrateOf(macro.f)))
       if (auto x = store->IndexOf(*c, cancel_)) {
         std::vector<uint32_t> v;
         for (auto& i : x->impls)
@@ -306,6 +332,7 @@ bool Check::CallsOf(const Item& macro, size_t limit, std::vector<Call>& out) {
       more(f, names[n]), calls(f);
     }
   }
+  if (through) *through = std::move(names);
   return all;
 }
 
@@ -424,6 +451,7 @@ Check::Spot Check::SpotOf(const Item& i) {
       s.name = s.whole = {r->pos, n};
       return s;
     }
+  if (v.import == kNone) return s.f = v.f, s.name = s.whole = {v.pos, 0}, s;
   const Import& m = File(v.f)->u->imports[v.import];  // (its name is put together somewhere: the call)
   s.f = v.f, s.name = m.moduleSpan, s.whole = m.span;
   return s;

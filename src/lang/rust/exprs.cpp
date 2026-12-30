@@ -1016,6 +1016,9 @@ bool Parser::MacroArgs(uint32_t open, std::string_view name, std::vector<uint32_
   const bool format = OneOf(name, {"println", "print", "eprintln", "eprint", "format", "write", "writeln", "panic", "todo", "unimplemented", "unreachable", "assert",
                                    "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "format_args", "error", "warn", "info", "debug",
                                    "trace", "log", "anyhow", "bail", "ensure", "format_err", "span", "event"});
+  // While one of these is typed (n.kids. and nothing yet), its arguments are expressions all the same.
+  const bool sure = format || OneOf(name, {"matches", "assert_matches", "debug_assert_matches", "vec", "dbg"});
+  auto good = [&] { return u_.errors == errors || (sure && (u_.errors = errors, true)); };
   if (OneOf(name, {"matches", "assert_matches", "debug_assert_matches"})) {
     ExprId v = ParseExpr();
     if (!v || !Accept(T_Comma)) return false;
@@ -1026,7 +1029,7 @@ bool Parser::MacroArgs(uint32_t open, std::string_view name, std::vector<uint32_
     EndVisible(mark, Tok(limit_).pos);
     args.push_back(v);
     if (Accept(T_Comma) && i_ < limit_) return false;
-    return u_.errors == errors && i_ >= limit_;
+    return i_ >= limit_ && good();
   }
   bool text = false;
   while (i_ < limit_ && !Stop()) {
@@ -1039,13 +1042,13 @@ bool Parser::MacroArgs(uint32_t open, std::string_view name, std::vector<uint32_
     }
     if (Is(T_String) && format && !text && (IsAt(i_ + 1, T_Comma) || i_ + 1 >= limit_)) text = true, FormatNames(toks_[i_], args);
     const ExprId e = ParseExpr();
-    if (!e || u_.errors != errors) return false;
+    if (!e || (u_.errors != errors && !sure)) return false;
     args.push_back(e);
     if (i_ >= limit_) break;
     if (!Accept(T_Comma) && !Accept(T_Semi) && !Accept(T_FatArrow)) return false;
   }
   EndVisible(mark, std::max(Tok(limit_).pos, start + 1));
-  return u_.errors == errors;
+  return good();
 }
 
 // println!("{name} {0:>width$}"): the variables in it.

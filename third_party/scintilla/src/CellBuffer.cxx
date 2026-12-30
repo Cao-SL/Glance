@@ -420,6 +420,14 @@ const char *CellBuffer::InsertString(Sci::Position position, const char *s, Sci:
 	// InsertString and DeleteChars are the bottleneck though which all changes occur
 	const char *data = s;
 	if (!readOnly) {
+		// Glance: what a large text needs comes first, before the undo history knows of it.
+		substance.Reserve(insertLength);
+		if (hasStyles) {
+			style.Reserve(insertLength);
+		}
+		if (insertLength > 0x10000) {
+			plv->AllocateLines(Lines() + std::count(s, s + insertLength, '\n') + std::count(s, s + insertLength, '\r') + 1);
+		}
 		if (collectingUndo) {
 			// Save into the undo/redo stack, but only the characters - not the formatting
 			// This takes up about half load time

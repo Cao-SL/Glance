@@ -114,7 +114,7 @@ string Binder::Describe(const Member& m) {
     return r;
   };
   auto typed = [&] {  // the type of a variable; an unknown one that was not written: var
-    if (d.type) return ShowType(s, d.type, d.flags & F_Static ? nullptr : m.site);
+    if (d.type && !(d.kind == DeclKind::Local && IsVal(s, d.type))) return ShowType(s, d.type, d.flags & F_Static ? nullptr : m.site);
     const Ty t = DeclType(m.sym);
     return t->kind == TyKind::Unknown ? string("var") : Show(t);
   };

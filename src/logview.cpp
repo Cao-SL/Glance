@@ -50,10 +50,12 @@ struct HelperOn {
   explicit HelperOn(intptr_t doc) : h(HelperSci()) {
     prev = h(SCI_GETDOCPOINTER);
     h(SCI_ADDREFDOCUMENT, 0, prev);
+    job::OnThrow back([&] { h(SCI_RELEASEDOCUMENT, 0, prev); });
     h(SCI_SETDOCPOINTER, 0, doc);
   }
   ~HelperOn() {
-    h(SCI_SETDOCPOINTER, 0, prev);
+    job::Critical c;
+    job::Try([&] { h(SCI_SETDOCPOINTER, 0, prev); });  // (else it stays with this one: whoever needs it sets it anyway)
     h(SCI_RELEASEDOCUMENT, 0, prev);
   }
 };
@@ -67,9 +69,13 @@ void AppendToDoc(intptr_t sdoc, std::string_view u) {
   bool ro = h(SCI_GETREADONLY) != 0;
   h(SCI_SETREADONLY, 0);
   h(SCI_SETUNDOCOLLECTION, 0);
+  h(SCI_SETSTATUS, SC_STATUS_OK);
   h(SCI_APPENDTEXT, u.size(), (sptr_t)u.data());
+  const bool noMemory = h(SCI_GETSTATUS) == SC_STATUS_BADALLOC;
+  h(SCI_SETSTATUS, SC_STATUS_OK);
   h(SCI_SETUNDOCOLLECTION, 1);
   h(SCI_SETREADONLY, ro);
+  if (noMemory) throw std::bad_alloc();
 }
 
 sptr_t DocLength(intptr_t sdoc) {
@@ -394,7 +400,7 @@ struct Follow {
   TextFormat fmt;
   string carry, head, tail;
   string docTail;  // the end of the document's text (UTF-8) when rebased: checked against the file once
-  std::thread th;
+  job::Thread th;
   // UI thread
   uint64_t appliedSize = 0, appliedMtime = 0;
   TextFormat appliedFmt;
@@ -567,7 +573,8 @@ std::shared_ptr<Follow> StartFollow(const DocPtr& d, bool autoMode) {
   f->wasDirty = !Clean(d.get());
   Rebase(*f, d.get());
   f->suspended = f->wasDirty;
-  f->th = std::thread([f] { WorkerProc(f); });
+  f->th = job::Thread([f] { WorkerProc(f); });
+  if (!f->th.joinable()) return nullptr;
   g_follows.push_back(f);
   std::erase_if(g_optOut, [&](auto& w) { return w.expired() || w.lock() == d; });
   EnsureTimer();
@@ -734,6 +741,8 @@ bool Poll(Follow& f, Result& r, bool kicked) {
 }
 
 void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r);
+void ApplyLost(const std::shared_ptr<Follow>& f);
+void Release(Follow& f);
 
 void WorkerProc(std::shared_ptr<Follow> f) {
   uint64_t lastPost = 0;
@@ -752,15 +761,25 @@ void WorkerProc(std::shared_ptr<Follow> f) {
       f->cv.wait_for(l, std::chrono::milliseconds(100 - since), [&] { return f->stop.load(); });
       if (f->stop) break;
     }
-    auto r = std::make_shared<Result>();
-    if (!Poll(*f, *r, kicked)) continue;
-    {
-      std::lock_guard l(f->mu);
-      if (f->stop || f->gen != r->gen) continue;
-      f->inflight = true;
-    }
-    lastPost = NowMs();
-    RunOnUI([f, r] { Apply(f, r); });
+    const bool read = job::Try([&] {
+      auto r = std::make_shared<Result>();
+      if (!Poll(*f, *r, kicked)) return;
+      std::function<void()> apply = [f, r] {
+        if (!job::Try([&] { Apply(f, r); })) ApplyLost(f);
+      };
+      {
+        std::lock_guard l(f->mu);
+        if (f->stop || f->gen != r->gen) return;
+        f->inflight = true;
+      }
+      job::OnThrow undo([&] { Release(*f); });
+      lastPost = NowMs();
+      RunOnUI(std::move(apply));
+    });
+    if (read) continue;
+    std::unique_lock l(f->mu);  // no memory for it: read again in a while
+    f->kick |= kicked;
+    f->cv.wait_for(l, std::chrono::seconds(1), [&] { return f->stop.load(); });
   }
   f->done = true;
 }
@@ -782,6 +801,20 @@ std::vector<EditorGroup*> AtEndViews(Follow& f, Doc* d) {
   }
   if (f.autoMode && !f.engaged && !v.empty()) f.engaged = true;
   return v;
+}
+
+// No memory to put a result in: the document may hold a part of it, so the file is read again whole.
+void ApplyLost(const std::shared_ptr<Follow>& f) {
+  if (DocPtr d = f->doc.lock(); d && d->kind == DocKind::Text && Clean(d.get())) d->partial = true;
+  if (f->pending) Bury(std::move(f->pending));
+  f->pendingResult.reset();
+  {
+    std::lock_guard l(f->mu);
+    f->gen++;
+    f->forceReplace = f->forceReplace || !f->huge;
+    f->inflight = false;
+  }
+  job::UiNoMemory();
 }
 
 void SwapHuge(const std::shared_ptr<Follow>& f, HugeDoc* expect);
@@ -843,6 +876,7 @@ void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r) {
       same = p && memcmp(p, r->utf8.data(), r->utf8.size()) == 0;
     }
     if (same) {
+      d->partial = false;
       d->size = r->newOffset;
       d->mtime = r->mtime;
       d->diskConflict = false;
@@ -882,8 +916,11 @@ void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r) {
       bool ro = h(SCI_GETREADONLY) != 0;
       h(SCI_SETREADONLY, 0);
       h(SCI_SETUNDOCOLLECTION, 0);
+      h(SCI_SETSTATUS, SC_STATUS_OK);
       h(SCI_CLEARALL);
       h(SCI_APPENDTEXT, r->utf8.size(), (sptr_t)r->utf8.data());
+      d->partial = h(SCI_GETSTATUS) == SC_STATUS_BADALLOC;
+      h(SCI_SETSTATUS, SC_STATUS_OK);
       h(SCI_SETUNDOCOLLECTION, 1);
       h(SCI_EMPTYUNDOBUFFER);
       h(SCI_SETSAVEPOINT);
@@ -891,6 +928,7 @@ void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r) {
       h(SCI_SETEOLMODE, r->fmt.eol);
     }
     d->version++;
+    if (d->partial) throw std::bad_alloc();
     diag::TextReplaced(d.get());
     bookmarks::TextReplaced(d.get());
     d->fmt = r->fmt;
@@ -1145,7 +1183,7 @@ struct Job {
   std::atomic<uint64_t> progress{0};
   uint64_t total = 1, started = 0;
   bool incremental = false;
-  std::thread th;
+  job::Thread th;
 };
 
 struct Filter {
@@ -1385,7 +1423,17 @@ bool StartJob(const std::shared_ptr<Filter>& f, bool incremental) {
   uint64_t budgetLines = f->matches < kMaxFilterLines ? kMaxFilterLines - f->matches : 0;
   uint64_t budgetBytes = f->outBytes < kMaxFilterBytes ? kMaxFilterBytes - f->outBytes : 0;
   std::weak_ptr<Filter> wf = f;
-  job->th = std::thread(JobProc, wf, job, f->jobGen, f->m, snap, huge, f->doneLines, f->numW, budgetLines, budgetBytes);
+  auto lost = [wf, gen = f->jobGen] {
+    auto f = wf.lock();
+    if (!f || gen != f->jobGen) return;
+    TellNoMemory(L"筛选没有完成");
+    FilterDone(f, gen, 0, false, false, false, true);
+  };
+  job->th = job::Thread([=, m = f->m, gen = f->jobGen, from = f->doneLines, numW = f->numW] {
+    if (!job::Try([&] { JobProc(wf, job, gen, m, snap, huge, from, numW, budgetLines, budgetBytes); })) RunOnUI(lost);
+    job->done = true;
+  });
+  if (!job->th.joinable()) job->done = true, RunOnUI(lost);
   EnsureTimer();
   return true;
 }
@@ -1415,7 +1463,11 @@ void FilterBatch(const std::shared_ptr<Filter>& f, uint64_t gen, const std::shar
     for (int i = 0; i < g_wb->GroupCount(); i++)
       if (ShowsText(g_wb->Group(i), v.get()) && TextAtEnd(g_wb->Group(i)->sci)) atEnd.push_back(g_wb->Group(i));
   uint64_t before = v->version;
-  AppendToDoc(v->sdoc, b->text);
+  if (!job::Try([&] { AppendToDoc(v->sdoc, b->text); })) {  // no memory for more: it ends here
+    TellNoMemory(L"筛选没有完成");
+    if (f->job) f->job->cancel = true;
+    return FilterDone(f, gen, 0, false, false, false, true);
+  }
   if (v->version == before) v->version++;
   f->matches += b->count;
   f->outBytes += b->text.size();
@@ -1690,7 +1742,7 @@ class FilterBar : public Pane {
         });
       Invalidate();
     };
-    SetWindowSubclass(input->hwnd, &FilterBar::AltKeys, 0x4C46, (DWORD_PTR)this);
+    SetWindowSubclass(input->hwnd, &job::UiSubclass<&FilterBar::AltKeys>, 0x4C46, (DWORD_PTR)this);
     return true;
   }
 
@@ -2031,7 +2083,7 @@ void CALLBACK TickProc(HWND, UINT, UINT_PTR, DWORD) { Tick(); }
 
 void EnsureTimer() {
   if (g_timerOn || !g_mainHwnd) return;
-  g_timerOn = SetTimer(g_mainHwnd, kTimer, 100, TickProc) != 0;
+  g_timerOn = SetTimer(g_mainHwnd, kTimer, 100, job::UiTimer<TickProc>) != 0;
 }
 
 // A view of a followed document after it was shown or moved: at the end or not (paused), the caret parked.
@@ -2445,7 +2497,7 @@ void Shutdown() {
   // A reader may be stuck in CreateFile / ReadFile (a file on a share that stopped answering): its I/O is cancelled,
   // and what does not finish within ~2 s is let go (detached) rather than holding the window open.
   struct T {
-    std::thread* th;
+    job::Thread* th;
     const std::atomic<bool>* done;
   };
   std::vector<T> all;

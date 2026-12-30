@@ -43,7 +43,7 @@ sv Check::NameOf(const Item& i) {
       const Info* p = File(m.f);
       return p && m.d < p->u->decls.size() ? sv(p->S(p->u->decls[m.d].name)) : sv();
     }
-    auto c = project->Get(h.crate);
+    auto c = CrateBy(h.crate);
     return c ? sv(c->name) : sv();
   }
   const Info* in = File(i.f);
@@ -88,10 +88,11 @@ const Check::Home& Check::HomeOf(FileId f) {
   const wstring path = PathOf(f), dir = PathParent(path), name = PathName(path);
   const std::vector<uint32_t> crates = project->CratesOf(path);
   for (uint32_t c : crates)
-    if (IEq(project->Get(c)->root, path)) {
+    if (IEq(CrateBy(c)->root, path)) {
       h.crate = c, h.done = true;
       return homes_[f] = h;
     }
+  Store::ParentOf was, keep;
   auto from = [&](const wstring& parent) {  // does it have a `mod x;` for this file?
     if (IEq(parent, path) || !project->Exists(parent)) return false;
     const FileId p = ws.FileAt(parent);
@@ -99,9 +100,15 @@ const Check::Home& Check::HomeOf(FileId f) {
     if (!in) return false;
     const Home up = HomeOf(p);
     if (up.crate == kNone) return false;  // (a circle)
+    if (was.path.size() && in->u == was.u.lock() && was.dir == up.dirMod) {
+      h.crate = up.crate, h.parent = {Item::Decl, p, was.in}, h.decl = was.decl, h.dirMod = was.dirMod, h.included = was.included, h.done = true;
+      return true;
+    }
+    keep = {parent, in->u, kNone, kNone, true, false, up.dirMod};
     for (uint32_t k : in->includes)
       if (IEq(IncludePath(*in, k, parent), path)) {
         h.crate = up.crate, h.parent = {Item::Decl, p, in->u->imports[k].scope}, h.done = h.included = true;
+        keep.in = h.parent.d, keep.included = true;
         return true;
       }
     DeclId found = kNone;
@@ -119,33 +126,41 @@ const Check::Home& Check::HomeOf(FileId f) {
     if (found == kNone) return false;
     h.crate = up.crate, h.parent = ModuleOf(p, in->u->decls[found].parent), h.decl = found, h.done = true;
     h.dirMod = in->u->decls[found].type || IEq(name, L"mod.rs");
+    if (h.parent.f == p) keep.in = h.parent.d, keep.decl = found, keep.dirMod = h.dirMod;
+    else keep.u.reset();
     return true;
   };
-  wstring was;
-  if (store->Parent(path, was) && from(was)) return homes_[f] = h;
+  if (store->Parent(path, was)) {
+    const wstring at = was.path;
+    if (from(at)) {
+      if (!keep.path.empty()) store->SetParent(path, std::move(keep));
+      return homes_[f] = h;
+    }
+    was = {};
+  }
   wstring base = IEq(name, L"mod.rs") ? PathParent(dir) : dir;
   for (int up = 0; up < 4 && !h.done && base.size() > 3; up++) {
     std::vector<wstring> tries{PathJoin(base, L"mod.rs"), base + L".rs", PathJoin(base, L"lib.rs"), PathJoin(base, L"main.rs")};
     for (uint32_t c : crates)
-      if (const wstring& r = project->Get(c)->root; IEq(PathParent(r), base)) tries.push_back(r);
+      if (const wstring& r = CrateBy(c)->root; IEq(PathParent(r), base)) tries.push_back(r);
     for (auto& t : tries)
       if (from(t)) {
-        store->SetParent(path, t);
+        store->SetParent(path, std::move(keep));
         return homes_[f] = h;
       }
     base = PathParent(base);
   }
   for (uint32_t c : crates) {  // #[path]
-    auto x = store->IndexOf(*project->Get(c), cancel_);
+    auto x = store->IndexOf(*CrateBy(c), cancel_);
     if (!x) break;
     for (auto& k : x->files)
       if (k.parent != kNone && IEq(k.path, path) && from(x->files[k.parent].path)) {
-        store->SetParent(path, x->files[k.parent].path);
+        store->SetParent(path, std::move(keep));
         return homes_[f] = h;
       }
   }
   for (uint32_t c : crates)
-    if (auto x = project->Get(c); x->name == "serde_core" && IEq(name, L"mod.rs") && IEq(PathParent(dir), PathParent(x->root)) && (IEq(PathName(dir), L"de") || IEq(PathName(dir), L"ser"))) {
+    if (auto x = CrateBy(c); x->name == "serde_core" && IEq(name, L"mod.rs") && IEq(PathParent(dir), PathParent(x->root)) && (IEq(PathName(dir), L"de") || IEq(PathName(dir), L"ser"))) {
       h = {c, RootOf(c), kNone, true, true};
       return homes_[f] = h;
     }
@@ -189,10 +204,39 @@ Item Check::FindIncluded(FileId f, uint32_t import) {
   return {Item::Decl, to, kNone};
 }
 
+const Crate* Check::CrateBy(uint32_t id) {
+  if (id == kNone) return nullptr;
+  if (id >= crates_.size()) crates_.resize(id + 16);
+  CrateNow& k = crates_[id];
+  if (!k.asked) {
+    k.c = project->Get(id);
+    k.asked = k.c != nullptr;
+    if (k.c) k.own = PathUnder(k.c->root, ws.Root());
+  }
+  return k.c.get();
+}
+
+bool Check::OwnFile(FileId f) {
+  auto [it, fresh] = ownFiles_.try_emplace(f, false);
+  if (fresh) it->second = PathUnder(PathOf(f), ws.Root());
+  return it->second;
+}
+
+FileId Check::IndexFile(const CrateIndex& x, uint32_t file) {
+  constexpr FileId kUnknown = kNone - 1;
+  auto& v = indexFiles_[&x];
+  if (v.empty()) v.resize(x.files.size(), kUnknown);
+  return v[file] == kUnknown ? v[file] = ws.FileAt(x.files[file].path) : v[file];
+}
+
 Item Check::RootOf(uint32_t crate) {
-  auto c = project->Get(crate);
+  const Crate* c = CrateBy(crate);
   if (!c) return {};
-  const FileId f = ws.FileAt(c->root);
+  if (!crates_[crate].rooted) {
+    const FileId f = ws.FileAt(c->root);
+    crates_[crate].root = f, crates_[crate].rooted = true;
+  }
+  const FileId f = crates_[crate].root;
   if (f == kNone) return {};
   Home& h = homes_[f];
   if (!h.done) h = {crate, {}, kNone, true, true};
@@ -306,7 +350,7 @@ Tri Check::Cfg(FileId f, uint32_t from, uint32_t to) {
 bool Check::NoStd(uint32_t crate) {
   auto [it, fresh] = noStd_.try_emplace(crate, false);
   if (!fresh) return it->second;
-  auto c = project->Get(crate);
+  auto c = CrateBy(crate);
   if (!c || c->std) return false;
   const Item root = RootOf(crate);
   auto text = root ? TextOf(root.f) : nullptr;
@@ -336,7 +380,12 @@ Tri Check::On(const Item& i) {
   if (!(x.flags & F_Cfg)) return Tri::Yes;
   auto [it, fresh] = live_.try_emplace(Key(i), Tri::Maybe);
   if (!fresh) return it->second;
-  const Tri on = Cfg(i.f, x.span.pos, x.nameSpan.len ? x.nameSpan.pos : x.span.end());
+  const Info* in = IsMade(i.f) ? nullptr : File(i.f);
+  const uint64_t of = in ? Mix(project->Id(), CrateOf(i.f)) : 0;
+  Tri on;
+  if (in && in->Cfg(i.d, of, on)) return live_[Key(i)] = on;
+  on = Cfg(i.f, x.span.pos, x.nameSpan.len ? x.nameSpan.pos : x.span.end());
+  if (in && TextOf(i.f)) in->KeepCfg(i.d, of, on);
   return live_[Key(i)] = on;
 }
 
@@ -356,6 +405,9 @@ Tri Check::OnImport(FileId f, uint32_t import) {
   const uint64_t key = Mix(Mix(5, f), import);
   auto [it, fresh] = live_.try_emplace(key, Tri::Maybe);
   if (!fresh) return it->second;
+  const Info* in = IsMade(f) ? nullptr : File(f);
+  const uint64_t of = in ? Mix(project->Id(), CrateOf(f)) : 0;
+  if (Tri on; in && in->Cfg(import | Info::kImport, of, on)) return live_[key] = on;
   // (the attributes are in front of its span)
   auto text = TextOf(f);
   if (!text) return Tri::Maybe;
@@ -373,7 +425,9 @@ Tri Check::OnImport(FileId f, uint32_t import) {
     if (!p || (*text)[p - 1] != '#') break;
     from = p - 1;
   }
-  return live_[key] = Cfg(f, from, m.span.pos);
+  const Tri on = Cfg(f, from, m.span.pos);
+  if (in) in->KeepCfg(import | Info::kImport, of, on);
+  return live_[key] = on;
 }
 
 // Types that core makes with macros in a file: f: 0 NonZero<d>, 1 Atomic<d>, 2 an iterator of &str, 3 one of (usize, &str).
@@ -540,7 +594,7 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
     auto at = std::lower_bound(v.begin(), v.end(), h, [](auto& a, uint32_t q) { return a.name < q; });
     for (auto k = at; k != v.end() && k->name == h && k->depth == at->depth; ++k)
       if (NameOf(k->item) == name) Put(r, k->item);
-    auto c = project->Get(mine);
+    auto c = CrateBy(mine);
     if (r.empty() && c) {
       if (PathUnder(c->root, ws.Root())) {
         std::vector<DeclRef> v;
@@ -568,7 +622,7 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
     }
   };
   const bool std = [&] {
-    auto c = project->Get(mine);
+    auto c = CrateBy(mine);
     return c && c->std;
   }();
   if (std) exported();
@@ -618,11 +672,11 @@ void Check::InModule(const Item& m0, sv name, uint8_t ns, const Item& from, Item
     }
   }
   if (r.empty() && ns & N_Type && !IsMade(m.f))
-    if (auto c = project->Get(mine); c && c->std && m.d == kNone) Put(r, MadeByCore(name, PathOf(m.f)));
+    if (auto c = CrateBy(mine); c && c->std && m.d == kNone) Put(r, MadeByCore(name, PathOf(m.f)));
   if (!std) exported();
   // The roots of serde and serde_core are the body of a macro. Everybody uses them, so what is in it is said here.
   if (r.empty() && m.d == kNone)
-    if (auto c = project->Get(mine); c && c->pkg && (c->name == "serde" || c->name == "serde_core") && IEq(c->root, PathOf(m.f))) {
+    if (auto c = CrateBy(mine); c && c->pkg && (c->name == "serde" || c->name == "serde_core") && IEq(c->root, PathOf(m.f))) {
       if (c->name == "serde") {
         if (const uint32_t o = project->Extern(mine, "serde_core"); o != kNone) InModule(RootOf(o), name, ns, {}, r, depth + 1);
       } else if (ns & N_Type) {
@@ -668,9 +722,18 @@ void Check::UseTarget(FileId f, uint32_t import, uint8_t ns, Items& out, int dep
 }
 
 // ---------------------------------------------------------------- names from the inside out
+bool Check::SameHand(uint32_t a, uint32_t b) {
+  if (!IsMade(body_)) return true;
+  const Expansion& x = *MadeBy(body_).x;
+  const auto *p = x.Around(a), *q = x.Around(b);
+  return !p || !q || p->ctx == q->ctx;
+}
+
 Item Check::LocalAt(sv name, uint32_t pos) {
   if (!b_) return {};
   const Info& in = *b_;
+  const Expansion* made = IsMade(body_) ? MadeBy(body_).x.get() : nullptr;
+  const Expansion::Run* run = made ? made->Around(pos) : nullptr;
   DeclId fn = kNone;  // locals do not reach into functions
   for (DeclId d = ScopeAt(in, pos); d != kNone; d = in.u->decls[d].parent)
     if (const Decl& x = in.u->decls[d]; (IsFn(x.kind) && x.name) || x.kind == DeclKind::Variable || x.kind == DeclKind::Field || IsImpl(x)) {
@@ -682,11 +745,14 @@ Item Check::LocalAt(sv name, uint32_t pos) {
   DeclId best = kNone;
   for (auto it = std::lower_bound(in.locals.begin(), in.locals.end(), std::make_pair(h, 0u)); it != in.locals.end() && it->first == h; ++it) {
     const Decl& x = in.u->decls[it->second];
-    if (x.span.pos < from || !x.visible.has(pos) || in.S(x.name) != name) continue;
+    if (x.span.pos < from || !x.visible.has(pos) || in.S(x.name) != name || (run && !SameHand(x.nameSpan.pos, pos))) continue;
     if (best != kNone && in.u->decls[best].flags & x.flags & F_Cfg && On({Item::Decl, body_, best}) == Tri::Yes && On({Item::Decl, body_, it->second}) != Tri::Yes)
       continue;  // #[cfg(a)] let x = ..; #[cfg(not(a))] let x = ..;
     if (best == kNone || !(x.flags & F_Off) || in.u->decls[best].flags & F_Off) best = it->second;
   }
+  if (best == kNone && run && run->ctx)  // in a macro that is defined in the function: what is seen from there
+    for (auto& r : made->runs)
+      if (r.pos == run->pos && !r.ctx && r.src == run->src) return LocalAt(name, r.at);
   return best == kNone ? Item() : Item{Item::Decl, body_, best};
 }
 
@@ -739,6 +805,7 @@ void Check::Visible(const Item& scope, sv name, uint8_t ns, uint32_t pos, Items&
       }
     }
     if (!out.empty()) return;
+    if (const Item o = OuterOf(scope.f, d)) return Visible(o, name, ns, MadeBy(scope.f).pos, out);
   }
   InModule(module, name, ns, module, out);
   if (ns & N_Type && !out.empty() && std::all_of(out.begin(), out.end(), [](auto& i) { return i.k == Item::Use; })) {  // use smallvec::{smallvec};
@@ -752,7 +819,7 @@ void Check::Visible(const Item& scope, sv name, uint8_t ns, uint32_t pos, Items&
     External(scope.f, name, out);
     if (!out.empty()) return;
   }
-  auto c = project->Get(crate);
+  auto c = CrateBy(crate);
   if (!c) return;
   if (ns & N_Macro) {
     if (const Item root = CrateRoot(scope.f))
@@ -769,7 +836,7 @@ void Check::Visible(const Item& scope, sv name, uint8_t ns, uint32_t pos, Items&
   const bool bare = ns & N_Macro && NoStd(crate);
   InModule(prelude && !bare ? prelude : Known("core::prelude::rust_2021"), name, ns, module, out);
   if (!out.empty()) return;
-  if (ns & N_Macro) InModule(RootOf(project->Std(bare ? "core" : "std")), name, ns, module, out);
+  if (ns & N_Macro) InModule(RootOf(StdCrate(bare ? "core" : "std")), name, ns, module, out);
   if (ns & N_Type)
     for (uint32_t p = 0; p < P_Count; p++)
       if (name == kPrims[p]) return Put(out, {Item::Prim, kNone, p});
@@ -797,6 +864,24 @@ Item Check::FindMacro(sv name, const Item& scope, uint32_t pos) {
   // macro_rules! counts from where it stands on
   FileId f = scope.f;
   const uint32_t h = Hash(Plain(name));
+  // Where no macro of this file can be meant, the place in it makes no difference.
+  uint64_t key = 0;
+  if (const Info* in = File(f)) {
+    auto it = std::lower_bound(in->names.begin(), in->names.end(), std::make_pair(h, 0u));
+    const bool none = in->macroUse.empty() && (it == in->names.end() || it->first != h);
+    if (none && (scope.d == kNone || IsMod(in->u->decls[scope.d]) || IsImpl(in->u->decls[scope.d]))) key = Mix(Mix(std::hash<sv>()(name), f), scope.d);
+  }
+  if (key)
+    if (auto it = macroUp_.find(key); it != macroUp_.end()) return it->second;
+  const uint32_t circles = circles_;
+  const Item r = FindMacro0(name, scope, pos);
+  if (key && !Stop() && circles == circles_) macroUp_[key] = r;
+  return r;
+}
+
+Item Check::FindMacro0(sv name, const Item& scope, uint32_t pos) {
+  FileId f = scope.f;
+  const uint32_t h = Hash(Plain(name));
   for (int n = 0; f != kNone && n < 20; n++) {
     const Info* in = File(f);
     if (!in) break;
@@ -817,10 +902,10 @@ Item Check::FindMacro(sv name, const Item& scope, uint32_t pos) {
     }
     if (best != kNone) return {Item::Decl, f, best};
     // #[macro_use] mod x; in front of it
-    for (DeclId d = 0; d < in->u->decls.size(); d++) {
+    for (DeclId d : in->macroUse) {
       const Decl& x = in->u->decls[d];
       if (x.span.pos > pos) break;
-      if (x.kind != DeclKind::Namespace || (x.flags & (F_MacroUse | F_NoBody | F_Off)) != (F_MacroUse | F_NoBody) || !around(x.parent)) continue;
+      if (!around(x.parent)) continue;
       const Item m = ModuleFile({Item::Decl, f, d});
       if (m.d != kNone) continue;
       if (const Item r = MacroOf(m.f, name, 0)) return r;
@@ -828,6 +913,10 @@ Item Check::FindMacro(sv name, const Item& scope, uint32_t pos) {
     const Home& home = HomeOf(f);
     if (!home.parent) break;
     const Item m = ModOf(home);
+    if (IsMade(f) && MadeBy(f).import == kNone) {  // (a function: right there)
+      pos = MadeBy(f).pos, f = MadeBy(f).f;
+      continue;
+    }
     f = home.parent.f;
     if (const Info* p = File(f)) pos = !m ? kNone - 1 : IsMade(m.f) ? p->u->imports[MadeBy(m.f).import].span.pos : p->u->decls[m.d].span.pos;
   }
@@ -934,7 +1023,7 @@ bool Check::Resolve(const Path& p, const Item& scope, uint8_t ns, uint32_t pos, 
     const uint8_t n = last ? (uint8_t)N_Type : ns;
     if (p.segs.empty()) return out.items = {CrateRoot(scope.f)}, true;  // use ::*
     if (p.global) {
-      auto c = project->Get(CrateOf(scope.f));
+      auto c = CrateBy(CrateOf(scope.f));
       if (c && c->edition < 2018) InModule(CrateRoot(scope.f), name, n, module, cur, depth + 1);
       if (cur.empty()) External(scope.f, name, cur);
     } else if (name == "crate") {
@@ -965,7 +1054,7 @@ bool Check::Resolve(const Path& p, const Item& scope, uint8_t ns, uint32_t pos, 
       if (!last && ns == N_Macro) {
         Put(cur, FindMacro(name, scope, pos));
       } else {
-        auto c = project->Get(CrateOf(scope.f));
+        auto c = CrateBy(CrateOf(scope.f));
         const bool old = c && c->edition < 2018 && depth && in == File(scope.f) && [&] {  // a path of a use declaration
           auto it = std::upper_bound(in->u->imports.begin(), in->u->imports.end(), pos, [](uint32_t q, const Import& m) { return q < m.span.pos; });
           return it != in->u->imports.begin() && (it - 1)->span.has(pos);
@@ -1084,7 +1173,7 @@ Item Check::Known(const char* path) {
   if (!fresh) return it->second;
   sv s(path);
   const size_t c = s.find("::");
-  Item at = RootOf(project->Std(s.substr(0, c)));
+  Item at = RootOf(StdCrate(s.substr(0, c)));
   s = c == s.npos ? sv() : s.substr(c + 2);
   while (at && !s.empty()) {
     const size_t z = s.find("::");

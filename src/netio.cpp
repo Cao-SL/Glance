@@ -79,7 +79,7 @@ uint64_t SaveBegin(const DocPtr& d, const wstring& target, DWORD waited) {
   w.raw = d.get();
   w.target = target;
   w.show = NowMs() + (waited < 150 ? 150 - waited : 0);
-  if (waited < 150) SetTimer(g_mainHwnd, kShowTimer, 160 - waited, ShowTick);
+  if (waited < 150) SetTimer(g_mainHwnd, kShowTimer, 160 - waited, job::UiTimer<ShowTick>);
   g_writes.push_back(std::move(w));
   if (g_wb) g_wb->UpdateStatus();
   return g_seq;
@@ -218,8 +218,8 @@ bool WaitSaves(const std::vector<Doc*>* docs) {
   g_waitDone = false;
   g_waitDlg = nullptr;
   g_waitPending = pending;
-  SetTimer(g_mainHwnd, kWaitTimer, 100, WaitTick);
-  g_waitHook = SetWindowsHookExW(WH_CBT, WaitHook, nullptr, GetCurrentThreadId());
+  SetTimer(g_mainHwnd, kWaitTimer, 100, job::UiTimer<WaitTick>);
+  g_waitHook = SetWindowsHookExW(WH_CBT, job::UiHook<WaitHook>, nullptr, GetCurrentThreadId());
   g_wb->Ask((net ? L"正在保存到网络位置:" : L"正在保存:") + names +
                 (net ? L"\n\n保存完成后会自动继续。网络很慢或已断开时可能要等几十秒。\n" : L"\n\n保存完成后会自动继续。\n") +
                 L"“停止等待”: 先回到编辑器，保存仍在后台进行，完成或失败时会在状态栏提示。",

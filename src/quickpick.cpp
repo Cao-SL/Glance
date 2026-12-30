@@ -263,7 +263,7 @@ void QuickPick::FilterFiles(const wstring& text, int gotoLine) {
 void QuickPick::StartQuery(std::shared_ptr<FileQuery> q) {
   // What is listed stays until the results are here (tens of milliseconds, with hundreds of thousands of files).
   pending_ = q;
-  std::thread([this, q]() mutable {
+  StartJob([this, q]() mutable {
     if (!q->Run()) return;
     RunOnUI([this, q] {
       if (pending_ != q) return;  // (typed on, or closed)
@@ -276,7 +276,11 @@ void QuickPick::StartQuery(std::shared_ptr<FileQuery> q) {
         ListKey(vk);
       }
     });
-  }).detach();
+  }, [this, q] {
+    if (pending_ != q) return;
+    CancelQuery();
+    TellNoMemory(L"没有得到匹配项");
+  });
 }
 
 PickItem QuickPick::FileItem(const wstring& rel, const wstring& full, int gotoLine) const {

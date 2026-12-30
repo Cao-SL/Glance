@@ -89,7 +89,7 @@ void MarkdownView::ZoomDecode() {
   std::weak_ptr<int> alive = alive_;
   wstring path = z.path;
   uint64_t old = z.px ? z.stamp : 0;
-  std::thread([this, alive, seq, path, old] {
+  StartJob([this, alive, seq, path, old] {
     uint64_t stamp = FileStamp(path);
     std::shared_ptr<ImageView::Pixels> px;
     wstring err;
@@ -111,7 +111,12 @@ void MarkdownView::ZoomDecode() {
       }
       Invalidate();
     });
-  }).detach();
+  }, [this, alive, seq] {
+    if (alive.expired() || !zv_ || zv_->decodeSeq != seq) return;
+    zv_->decoding = false;
+    zv_->decodeErr = kNoMemText;
+    Invalidate();
+  });
 }
 
 void MarkdownView::ZoomImageChanged(const wstring& path) {

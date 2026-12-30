@@ -162,6 +162,18 @@ struct Ask {
   }
 };
 
+// A question that got no memory: `empty` gives the answer there is then (never a part of one), `what` tells the user.
+bool g_noMemory = false;
+NoMem Failed(const Ask& a, std::function<void()> empty, const wchar_t* what = nullptr) {
+  return [cancel = a.cancel, empty = std::move(empty), what] {
+    if (*cancel) return;
+    g_noMemory = true;
+    ScopeExit end([] { g_noMemory = false; });
+    empty();
+    if (what) TellNoMemory(what);
+  };
+}
+
 // UI thread: what a question needs; false when no resolver takes it.
 bool Begin(int kind, const std::vector<DocState>& docs, const wstring& path, uint32_t pos, Ask& a) {
   const DocState* of = nullptr;
@@ -230,7 +242,7 @@ void Fresh(const DocsFn& docs, const wstring& path, std::function<void(bool)> th
         }
         if (!g_lastAsk) g_lastAsk = GetTickCount64();  // (so that Idle gives it back)
         then(true);
-      },
+      }, [then] { then(false); },
       0);
 }
 
@@ -323,7 +335,7 @@ void ResolveTones(const std::shared_ptr<ToneJob>& job) {
       else if (job->news) job->news(false, false);
     });
   };
-  std::thread([a, words, view, known, post]() mutable {
+  StartJob([a, words, view, known, post]() mutable {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     LARGE_INTEGER f, t0, posted, now;
     QueryPerformanceFrequency(&f);
@@ -381,7 +393,7 @@ void ResolveTones(const std::shared_ptr<ToneJob>& job) {
     QueryPerformanceCounter(&now);
     post(part, true, complete, asked, fromKnown, ms(t0, now));
     a.ws.reset();
-  }).detach();
+  }, [job] { EndToneJob(job, false); });
 }
 
 void StartToneJob(const std::shared_ptr<ToneJob>& job) {
@@ -425,7 +437,7 @@ void StartToneJob(const std::shared_ptr<ToneJob>& job) {
           }
           if (job->news) job->news(false, false);
           if (!job->over) ResolveTones(job);
-        },
+        }, [job] { EndToneJob(job, false); },
         0);
   });
 }
@@ -526,7 +538,9 @@ void SignatureHelp(const DocsFn& docs, const wstring& path, uint32_t pos, bool m
         },
         [a, help, found, done, mine] {
           if (!*mine && !*a.cancel) done(*found ? help : nullptr, false);
-        },
+        }, Failed(a, [done, mine] {
+          if (!*mine) done(nullptr, false);
+        }),
         0);
   });
 }
@@ -560,7 +574,7 @@ bool Targets(Jump what, const std::vector<DocState>& docs, const wstring& path, 
       },
       [a, out, done] {
         if (!*a.cancel) done(std::move(*out));
-      },
+      }, Failed(a, [done] { done({}); }, L"跳转没有完成"),
       waitMs);
 }
 
@@ -587,7 +601,7 @@ bool Members(const std::vector<DocState>& docs, const wstring& path, uint32_t po
       },
       [a, out, done] {
         if (!*a.cancel) done(std::move(*out));
-      },
+      }, Failed(a, [done] { done({}); }),
       waitMs);
 }
 
@@ -600,7 +614,7 @@ bool Hover(const std::vector<DocState>& docs, const wstring& path, uint32_t pos,
   return RunSoon([a, info, ok]() mutable { *ok = a.Open() && a.sema->Hover(a.q, *info); },
                  [a, info, ok, done] {
                    if (!*a.cancel) done(*ok, info->token.pos, info->token.len, std::move(info->text), std::move(info->doc));
-                 },
+                 }, Failed(a, [done] { done(false, 0, 0, {}, {}); }),
                  waitMs);
 }
 
@@ -637,7 +651,7 @@ bool AskReferences(const std::vector<DocState>& docs, const wstring& path, uint3
       },
       [a, out, more, found, done] {
         if (!*a.cancel) done(std::move(*out), *more, *found);
-      },
+      }, Failed(a, [done] { done({}, true, true); }, L"查找引用没有完成"),
       waitMs);
 }
 }  // namespace
@@ -696,7 +710,11 @@ bool Hierarchy(Hier what, const std::vector<DocState>& docs, const Loc& at, bool
       },
       [a, out, done] {
         if (!*a.cancel) done(std::move(*out));
-      },
+      }, Failed(a, [done] {
+        HierAnswer none;
+        none.noMemory = true;
+        done(std::move(none));
+      }, L"查找没有完成"),
       waitMs);
 }
 
@@ -713,12 +731,14 @@ bool Work(const std::vector<DocState>& docs, const wstring& path, uint32_t pos, 
                  [a, ran, done] {
                    g_lastAsk = GetTickCount64();  // (it may have taken a while)
                    if (!*a.cancel) done(*ran);
-                 },
+                 }, Failed(a, [done] { done(false); }),
                  waitMs);
 }
 
 void CancelWork() {
   if (g_cancel[7]) *g_cancel[7] = true;
 }
+
+bool NoMemory() { return g_noMemory; }
 
 }  // namespace lang::service

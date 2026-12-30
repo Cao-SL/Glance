@@ -370,6 +370,7 @@ std::shared_ptr<Result> Scan(const wstring& left, const wstring& right, const Op
   p.toCompare = (int64_t)todo.size();
   p.phase = 1;
   std::atomic<size_t> next{0};
+  std::atomic<bool> noMemory{false};
   auto work = [&] {
     try {
       for (;;) {
@@ -383,15 +384,16 @@ std::shared_ptr<Result> Scan(const wstring& left, const wstring& right, const Op
         p.compared++;
       }
     } catch (...) {
-      p.cancel = true;
+      noMemory = p.cancel = true;
     }
   };
   unsigned hw = std::thread::hardware_concurrency();
   size_t threads = std::min<size_t>(todo.size(), std::clamp(hw, 4u, 8u));
-  std::vector<std::thread> pool;
-  for (size_t t = 1; t < threads; t++) pool.emplace_back(work);
+  job::Crew pool;
+  for (size_t t = 1; t < threads; t++) pool.Add(work);
   work();
-  for (auto& t : pool) t.join();
+  pool.Join();
+  if (noMemory) throw std::bad_alloc();
   if (p.cancel) {
     r->cancelled = true;
     return r;
@@ -467,6 +469,9 @@ wstring CopyOne(const wstring& src, const wstring& dst, bool& kept, bool& recycl
     DeleteFileW(Ext(tmp).c_str());
     return L"复制失败: " + err;
   }
+  ScopeExit drop([&] {  // (and not one that is left over)
+    if (tmp.size()) job::Critical(), DeleteFileW(Ext(tmp).c_str());
+  });
   SetFileAttributesW(Ext(tmp).c_str(), GetFileAttributesW(Ext(tmp).c_str()) & ~FILE_ATTRIBUTE_READONLY);
   bool ok = exists ? ReplaceFileW(Ext(dst).c_str(), Ext(tmp).c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0
                    : false;
@@ -476,7 +481,10 @@ wstring CopyOne(const wstring& src, const wstring& dst, bool& kept, bool& recycl
     DeleteFileW(Ext(tmp).c_str());
     return L"写入失败: " + err;
   }
-  if (sa & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(Ext(dst).c_str(), GetFileAttributesW(Ext(dst).c_str()) | FILE_ATTRIBUTE_READONLY);
+  tmp.clear();
+  job::Try([&] {  // (it is written: nothing makes it a failure any more)
+    if (sa & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(Ext(dst).c_str(), GetFileAttributesW(Ext(dst).c_str()) | FILE_ATTRIBUTE_READONLY);
+  });
   return L"";
 }
 
@@ -544,6 +552,10 @@ void Compare(const wstring& leftIn, const wstring& rightIn) {
     settings::Set(L"folderCompare", L"lastRight", right);
     g_wb->ShowSideView(SideView::FolderCompare, false, true);
     v->Start(left, right);
+  }, [my] {
+    if (my != gen) return;
+    g_wb->EndWait(std::exchange(wait, 0));
+    TellNoMemory(L"无法比较文件夹");
   });
   if (!pending) return;
   wstring slow = IsNetworkPath(right) && !IsNetworkPath(left) ? right : left;
@@ -734,7 +746,7 @@ void FolderCompareView::Launch() {
   wstring l = left_, r = right_;
   Options o = opt_;
   auto alive = alive_;
-  std::thread([this, p, gen, l, r, o, alive] {
+  StartJob([this, p, gen, l, r, o, alive] {
     std::shared_ptr<Result> res;
     try {
       res = Scan(l, r, o, *p);
@@ -746,7 +758,12 @@ void FolderCompareView::Launch() {
     RunOnUI([this, gen, res, alive] {
       if (*alive) Apply(gen, res);
     });
-  }).detach();
+  }, [this, gen, alive, l, r, o] {
+    auto res = std::make_shared<Result>();
+    res->left = l, res->right = r, res->opt = o;
+    res->error = L"无法比较: 内存不足";
+    if (*alive) Apply(gen, res);
+  });
   Invalidate();
 }
 
@@ -1247,24 +1264,19 @@ void FolderCompareView::CopyEntries(std::vector<int> entries, bool toRight, bool
   std::vector<Entry> before;
   for (auto& it : items) before.push_back(res->entries[it.idx]);
   int skipped = (int)dirty.size();
-  std::thread([this, items, before, alive, prog, l, r, o, res, toRight, skipped] {
-    std::vector<Out> outs;
+  // every file's outcome has its place before anything is written: one not reached says so
+  auto outs = std::make_shared<std::vector<Out>>();
+  for (size_t i = 0; i < items.size(); i++) outs->push_back({items[i].idx, before[i], items[i].rel, items[i].dst, L"未复制 (内存不足)"});
+  StartJob([items, outs, prog, l, r, o] {
     for (size_t i = 0; i < items.size(); i++) {
-      Out out;
-      out.idx = items[i].idx;
-      out.rel = items[i].rel;
-      out.dst = items[i].dst;
-      try {
-        out.err = CopyOne(items[i].src, items[i].dst, out.kept, out.recycled);
-        out.e = Reclassify(l, r, before[i], o);
-      } catch (...) {
-        out.err = L"复制时出错";
-        out.e = before[i];
-      }
-      outs.push_back(std::move(out));
+      Out& out = (*outs)[i];
+      if (!job::Try([&] { out.err = CopyOne(items[i].src, items[i].dst, out.kept, out.recycled); }) && out.recycled)
+        job::Try([&] { out.err += L"，原文件在回收站"; });
+      job::Try([&] { out.e = Reclassify(l, r, out.e, o); });
       ++*prog;
     }
-    RunOnUI([this, outs, alive, res, toRight, skipped] {
+  }, [this, outsp = outs, alive, res, toRight, skipped] {
+      auto& outs = *outsp;
       if (!*alive) return;
       copying_ = false;
       if (!scanning_) KillTimer(hwnd, kTimerProgress);
@@ -1302,8 +1314,7 @@ void FolderCompareView::CopyEntries(std::vector<int> entries, bool toRight, bool
       }
       note_ = msg.substr(0, msg.find(L'\n'));
       g_wb->Notify(msg, failed.empty() ? 0 : 2);
-    });
-  }).detach();
+  }, kNoMemDone);
 }
 
 // ---------------------------------------------------------------- options

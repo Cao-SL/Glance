@@ -8,6 +8,8 @@ namespace {
 
 constexpr size_t kMaxTokens = 1500000;  // written in one expansion, all steps together
 constexpr size_t kMaxText = 4u << 20;
+constexpr size_t kBodyTokens = 60000, kBodiesTokens = 400000;  // for one call in a function, for all of them
+constexpr uint32_t kBodyCalls = 1500;
 constexpr uint32_t kMaxCalls = 6000, kMaxDepth = 128, kMaxNest = 100;
 
 bool Opens(uint8_t k) { return k == T_LBrace || k == T_LParen || k == T_LBracket || k == X_Open; }
@@ -535,11 +537,25 @@ class Engine {
     return Write(call);
   }
 
+  std::shared_ptr<Expansion> RunBody(const MacroSrc& body, const string& head, const FindCallFn& find) {
+    full_ = true, inBody_ = &find;
+    srcs_.push_back(body);
+    List in;
+    if (!Tokens(body, 1, in, cancel_)) return nullptr;
+    Body(in.t, 0, (uint32_t)in.t.size(), 0, nullptr);
+    if (failed_ || !written_) return nullptr;
+    MacroCall c;
+    c.head = head;
+    auto x = Write(c);
+    if (x) x->calls = written_;
+    return x;
+  }
+
  private:
   bool Stop() { return failed_ || (cancel_ && *cancel_ && (failed_ = true)); }
   bool Take(size_t n) {
     used_ += n;
-    if (used_ > kMaxTokens) failed_ = true;
+    if (used_ > limit_) failed_ = true;
     return !Stop();
   }
 
@@ -558,7 +574,7 @@ class Engine {
   }
 
   bool Call(const std::shared_ptr<const MacroDef>& def, const std::vector<MTok>& v, uint32_t open, uint32_t depth) {
-    if (depth > kMaxDepth || ++calls_ > kMaxCalls) failed_ = true;
+    if (depth > kMaxDepth || ++calls_ > (inBody_ ? kBodyCalls : kMaxCalls)) failed_ = true;
     if (Stop()) return false;
     if (std::find(defs_.begin(), defs_.end(), def) == defs_.end()) defs_.push_back(def);
     const uint32_t end = v[open].mate;
@@ -573,8 +589,10 @@ class Engine {
       List out;
       std::vector<const Frame*> env{&f};
       std::vector<std::pair<size_t, size_t>> at;
+      ctx_ = (uint8_t)(1 + times_++ % 255);
       if (!Give(*def, SrcOf(*def), r.b, r.e, v, env, at, out, 0) || !out.Whole()) return false;
-      Items(out.t, 0, (uint32_t)out.t.size(), depth + 1, *def);
+      if (inBody_) Body(out.t, 0, (uint32_t)out.t.size(), depth + 1, def.get());
+      else Items(out.t, 0, (uint32_t)out.t.size(), depth + 1, *def);
       return !failed_;
     }
     return false;
@@ -669,6 +687,7 @@ class Engine {
     auto own = [&](const MTok& x) {
       MTok y = x;
       if (y.src == MacroDef::kOwn) y.src = src;
+      y.ctx = ctx_;
       return y;
     };
     for (uint32_t i = b; i < e;) {
@@ -871,11 +890,7 @@ class Engine {
           break;
         }
         case K_macro_rules: {
-          auto d = std::make_shared<MacroDef>();
-          List l;
-          for (uint32_t k = x.body; k <= v[x.body].mate; k++) l.Put(v[k]);
-          d->toks = std::move(l.t), d->name = Text(v[x.body - 1]);
-          if (ReadRules(*d, [this](const MTok& t) { return Text(t); })) local_[d->name] = d;
+          LocalMacro(v, x.body);
           break;
         }
         case K_macro: Nested(v, i, x, depth, from); break;
@@ -929,6 +944,103 @@ class Engine {
     }
     if (x.end - i < 5000) Copy(v, i, x.end);
   }
+  std::shared_ptr<const MacroDef> LocalMacro(const std::vector<MTok>& v, uint32_t body) {
+    auto d = std::make_shared<MacroDef>();
+    List l;
+    for (uint32_t k = body; k <= v[body].mate; k++) l.Put(v[k]);
+    d->toks = std::move(l.t), d->name = Text(v[body - 1]);
+    return ReadRules(*d, [this](const MTok& t) { return Text(t); }) ? local_[d->name] = d : nullptr;
+  }
+
+  // ---- the bodies of functions
+  // The ! of a call whose name starts at i; kNone: there is none
+  static uint32_t BangOf(const Reader& r, uint32_t i) {
+    if (r.K(i) == T_ColonColon) i++;
+    while (r.K(i) == T_Ident && r.K(i + 1) == T_ColonColon && r.K(i + 2) == T_Ident) i += 2;
+    const uint8_t open = r.K(i + 2);
+    return r.Name(i) && r.K(i + 1) == T_Bang && Opens(open) && open != X_Open ? i + 1 : kNone;
+  }
+
+  // Copies [b, e), with what the calls of macros in it give in their place: as they are where a statement stands, in parentheses elsewhere.
+  void Body(const std::vector<MTok>& v, uint32_t b, uint32_t e, uint32_t depth, const MacroDef* from) {
+    if (depth > kMaxDepth + 40) failed_ = true;
+    const Reader r(v, e);
+    bool start = true;  // a statement can start here
+    auto copy = [&](uint32_t to) { out_.insert(out_.end(), v.begin() + b, v.begin() + to), b = to; };
+    while (b < e && !Stop()) {
+      const MTok& t = v[b];
+      if (t.kind == T_Pound) {
+        const uint32_t open = r.K(b + 1) == T_Bang ? b + 2 : b + 1;
+        if (r.K(open) == T_LBracket) {
+          copy(v[open].mate + 1);
+          continue;
+        }
+      }
+      if (t.kind == T_Ident && t.kw == K_macro_rules && r.K(b + 1) == T_Bang && r.K(b + 2) == T_Ident && b + 3 < e && Opens(v[b + 3].kind)) {
+        LocalMacro(v, b + 3);
+        copy(v[b + 3].mate + 1);
+        start = true;
+        continue;
+      }
+      if (t.kind == T_Ident || t.kind == T_ColonColon)
+        if (const uint32_t bang = BangOf(r, b); bang != kNone) {
+          if (WriteCall(v, b, bang, e, start, depth, from)) b = v[bang + 1].mate + 1, start = v[b - 1].kind == T_RBrace;
+          else copy(bang + 1), start = false;
+          continue;
+        }
+      out_.push_back(t), b++;
+      if (t.kind == X_Open) start = start && (t.kw == MacroPat::Stmt || t.kw == MacroPat::Item || t.kw == MacroPat::Block);
+      else if (t.kind != X_Close) start = t.kind == T_Semi || t.kind == T_LBrace || t.kind == T_RBrace;
+    }
+  }
+
+  bool WriteCall(const std::vector<MTok>& v, uint32_t i, uint32_t bang, uint32_t e, bool start, uint32_t depth, const MacroDef* from) {
+    if (used_ > kBodiesTokens && !depth) return false;
+    std::vector<string> path;
+    const wstring* crate = nullptr;
+    for (uint32_t k = i; k < bang; k++) {
+      if (v[k].kind != T_Ident) continue;
+      if (v[k].crate && path.empty() && !crate) crate = &srcs_[v[k].src].path;
+      else path.emplace_back(Text(v[k]));
+    }
+    if (path.empty()) return false;
+    const string& name = path.back();
+    if (name == "cfg_if" || name == "cfg_select" || name == "include" || name == "lazy_static" || name == "thread_local") return false;  // (the parser reads these)
+    std::shared_ptr<const MacroDef> d;
+    if (path.size() == 1 && !crate) {
+      if (auto it = local_.find(name); it != local_.end()) d = it->second;
+      else if (from && from->name == name) d = Again(*from);
+    }
+    if (!d) d = (*inBody_)(path, crate, from, v[bang - 1].pos);
+    if (!d) return false;
+    const uint32_t open = bang + 1;
+    uint32_t n = v[open].mate + 1;
+    while (n < e && v[n].kind == X_Close) n++;
+    const uint8_t next = n < e ? v[n].kind : (uint8_t)T_End;
+    const bool brace = v[open].kind == T_LBrace, end = next == T_Semi || next == T_RBrace || next == T_End;
+    const bool stmt = start && (end || (brace && next != T_Dot && next != T_Question));
+    const size_t mark = out_.size();
+    if (!depth) limit_ = used_ + kBodyTokens, calls_ = 0;
+    if (!stmt) Punct("(", T_LParen);
+    const size_t first = out_.size();
+    const bool ok = Call(d, v, open, depth + 1);
+    if (!depth) limit_ = kMaxTokens;
+    if (!ok) {
+      if (cancel_ && *cancel_) return false;
+      out_.resize(mark);
+      if (!depth) failed_ = false;  // (too much of it: this one is left as it is)
+      return false;
+    }
+    if (!stmt) {
+      while (out_.size() > first && out_.back().kind == T_Semi) out_.pop_back();
+      Punct(")", T_RParen);
+    } else if (!end && out_.size() > first && out_.back().kind != T_Semi && out_.back().kind != T_RBrace) {
+      Punct(";", T_Semi);
+    }
+    written_++;
+    return true;
+  }
+
   std::shared_ptr<const MacroDef> Again(const MacroDef& d) const {
     for (auto& x : defs_)
       if (x.get() == &d) return x;
@@ -941,7 +1053,7 @@ class Engine {
     string s;
     s.reserve(out_.size() * 5 + call.head.size() + 8);
     if (!call.head.empty()) {
-      x->runs.push_back({0, call.headPos, 1});
+      if (!inBody_) x->runs.push_back({0, call.headPos, 1});
       s += call.head, s += " {\n";
     }
     auto word = [](uint8_t k) { return k == T_Ident || k == T_Number || k == T_Lifetime || k == T_String || k == T_Char; };
@@ -964,7 +1076,7 @@ class Engine {
         s += Text(t);
       }
       if (t.src) {
-        x->runs.push_back({at, t.pos, t.src});
+        x->runs.push_back({at, t.pos, t.src, t.ctx});
       } else {
         for (auto& n : names_)
           if (n.at == t.pos) x->runs.push_back({at, n.pos, n.src});
@@ -1006,8 +1118,10 @@ class Engine {
   std::vector<MTok> out_;
   std::vector<std::shared_ptr<const MacroDef>> defs_;
   std::unordered_map<string, std::shared_ptr<const MacroDef>> local_;
-  size_t used_ = 0;
-  uint32_t calls_ = 0;
+  size_t used_ = 0, limit_ = kMaxTokens;
+  uint32_t calls_ = 0, times_ = 0, written_ = 0;
+  uint8_t ctx_ = 0;
+  const FindCallFn* inBody_ = nullptr;  // see ExpandBody
   bool failed_ = false;
 };
 
@@ -1038,6 +1152,11 @@ size_t MacroDef::Bytes() const {
 const Expansion::Run* Expansion::At(uint32_t at) const {
   auto it = std::lower_bound(runs.begin(), runs.end(), at, [](const Run& r, uint32_t p) { return r.at < p; });
   return it != runs.end() && it->at == at ? &*it : nullptr;
+}
+
+const Expansion::Run* Expansion::Around(uint32_t at) const {
+  auto it = std::upper_bound(runs.begin(), runs.end(), at, [](uint32_t p, const Run& r) { return p < r.at; });
+  return it == runs.begin() ? nullptr : &*--it;
 }
 
 void Expansion::Find(const wstring& path, uint32_t pos, std::vector<uint32_t>& ats) const {
@@ -1079,6 +1198,12 @@ std::shared_ptr<Expansion> Expand(const MacroCall& call, const std::shared_ptr<c
   if (!def || !call.src.text) return nullptr;
   Engine e(find, cancel);
   return e.Run(call, def);
+}
+
+std::shared_ptr<Expansion> ExpandBody(const MacroSrc& body, const string& head, const FindCallFn& find, const std::atomic<bool>* cancel) {
+  static const FindMacroFn none;
+  Engine e(none, cancel);
+  return e.RunBody(body, head, find);
 }
 
 }  // namespace lang::rust

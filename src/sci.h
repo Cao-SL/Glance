@@ -16,7 +16,13 @@ struct Sci {
     ptr = (sptr_t)SendMessageW(hwnd, SCI_GETDIRECTPOINTER, 0, 0);
     return true;
   }
-  sptr_t operator()(unsigned msg, uptr_t w = 0, sptr_t l = 0) const { return fn(ptr, msg, w, l); }
+  sptr_t operator()(unsigned msg, uptr_t w = 0, sptr_t l = 0) const {
+    const sptr_t r = fn(ptr, msg, w, l);
+    // no memory: what follows would take another text, or none, for this one (Scintilla catches it and goes on)
+    if (msg == SCI_GETCHARACTERPOINTER && !r) throw std::bad_alloc();
+    if (msg == SCI_SETDOCPOINTER && l && fn(ptr, SCI_GETDOCPOINTER, 0, 0) != l) throw std::bad_alloc();
+    return r;
+  }
   sptr_t Call(unsigned msg, uptr_t w = 0, sptr_t l = 0) const { return fn(ptr, msg, w, l); }
   sptr_t S(unsigned msg, uptr_t w, const char* s) const { return fn(ptr, msg, w, (sptr_t)s); }
 

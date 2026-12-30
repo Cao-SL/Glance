@@ -26,6 +26,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "job.h"
+
 using Microsoft::WRL::ComPtr;
 using std::string;
 using std::wstring;
@@ -35,16 +37,8 @@ extern HWND g_mainHwnd;
 
 constexpr UINT WM_APP_RUN = WM_APP + 1;  // RunOnUI queue drain
 
-// ---- threading ----
-void InitRunOnUI(HWND target);
-// Queue a callable to run on the UI thread (safe from any thread).
-void RunOnUI(std::function<void()> fn);
+// ---- threading ---- (job.h: RunOnUI, StartJob, RunSoon)
 uint64_t NowMs();
-// For file system calls that can block for long on a path that is slow or offline (a network share: an SMB connect
-// times out after 20 s and more). Runs `work` on a worker thread and waits up to `waitMs` for it (UI thread): done by
-// then, `done` runs before this returns false; else true (pending: the caller shows that it waits) and `done` runs on
-// the UI thread when the work ends, so it must check that what it serves is still there (and still wanted).
-bool RunSoon(std::function<void()> work, std::function<void()> done, DWORD waitMs = 150);
 // IsDir within `waitMs`: nullopt when it takes longer (the check is left to finish in the background, unheard).
 std::optional<bool> IsDirWithin(const wstring& p, DWORD waitMs = 150);
 
@@ -102,7 +96,10 @@ bool MoveToRecycleBin(const wstring& path);
 template <class F>
 struct ScopeExit {
   F f;
-  ~ScopeExit() { f(); }
+  ~ScopeExit() {
+    job::Critical c;  // (nothing may leave a destructor)
+    f();
+  }
 };
 template <class F>
 ScopeExit(F) -> ScopeExit<F>;

@@ -15,8 +15,12 @@ wstring QuoteArg(const wstring& a);
 // still holding its output pipes is ended too. A run that was ended returns code 1.
 ProcResult RunCapture(const wstring& cmdline, const wstring& cwd, const string* input = nullptr, bool gitEnv = false,
                       DWORD timeoutMs = 60000, const std::vector<wstring>* extraEnv = nullptr);
-// Runs on a worker thread; `done` is invoked on the UI thread.
+// No memory for the run or for what it printed: throws std::bad_alloc (a part of the output is never taken for all of
+// it), after the process has ended: it is not cut off half way.
+// Runs on a worker thread; without memory code is kProcNoMemory, and err says so. `done` is invoked on the UI thread.
 void RunAsync(const wstring& cmdline, const wstring& cwd, std::function<void(ProcResult)> done, bool gitEnv = false);
+
+ProcResult NoMemoryResult();  // what a run without memory is reported as
 
 // Locates an executable on PATH (or a few well-known install locations for git/pwsh/bash).
 wstring FindExe(const wstring& name);
@@ -33,5 +37,7 @@ void GitAsync(const wstring& cwd, const wstring& args, std::function<void(ProcRe
 // (worker threads, one call at a time) gets the output as it comes (err: from stderr). A cancelled run returns
 // code kProcCancelled.
 constexpr int kProcCancelled = -1100;
+constexpr int kProcNoMemory = -1190;
+bool TellNoMemory(const ProcResult& r, const wchar_t* what);  // when it is that (UI thread, job.h): true, and what it says is told
 ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std::atomic<bool>& cancel,
                           std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs);

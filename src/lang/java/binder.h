@@ -67,6 +67,7 @@ using Ty = const TyNode*;  // equal types are the same object
 struct Member {
   Sym sym;            // none: made by the compiler (values and valueOf of an enum, length of an array)
   Ty site = nullptr;  // the class that declares it, as the receiver has it
+  Sym via = {};       // Lombok's @Delegate: the note of it (lombok.h) in the class that has the method so
   bool operator==(const Member& o) const { return sym == o.sym; }
 };
 
@@ -179,7 +180,8 @@ class Binder {
   Ty BoundOf(Sym param);
   Ty Generated(const Src& s, sv name, uint32_t pos);  // a type Lombok makes, named where it is made (lombok.h)
   Ty Renew(Sym of, Ty t);              // in a generated declaration: the type parameters it has itself
-  Sym SourceOf(Sym s) const;           // of a generated accessor: the field, or none
+  Sym SourceOf(Sym s) const;           // of a generated accessor, a constant for a name, the note of a @Delegate: the field (or method), or none
+  bool IsVal(const Src& s, TypeId t);  // "val" of Lombok, or its "var": no type
   Ty Subst(Ty t, const std::vector<Ty>& params, const std::vector<Ty>& args);
   Ty SubstSite(Ty t, Ty site);         // the type of a member as seen through `site`
   Ty Upper(Ty t);                      // what a value of it can be used as: the bound of a wildcard
@@ -203,6 +205,9 @@ class Binder {
   Member Field(Ty t, sv name, const Src* inside = nullptr);      // `inside`: as a plain name in this file, only what is inherited
   void Methods(Ty t, sv name, std::vector<Member>& out);        // without the overridden ones
   void Constructors(Ty t, std::vector<Member>& out);            // none declared: the class itself
+  // The methods a class has by @Delegate. What the types it delegates to have that way themselves is not among them
+  // (Lombok refuses it), so there is no end to look for.
+  std::vector<Member> Delegates(Ty cls);
   bool Accessible(const Member& m);
   bool Overrides(Sym sub, Ty subSite, Sym super, Ty superSite);  // the same name is given
   Ty FieldType(const Member& m);
@@ -249,6 +254,8 @@ class Binder {
   Ty WithArgs(const Src& s, Ty found, const Type& t);
   int Rank(FileId f, sv package);      // how near the file is: 0 best, -1: it is not in this package
   void OwnMethods(Ty cls, sv name, std::vector<Member>& out);
+  void WrittenMethods(Ty cls, sv name, std::vector<Member>& out);  // without the delegated ones
+  const std::vector<Member>& DelegatesOf(Sym cls);                 // the sites with its own parameters
   int Height(Sym s, int depth = 0);
   Member Above(Ty of, const Src* from, bool strict, const std::function<Sym(Sym)>& in);
   bool SameParams(Sym a, Ty siteA, Sym b, Ty siteB);
@@ -312,6 +319,7 @@ class Binder {
   std::unordered_map<Ty, std::vector<Ty>> closures_;
   std::deque<std::vector<Ty>> temps_;
   std::unordered_map<Sym, Sig, SymHash> sigs_;
+  std::unordered_map<Sym, std::vector<Member>, SymHash> delegates_;
   std::unordered_map<Sym, Fn, SymHash> functions_;             // by interface, with its own parameters
   std::unordered_map<string, Ty> known_;
   std::unordered_map<ExprId, Ty> exprs_;                       // 0
@@ -324,6 +332,7 @@ class Binder {
   int depth_ = 0;
   uint32_t work_ = 0;
   uint32_t infers_ = 0;
+  std::vector<Member> temporary_;
   const std::vector<Ty>* loose_ = nullptr;  // type parameters of the method that is looked at: anything within their bounds
   const std::vector<Ty>* given_ = nullptr;  // the type arguments that are written in the call that is looked at
   Ty open_ = nullptr;                       // an Unknown that only stands for "not yet"

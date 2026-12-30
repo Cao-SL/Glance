@@ -1,0 +1,6 @@
+includedir=${pcfiledir}/../include
+Name: color
+Description: colours
+Version: 1.0
+Requires: shapes
+Cflags: -I${includedir}/color -DWITH_COLOR=1

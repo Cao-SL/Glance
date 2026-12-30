@@ -1,0 +1,11 @@
+# a package of the project itself
+prefix=${pcfiledir}/..
+includedir=${prefix}/include
+
+Name: shapes
+Description: areas
+Version: 1.2.0
+Requires.private: color >= 1.0, missing
+Cflags: -I"${includedir}/shapes" \
+  -DSHAPES
+Libs: -lshapes

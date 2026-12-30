@@ -24,6 +24,8 @@ struct Result {
 // Any thread. `same` gets the file's text now (UTF-8, no BOM); false: not the one the places are from, nothing is
 // written. Nothing is written either when one of the places is not what it was.
 Result Write(const wstring& path, const std::vector<Edit>& edits, const std::function<bool(const string& utf8)>& same);
+// Whether Write would do it now: everything it looks at, and that nobody keeps the file from being replaced.
+Result Check(const wstring& path, const std::vector<Edit>& edits, const std::function<bool(const string& utf8)>& same);
 }  // namespace filereplace
 
 class SearchView : public Pane {
@@ -85,6 +87,7 @@ class SearchView : public Pane {
   };
   std::vector<Row> rows_;
   int totalMatches_ = 0, filesSearched_ = 0;
+  int skippedLost_ = 0;   // files there was no memory for
   int skippedLarge_ = 0;  // files over the size limit (kMaxFileSize)
   bool searching_ = false, capped_ = false;
   wstring error_;

@@ -54,6 +54,8 @@ of its own, so commit hashes never change. On its own it writes them to `build\r
 | data | CSV and JSONL tables, hexadecimal view, a file of about 100 MB (made and deleted by the run) |
 | lang-ts-py, lang-cs-cpp, lang-go-java-rust | parsing, index, definitions, references, implementations, types, hover, completion, and the definition of every name in the samples |
 | rename | F2 by meaning in all seven languages: what is written, what is only listed or warned about, what is refused; Lombok, cgo, Rust macros; the references view afterwards |
+| rename-files | F2 and the files it writes: encodings and line ends, all or nothing when a file is in the way, several groups, folder links, names that change the meaning, the keyboard |
+| memory | work that is refused its memory (`mem fail`): search, replace, references, rename, staging, history say so and leave the files alone, and work again afterwards; the window itself, with unsaved text |
 
 The sources asked about are in `samples\`. Go and Java read the small libraries in `sdk\`. C# reads the installed .NET
 reference assemblies, C++ the installed Visual C++ and Windows SDK, Rust the toolchain's `rust-src`: where one is missing

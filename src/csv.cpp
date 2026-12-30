@@ -1072,12 +1072,15 @@ void Table::Start(bool reparse) {
   }
   j->owner = this;
   job_ = j;
-  std::thread([j] {
+  StartJob([j] {
     Run(*j);
     RunOnUI([j] {
       if (j->owner && j->owner->job_ == j) j->owner->Publish(j);
     });
-  }).detach();
+  }, [j] {
+    j->error = kNoMemText;
+    if (j->owner && j->owner->job_ == j) j->owner->Publish(j);
+  });
   if (onChange) onChange();
 }
 

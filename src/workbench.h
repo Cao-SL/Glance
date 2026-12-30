@@ -203,6 +203,7 @@ class Workbench {
   struct BackupEntry {
     uint64_t hash = 0;
     int id = 0;
+    bool live = false;  // (BackupWrite) still unsaved
   };
   struct BackupRestore {
     std::weak_ptr<Doc> doc;
@@ -216,6 +217,7 @@ class Workbench {
   HANDLE backupLock_ = INVALID_HANDLE_VALUE;  // held while this session lives: tells others the folder is in use
   std::unordered_map<Doc*, BackupEntry> backups_;
   int backupSeq_ = 0;
+  bool backupIndexDue_ = false;
   std::vector<BackupRestore> backupPending_;                // restored texts not yet safe in this session's backup
   std::vector<std::pair<wstring, HANDLE>> backupAdopted_;  // folders being restored from (lock held meanwhile)
   DocPtr BackupUntitled(const wstring& path, const wstring& langId);

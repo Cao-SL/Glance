@@ -1010,6 +1010,8 @@ void Apply(const std::shared_ptr<Session>& se, const std::set<wstring>& changes,
   if (r == Updater::Edited || u.contentChanged) Fire(se);
 }
 
+void WorkerNoMemory(const std::shared_ptr<Session>& se);
+
 void Worker(std::shared_ptr<Session> se, bool build) {
   if (build) Build(se, true, false);
   for (;;) {
@@ -1040,6 +1042,25 @@ void Worker(std::shared_ptr<Session> se, bool build) {
     if (wait) Sleep(wait);
     else Apply(se, changes, all);
   }
+}
+
+void Start(const std::shared_ptr<Session>& se, bool build) {
+  StartJob([se, build] { Worker(se, build); }, [se] { WorkerNoMemory(se); });
+}
+
+// (UI thread) The list stays what it was, and is made anew with the next change: what was to be done is not known any
+// more. The folder's first one is announced all the same (whoever waits for it looks at what there is).
+void WorkerNoMemory(const std::shared_ptr<Session>& se) {
+  {
+    std::lock_guard l(s_mu);
+    if (se->cancel) return;
+    s_worker = s_applying = s_building = false;
+    s_changes.clear();
+    s_all = true;
+    s_firstChange = s_lastChange = NowMs();
+  }
+  s_stat.fired++;
+  if (onReady) onReady();
 }
 }  // namespace
 
@@ -1076,7 +1097,7 @@ void Rebuild(const wstring& root) {
     }
   }
   Release(std::move(old));
-  if (se) std::thread(Worker, se, true).detach();
+  if (se) Start(se, true);
 }
 
 void Update(const wstring& root, const std::vector<wstring>& paths) {
@@ -1118,7 +1139,13 @@ void Update(const wstring& root, const std::vector<wstring>& paths) {
       start = s_session;
     }
   }
-  if (start) std::thread(Worker, start, false).detach();
+  if (start) Start(start, false);
+}
+
+bool Hurry() {
+  std::lock_guard l(s_mu);
+  if (s_worker) s_firstChange = 0;
+  return s_worker;
 }
 
 std::shared_ptr<const List> Get() {
@@ -1127,7 +1154,8 @@ std::shared_ptr<const List> Get() {
 }
 
 void Release(std::shared_ptr<const List>&& list) {
-  if (list && list.use_count() == 1 && list->size() > 20000) std::thread([list = std::move(list)]() mutable { list.reset(); }).detach();
+  if (list && list.use_count() == 1 && list->size() > 20000)
+    job::Try([&] { StartJob([list = std::move(list)]() mutable { list.reset(); }, kNoMemQuiet); });  // (called by destructors)
   list.reset();
 }
 

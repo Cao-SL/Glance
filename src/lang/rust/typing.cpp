@@ -17,8 +17,8 @@ T Check::Make(Ty t) {
     for (auto& [n, x] : b.assoc) look(x);
   }
   for (auto& [k, x] : t.sub.v) look(x);
-  if (pool_.size() > 200000) stop_ = true;
-  return &pool_.emplace_back(std::move(t));
+  if (pool_.n > 200000) stop_ = true;
+  return pool_.Put(std::move(t));
 }
 
 T Check::MakeRef(T a, bool mut) {
@@ -131,6 +131,7 @@ T Check::SelfOf(const Item& scope) {
   if (!in) return nullptr;
   for (DeclId d = scope.d; d != kNone; d = in->u->decls[d].parent) {
     const Decl& x = in->u->decls[d];
+    if (const Item o = OuterOf(scope.f, d)) return SelfOf(o);
     if (IsImpl(x)) return Lower(scope.f, x.type, {Item::Decl, scope.f, d});
     if (x.kind == DeclKind::Interface) {
       Ty t{TK::Param};
@@ -222,20 +223,32 @@ T Check::TypeOfItem(const Item& i, const std::vector<T>* args) {
   }
 }
 
+Item Check::TraitOf(FileId f, TypeId t, const Item& scope) {
+  const Info* in = File(f);
+  const Type x = in->u->types[t];
+  if (x.kind != TypeKind::Name && x.kind != TypeKind::Qualified) return {};
+  const uint64_t key = Mix(Mix(f, t), scope.d);
+  if (auto it = traitOf_.find(key); it != traitOf_.end()) return it->second;
+  const uint32_t cuts = cuts_, circles = circles_;
+  Found r;
+  Item i;
+  if (Resolve(PathOfType(*in->u, t), scope, N_Type, x.span.pos, r, 1))
+    for (auto& y : r.items)
+      if (Is(y, DeclKind::Interface)) {
+        i = y;
+        break;
+      }
+  if (!Stop() && cuts == cuts_ && circles == circles_) traitOf_[key] = i;
+  return i;
+}
+
 bool Check::LowerBound(FileId f, TypeId t, const Item& scope, Bound& out, int depth) {
   const Info* in = File(f);
   if (!in || depth > 30) return false;
   const Type x = in->u->types[t];
   if (x.kind != TypeKind::Name && x.kind != TypeKind::Qualified) return false;
-  Found r;
-  if (!Resolve(PathOfType(*in->u, t), scope, N_Type, x.span.pos, r, 1) || r.items.empty()) return false;
-  Item i = r.items[0];
-  for (auto& y : r.items)
-    if (Is(y, DeclKind::Interface)) {
-      i = y;
-      break;
-    }
-  if (!Is(i, DeclKind::Interface)) return false;
+  const Item i = TraitOf(f, t, scope);
+  if (!i) return false;
   out.trait = i;
   out.args = LowerArgs(f, x.args, scope, depth);
   for (uint32_t k = 0; k < x.args.count; k++) {

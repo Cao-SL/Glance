@@ -1,7 +1,9 @@
 // Entry point: single-instance handoff, remote control CLI, startup and the message loop.
 #include <objbase.h>
 #include <dbghelp.h>
+#include <psapi.h>
 
+#include <csignal>
 #include <cstdio>
 
 #include "base.h"
@@ -25,13 +27,52 @@ string FormatA(const char* fmt, ...) {
   return buf;
 }
 
+wchar_t g_crashLog[1024];  // crash.log next to the settings file
+
+// The bare addresses, with nothing but the stack: the log below needs memory, and that may be what there was none of.
+void CrashBare(const EXCEPTION_POINTERS* ep) {
+  HANDLE h = CreateFileW(g_crashLog, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  char buf[160];
+  DWORD w;
+  auto put = [&](int n) { WriteFile(h, buf, (DWORD)std::max(n, 0), &w, nullptr); };
+  put(snprintf(buf, sizeof buf, "Glance crash: code=0x%08lx address=%p thread=%lu\r\n", ep->ExceptionRecord->ExceptionCode,
+               ep->ExceptionRecord->ExceptionAddress, GetCurrentThreadId()));
+  CONTEXT c = *ep->ContextRecord;
+  const DWORD64 self = (DWORD64)GetModuleHandleW(nullptr);
+  for (int i = 0; i < 64 && c.Rip; i++) {
+    DWORD64 base = 0, frame = 0;
+    auto* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+    put(snprintf(buf, sizeof buf, "  #%02d %s+0x%llx\r\n", i, base == self ? "glance" : "ext", c.Rip - base));
+    if (!f) break;
+    void* data = nullptr;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, nullptr);
+  }
+  CloseHandle(h);
+}
+
+void CrashLog(EXCEPTION_POINTERS* ep);
+
 // Unhandled exceptions: write a symbolized stack to crash.log next to the settings file, then let Windows report it.
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
   static std::atomic<bool> once{false};
-  if (once.exchange(true)) return EXCEPTION_CONTINUE_SEARCH;
-  wstring path = PathJoin(PathParent(settings::Path()), L"crash.log");
+  if (once.exchange(true) || !*g_crashLog) return EXCEPTION_CONTINUE_SEARCH;
+  job::Critical reserve;
+  CrashBare(ep);
+  job::Try([&] { CrashLog(ep); });
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void CrashLog(EXCEPTION_POINTERS* ep) {
   string log = FormatA("Glance crash: code=0x%08lx address=%p thread=%lu\r\n", ep->ExceptionRecord->ExceptionCode,
                       ep->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
+  // a stack that ran out (0xC00000FD): used up, or it could not grow for want of memory?
+  ULONG_PTR lo = 0, hi = 0;
+  GetCurrentThreadStackLimits(&lo, &hi);
+  PROCESS_MEMORY_COUNTERS_EX mc{sizeof mc};
+  GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&mc, sizeof mc);
+  log += FormatA("  stack: %llu of %llu KB used; private memory: %llu MB\r\n", (hi - ep->ContextRecord->Rsp) >> 10, (hi - lo) >> 10,
+                 (uint64_t)mc.PrivateUsage >> 20);
   HANDLE proc = GetCurrentProcess();
   SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
   SymInitialize(proc, nullptr, TRUE);
@@ -61,9 +102,20 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)addr, &mod);
     log += FormatA("  #%02d %s+0x%llx %s%s\r\n", i, mod == self ? "glance" : "ext", addr - (DWORD64)mod, name.c_str(), where.c_str());
   }
-  WriteAtomic(path, log);
-  return EXCEPTION_CONTINUE_SEARCH;
+  WriteAtomic(g_crashLog, log);
 }
+
+// abort(), and with it std::terminate (an exception out of a destructor or a noexcept function): the same log, which
+// abort() alone would not write.
+void OnAbort(int) {
+  CONTEXT ctx{};
+  RtlCaptureContext(&ctx);
+  EXCEPTION_RECORD er{};
+  er.ExceptionCode = 0xC0000409;
+  er.ExceptionAddress = (void*)ctx.Rip;
+  EXCEPTION_POINTERS ep{&er, &ctx};
+  CrashFilter(&ep);
+}  // (abort goes on)
 
 std::vector<wstring> CommandLineArgs() {
   int n = 0;
@@ -156,6 +208,8 @@ bool ForwardToRunningInstance(const std::vector<wstring>& args) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   g_hInst = hInst;
   SetUnhandledExceptionFilter(CrashFilter);
+  signal(SIGABRT, OnAbort);
+  job::InitUiThread();
   auto args = CommandLineArgs();
   bool newWindow = false;
   for (auto& a : args) {
@@ -172,6 +226,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   INITCOMMONCONTROLSEX icc{sizeof icc, ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
   InitCommonControlsEx(&icc);
   settings::Load();
+  wcsncpy_s(g_crashLog, PathJoin(PathParent(settings::Path()), L"crash.log").c_str(), _TRUNCATE);
   gfx::Init();
   Scintilla_RegisterClasses(hInst);
 
@@ -185,7 +240,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0)) {
-    if (wb->HandleKey(msg)) continue;
+    if (job::Ui([&] { return wb->HandleKey(msg); }, true)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }

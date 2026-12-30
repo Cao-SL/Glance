@@ -59,7 +59,8 @@ void SnapshotDisk(const wstring& path, const char* src);                   // th
 // The file's content now, before it is overwritten: also a file outside the workspace (a folder comparison copies
 // over files anywhere). False when nothing will be kept: no folder open or history off, not a text file, larger than
 // maxFileKB, unreadable or missing, or the store could not be written (within 10 s). Reads the file on the calling
-// thread and returns once the version is in the store (not on the history worker).
+// thread and returns once the version is in the store (not on the history worker). Without memory for it: throws
+// std::bad_alloc, so that what was to be kept is not overwritten.
 bool Keep(const wstring& path, const char* src);
 void Before(const wstring& path, const string& bytes);  // the content a file had before a change (the review's)
 

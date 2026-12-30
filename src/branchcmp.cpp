@@ -218,7 +218,7 @@ void ScmView::LoadCompare() {
   int gen = cmpGen_;
   wstring top = cmp_.top, ref = cmp_.ref;
   bool committed = cmp_.committed;
-  std::thread([this, gen, top, ref, committed] {
+  StartJob([this, gen, top, ref, committed] {
     auto res = ComputeCompare(top, ref, committed);
     RunOnUI([this, res, gen] {
       cmpBusy_ = false;
@@ -228,7 +228,13 @@ void ScmView::LoadCompare() {
         LoadCompare();
       }
     });
-  }).detach();
+  }, [this, gen, top, ref, committed] {
+    cmpBusy_ = cmpAgain_ = false;  // (the next refresh asks again)
+    auto res = std::make_shared<Cmp>();
+    res->top = top, res->ref = ref, res->committed = committed;
+    res->status = kCmpFailed, res->message = kNoMemText;
+    if (!cmp_.loaded) ApplyCompare(res, gen);
+  });
 }
 
 void ScmView::ApplyCompare(std::shared_ptr<Cmp> res, int gen) {
@@ -315,7 +321,7 @@ void ScmView::SetCompareMode(bool committed) {
 void ScmView::PickCompare() {
   if (!state_ || !state_->repo) return g_wb->Notify(L"当前文件夹不是 Git 仓库。", 1);
   wstring top = state_->top, current = state_->detached ? L"" : state_->branch, upstream = state_->upstream;
-  std::thread([this, top, current, upstream] {
+  StartJob([this, top, current, upstream] {
     struct Ref {
       wstring name, date, subject, role;
       int kind = 0;  // 0 local, 1 remote, 2 tag
@@ -402,7 +408,7 @@ void ScmView::PickCompare() {
       wstring who = current.empty() ? wstring(L"HEAD") : current;
       g_wb->quick->OpenList(L"选择要与 " + who + L" 比较的分支或标签 (显示从共同祖先起的全部更改)", std::move(items));
     });
-  }).detach();
+  }, [] { TellNoMemory(L"无法读取分支和标签"); });
 }
 
 std::vector<wstring> ScmView::CompareRefsOf(const LogCommit& c) const {
@@ -632,13 +638,14 @@ void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
       if (!f.orig.empty()) args += L" " + QuoteArg(before);
     }
     GitAsync(top, args, [title, leftLabel, rightLabel](ProcResult s) {
+      if (TellNoMemory(s, L"无法读取差异")) return;
       if (s.out.empty()) g_wb->Notify(L"此文件没有可显示的差异。", 1);
       else g_wb->OpenVirtual(title, s.out, L"diff", leftLabel + L" ↔ " + rightLabel);
     });
     return;
   }
   int gen = cmpGen_;
-  std::thread([=] {
+  StartJob([=] {
     // 0: ok, 1: binary, 2: too large
     auto sides = std::make_shared<std::pair<string, string>>();
     int problem = 0;
@@ -687,7 +694,7 @@ void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
         return ReadAll(abs, raw) && DecodeText(raw, r);
       };
     });
-  }).detach();
+  }, [] { TellNoMemory(L"无法打开比较"); });
 }
 
 // ---------------------------------------------------------------- menus

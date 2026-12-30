@@ -614,14 +614,16 @@ bool ResolveSoon(const Doc* d, Spec* out, std::function<void(const Spec&)> then)
   g_resolving[key] = waiters;
   auto sp = std::make_shared<Spec>();
   auto late = std::make_shared<bool>(false);
+  auto known = std::make_shared<bool>(false);
   wstring root = g_wb ? g_wb->root : wstring();
-  *late = RunSoon([sp, path, id, name, root] {
+  *late = RunSoon([sp, path, id, name, root, known] {
     netio::TestDelay(path);
     t_root = &root;
+    ScopeExit end([] { t_root = nullptr; });
     *sp = Resolve(path, id, name);
-    t_root = nullptr;
-  }, [sp, key, waiters, late] {
-    {
+    *known = true;
+  }, [sp, key, waiters, late, known] {
+    if (*known) {
       std::lock_guard lk(g_cacheMu);
       if (g_cache.size() > 200) g_cache.clear();
       g_cache[key] = {NowMs(), *sp};
@@ -629,7 +631,7 @@ bool ResolveSoon(const Doc* d, Spec* out, std::function<void(const Spec&)> then)
     g_resolving.erase(key);
     if (*late)
       for (auto& w : *waiters) w(*sp);
-  });
+  }, kNoMemDone);
   if (!*late && out) *out = *sp;
   return !*late;
 }
@@ -665,10 +667,12 @@ std::vector<wchar_t> EnvBlock() {
   return env;
 }
 
-void ReadPipe(HANDLE h, string* out) {
+// (read to the end in any case: what writes into it must not wait for us)
+void ReadPipe(HANDLE h, string* out, std::atomic<bool>* lost) {
   char buf[65536];
   DWORD n;
-  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n) out->append(buf, n);
+  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n)
+    if (*lost || !job::Try([&] { out->append(buf, n); })) *lost = true;
 }
 
 // Runs `cmdline` in a job object (the whole process tree dies with it), `input` on stdin; stops it after
@@ -735,9 +739,9 @@ RunResult Exec(const wstring& cmdline, const wstring& cwd, const string& input, 
     CloseHandle(job);
     job = nullptr;
   }
-  ResumeThread(pi.hThread);
-  std::thread outThread(ReadPipe, outR, &res.out), errThread(ReadPipe, errR, &res.err);
-  std::thread inThread([inW, &input] {
+  std::atomic<bool> lost{false};
+  job::Thread outThread([&] { ReadPipe(outR, &res.out, &lost); }), errThread([&] { ReadPipe(errR, &res.err, &lost); });
+  job::Thread inThread([inW, &input] {
     DWORD w;
     size_t done = 0;
     while (done < input.size() &&
@@ -745,6 +749,12 @@ RunResult Exec(const wstring& cmdline, const wstring& cwd, const string& input, 
       done += w;
     CloseHandle(inW);
   });
+  if (!inThread.joinable()) CloseHandle(inW);
+  if (!outThread.joinable() || !errThread.joinable() || !inThread.joinable()) {  // (it has not run yet)
+    lost = true;
+    TerminateProcess(pi.hProcess, 1);
+  }
+  ResumeThread(pi.hThread);
   HANDLE waits[2] = {pi.hProcess, cancel};
   DWORD w = WaitForMultipleObjects(cancel ? 2 : 1, waits, FALSE, timeoutMs);
   if (w != WAIT_OBJECT_0) {
@@ -755,7 +765,8 @@ RunResult Exec(const wstring& cmdline, const wstring& cwd, const string& input, 
   if (job) TerminateJobObject(job, 1);
   if (res.timedOut || res.cancelled) TerminateProcess(pi.hProcess, 1);
   WaitForSingleObject(pi.hProcess, 5000);
-  auto joinSoon = [](std::thread& t) {  // a pipe held open by a process outside the job must not hang us
+  auto joinSoon = [](job::Thread& t) {  // a pipe held open by a process outside the job must not hang us
+    if (!t.joinable()) return;
     if (WaitForSingleObject((HANDLE)t.native_handle(), 3000) == WAIT_TIMEOUT) CancelSynchronousIo((HANDLE)t.native_handle());
     t.join();
   };
@@ -771,6 +782,10 @@ RunResult Exec(const wstring& cmdline, const wstring& cwd, const string& input, 
   CloseHandle(errR);
   if (job) CloseHandle(job);
   res.ms = NowMs() - t0;
+  if (lost) {  // (a part of the output would be taken for the formatted text)
+    res = {};
+    res.launchErr = kNoMemText;
+  }
   return res;
 }
 
@@ -917,10 +932,14 @@ void Launch(const std::shared_ptr<Job>& job) {
   }
   string input = ToLf(job->snapshot, job->eol);
   DWORD timeout = HardTimeout();
-  std::thread([job, line, cwd = sp.cwd, input = std::move(input), timeout] {
+  StartJob([job, line, cwd = sp.cwd, input = std::move(input), timeout] {
     RunResult r = Exec(line, cwd, input, timeout, job->cancel);
     RunOnUI([job, r = std::move(r)]() mutable { Finish(job, std::move(r)); });
-  }).detach();
+  }, [job] {
+    RunResult r;
+    r.launchErr = kNoMemText;
+    Finish(job, std::move(r));
+  });
 }
 
 void SaveNow(const DocPtr& d) {
@@ -934,7 +953,7 @@ void Pump() {
   for (auto& j : g_jobs) running += j->launched;
   for (auto& j : g_jobs)
     if (!j->launched && !j->resolving && running < kMaxParallel) Launch(j), running++;
-  if (!g_jobs.empty()) SetTimer(g_mainHwnd, kTickTimer, 200, Tick);
+  if (!g_jobs.empty()) SetTimer(g_mainHwnd, kTickTimer, 200, job::UiTimer<Tick>);
   else KillTimer(g_mainHwnd, kTickTimer);
 }
 
