@@ -13,6 +13,7 @@
 #include "logview.h"
 #include "macro.h"
 #include "netio.h"
+#include "previewfollow.h"
 
 #include <ILoader.h>
 #include <chrono>
@@ -608,6 +609,7 @@ void EditorGroup::Attach(Doc* d) {
   LayoutContent();
   if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
+  preview::Poke();
 }
 
 wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
@@ -809,12 +811,28 @@ void EditorGroup::ActivateTab(int i, bool focus) {
   // scroll tab into view
   if (i < (int)tabRects_.size()) {
     auto& r = tabRects_[i];
-    float avail = W() - 70;
+    float avail = W() - ActionsW();
     if (r.x - tabScroll_ < 0) tabScroll_ = r.x;
     else if (r.x + r.w - tabScroll_ > avail) tabScroll_ = r.x + r.w - avail;
   }
   g_wb->SetActiveGroup(this);
   if (focus) FocusEditor();
+  g_wb->UpdateStatus();
+  g_wb->UpdateTitle();
+  Invalidate();
+}
+
+void EditorGroup::ReplaceTab(int i, const DocPtr& d) {
+  if (i < 0 || i >= (int)tabs.size() || tabs[i] == d) return;
+  DocPtr old = tabs[i];
+  HWND f = GetFocus();
+  bool focused = i == active && f && IsChild(hwnd, f) && f != find->hwnd && !IsChild(find->hwnd, f);
+  tabs[i] = d;
+  if (i == active) Attach(d.get());
+  LetGo(old.get());
+  LayoutTabs();
+  if (focused) FocusEditor();  // (the view that had it may be hidden now)
+  if (!g_wb->AnyTabShows(old.get())) g_wb->ForgetDoc(old.get());
   g_wb->UpdateStatus();
   g_wb->UpdateTitle();
   Invalidate();
@@ -1029,16 +1047,30 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   return ic::FileCode;
 }
 
+constexpr float kLockW = 18;  // the lock on the tab of a locked preview
+
+// The buttons at the right end of the tab bar, from the right: 0 split, 1 the document's own (a preview; a table's
+// source), 2 lock / follow (a preview beside the editor)
+std::vector<int> EditorGroup::Actions() const {
+  std::vector<int> v{0};
+  Doc* cur = Current();
+  if (Previewable(cur) || csvview::TitleAction(cur, nullptr)) v.push_back(1);
+  if (preview::IsSide(cur)) v.push_back(2);
+  return v;
+}
+
+float EditorGroup::ActionsW() const { return 18 + 26.f * std::max<size_t>(2, Actions().size()); }
+
 void EditorGroup::LayoutTabs() {
   tabRects_.clear();
   auto* f = gfx::Fmt(gfx::Role::UI);
   float x = 0;
   for (auto& t : tabs) {
-    float w = std::clamp(gfx::TextWidth(t->title, f) + 62, 80.f, 320.f);
+    float w = std::clamp(gfx::TextWidth(t->title, f) + 62 + (preview::Locked(t.get()) ? kLockW : 0), 80.f, 320.f);
     tabRects_.push_back({x, w});
     x += w;
   }
-  float avail = W() - 70;
+  float avail = W() - ActionsW();
   tabScroll_ = std::clamp(tabScroll_, 0.f, std::max(0.f, x - avail));
 }
 
@@ -1048,7 +1080,7 @@ void EditorGroup::Paint(Canvas& c) {
   c.Fill(0, 0, W(), th, g_theme.tabBg);
   c.Line(0, th - 0.5f, W(), th - 0.5f, g_theme.border);
   if (tabRects_.size() != tabs.size()) LayoutTabs();
-  float avail = W() - 70;
+  float avail = W() - ActionsW();
   c.PushClip(0, 0, avail, th);
   auto* f = gfx::Fmt(gfx::Role::UI);
   static ComPtr<IDWriteTextFormat> italic;
@@ -1069,7 +1101,9 @@ void EditorGroup::Paint(Canvas& c) {
     c.Icon(glyph, x + 18, th / 2, ic, gfx::Role::IconSmall);
     D2D1_COLOR_F tc = act ? g_theme.fg : g_theme.fgMuted;
     if (d->deleted) tc = Hex(0xF14C4C);
-    c.Text(d->title, x + 30, 0, w - 58, th, tc, i == previewTab ? italic.Get() : f);
+    float lock = preview::Locked(d) ? kLockW : 0;
+    c.Text(d->title, x + 30, 0, w - 58 - lock, th, tc, i == previewTab ? italic.Get() : f);
+    if (lock) c.Icon(ic::Lock, x + w - 37, th / 2, tc, gfx::Role::IconSmall);
     float cx = x + w - 18, cy = th / 2;
     bool showClose = act || i == hoverTab_;
     if (showClose && i == hoverTab_ && hoverClose_) c.FillRound(cx - 9, cy - 9, 18, 18, 3, g_theme.hover);
@@ -1079,16 +1113,16 @@ void EditorGroup::Paint(Canvas& c) {
   c.PopClip();
   // actions: split, preview (markdown), more
   Doc* cur = Current();
-  bool isMd = Previewable(cur);
   float ax = W() - 26;
   auto action = [&](int id, wchar_t g) {
     if (hoverAction_ == id) c.FillRound(ax - 11, th / 2 - 11, 22, 22, 4, g_theme.hover);
     c.Icon(g, ax, th / 2, g_theme.fgMuted, gfx::Role::IconSmall);
     ax -= 26;
   };
-  action(0, ic::Split);
-  if (isMd) action(1, ic::OpenPreview);
-  else if (wchar_t tg = csvview::TitleAction(cur, nullptr)) action(1, tg);  // 以表格查看 / 显示源文本
+  for (int id : Actions())
+    if (id == 0) action(0, ic::Split);
+    else if (id == 1) action(1, Previewable(cur) ? ic::OpenPreview : csvview::TitleAction(cur, nullptr));  // 以表格查看 / 显示源文本
+    else action(2, preview::Locked(cur) ? ic::Lock : ic::Unlock);
   // content placeholder
   float cy = th + CrumbsH();  // (under the breadcrumbs)
   if (!cur) {
@@ -1118,7 +1152,7 @@ void EditorGroup::Paint(Canvas& c) {
 }
 
 int EditorGroup::HitTab(float x, float y, bool* onClose) const {
-  if (y < 0 || y >= TabsH() || x >= W() - 70) return -1;
+  if (y < 0 || y >= TabsH() || x >= W() - ActionsW()) return -1;
   for (int i = 0; i < (int)tabRects_.size(); i++) {
     float tx = tabRects_[i].x - tabScroll_;
     if (x >= tx && x < tx + tabRects_[i].w) {
@@ -1130,13 +1164,10 @@ int EditorGroup::HitTab(float x, float y, bool* onClose) const {
 }
 
 int EditorGroup::HitAction(float x, float y) const {
-  if (y >= TabsH() || x < W() - 70) return -1;
-  int idx = (int)((W() - 13 - x) / 26);
-  Doc* cur = Current();
-  bool isMd = Previewable(cur);
-  if (idx == 0) return 0;
-  if (idx == 1 && (isMd || csvview::TitleAction(cur, nullptr))) return 1;
-  return -1;
+  if (y >= TabsH() || x < W() - ActionsW()) return -1;
+  std::vector<int> ids = Actions();
+  size_t idx = (size_t)(std::max(0.f, W() - 13 - x) / 26);
+  return idx < ids.size() ? ids[idx] : -1;
 }
 
 void EditorGroup::MouseMove(float x, float y, unsigned) {
@@ -1168,7 +1199,7 @@ void EditorGroup::MouseMove(float x, float y, unsigned) {
     if (a != hoverAction_ && a >= 0) {
       wstring csvTip;
       csvview::TitleAction(Current(), &csvTip);
-      ShowTip(hwnd, a == 0 ? L"向右拆分编辑器 (Ctrl+\\)" : !csvTip.empty() ? csvTip : L"打开侧边预览 (Ctrl+K V)");
+      ShowTip(hwnd, a == 2 ? preview::LockTip(Current()) : a == 0 ? L"向右拆分编辑器 (Ctrl+\\)" : !csvTip.empty() ? csvTip : L"打开侧边预览 (Ctrl+K V)");
     }
     hoverTab_ = t, hoverClose_ = oc, hoverAction_ = a;
     Invalidate();
@@ -1212,6 +1243,7 @@ void EditorGroup::MouseDown(float x, float y, int b, unsigned, bool dbl) {
     if (g && d && g != this) g->ShowDoc(d, true);
     return;
   }
+  if (a == 2 && b == 0) return preview::SetLocked(this, Current(), !preview::Locked(Current()));
   if (a == 1 && b == 0) {
     if (!Previewable(Current()) && csvview::TitleAction(Current(), nullptr)) return csvview::RunTitleAction(this);
     g_wb->OpenPreview(CurrentPtr(), true);
@@ -1255,6 +1287,7 @@ void EditorGroup::ShowTabMenu(int i) {
   AppendMenuW(m, MF_STRING, 8, L"向右拆分");
   if (Previewable(d.get())) AppendMenuW(m, MF_STRING, 9, L"打开预览");
   if (i == previewTab) AppendMenuW(m, MF_STRING, 10, L"固定");
+  if (preview::IsSide(d.get())) AppendMenuW(m, MF_STRING, 13, preview::Locked(d.get()) ? L"恢复跟随编辑器" : L"锁定在此文件");
   if (!d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Hex)) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (lhist::Enabled() ? 0 : MF_GRAYED), 11, L"查看本地历史");
@@ -1283,6 +1316,7 @@ void EditorGroup::ShowTabMenu(int i) {
     case 10: PinPreview(); break;
     case 11: lhist::ShowTimeline(d->path); break;
     case 12: hexview::OpenAsHex(d->path); break;
+    case 13: preview::SetLocked(this, d.get(), !preview::Locked(d.get())); break;
     default: logview::TabMenuPick(cmd, d);
       csvview::TabMenuPick(cmd, d);
       break;
@@ -1607,7 +1641,10 @@ void EditorGroup::RefreshPreviews(Doc* src) {
 
 void EditorGroup::SyncPreview(Doc* src, int line) {
   Doc* cur = Current();
-  if (cur && cur->kind == DocKind::Preview && !cur->csvTable && cur->source.lock().get() == src) md->ScrollToSourceLine(line);
+  if (cur && cur->kind == DocKind::Preview && !cur->csvTable && cur->source.lock().get() == src) {
+    cur->previewEditorTop = line;
+    md->ScrollToSourceLine(line);
+  }
 }
 
 void EditorGroup::UpdateMargin(bool force) {
@@ -3032,6 +3069,7 @@ void EditorGroup::SetLanguage(const Lang* l) {
   if (attached_ == d) ApplyDocLang(d);
   g_wb->UpdateStatus();
   Invalidate();
+  preview::Poke();  // (it may have a preview now)
 }
 
 void EditorGroup::SetEol(int eol) {
@@ -5220,6 +5258,7 @@ wstring EditorGroup::DiagRemote(const wstring& op, const wstring& arg) {
 }
 
 void EditorGroup::DocTitleChanged() {
+  LayoutTabs();
   Invalidate();
   if (crumbs) crumbs->DocShown();
 }

@@ -947,12 +947,34 @@ void Run(Job& j) {
 }  // namespace
 
 // ---------------------------------------------------------------- table
-Table::Table(const DocPtr& s) : src(s) {
+Table::Table(const DocPtr& s, const ViewMemo* as) : src(s) {
   if (s) {
     srcPath = s->path;
     srcTitle = s->title;
   }
+  if (s && as && as->jsonl == IsJsonlDoc(s.get()) && (as->jsonl || (as->delim == OptsOf(s.get()).delim && as->header == OptsOf(s.get()).header))) {
+    sortCol_ = as->sortCol, sortDir_ = as->sortDir;
+    filter_ = as->filter, filterCol_ = as->filterCol;
+    top = as->top, xoff = as->xoff;
+    caretRow = as->caretRow, anchorRow = as->anchorRow;
+    caretCol = as->caretCol, anchorCol = as->anchorCol;
+    widths = as->widths;
+  }
   Refresh(true);
+}
+
+ViewMemo Table::SaveView() const {
+  ViewMemo m;
+  m.jsonl = Jsonl();
+  if (DocPtr s = src.lock()) m.delim = OptsOf(s.get()).delim;
+  m.header = m.jsonl || header_;
+  m.sortCol = sortCol_, m.sortDir = sortDir_;
+  m.filter = filter_, m.filterCol = filterCol_;
+  m.top = top, m.xoff = xoff;
+  m.caretRow = caretRow, m.anchorRow = anchorRow;
+  m.caretCol = caretCol, m.anchorCol = anchorCol;
+  m.widths = widths;
+  return m;
 }
 
 Table::~Table() {

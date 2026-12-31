@@ -26,6 +26,12 @@ class MarkdownView : public Pane {
   void Refresh();               // re-read source text (debounced by caller)
   void Reparse();               // the same text again (what images are shown changed)
   void ScrollToSourceLine(int line);
+  struct Spot {  // where the view is, to come back to: the source line at its top, and exactly
+    int line = 0;
+    double scroll = 0, height = 0;
+  };
+  Spot GetSpot() const;
+  void SetSpot(const Spot& p);
   Doc* Current() const { return doc_.get(); }
   void ApplyZoom(int zoom);
   wstring Remote(const wstring& op, const wstring& arg);  // test hooks (remote `view markdown <op> [arg]`)

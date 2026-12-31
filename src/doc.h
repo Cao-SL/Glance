@@ -22,6 +22,7 @@ class Table;
 
 // Hex: the file's bytes in the hex view (hexview.h) — a binary file, or any file opened with 以十六进制打开
 enum class DocKind { Text, Huge, Preview, Diff, Image, Hex };
+enum class SidePreview { None, Follows, Locked };  // a preview beside the editor (previewfollow.h)
 
 struct Doc {
   DocKind kind = DocKind::Text;
@@ -86,6 +87,9 @@ struct Doc {
   std::weak_ptr<Doc> diffSource;
   uint64_t diffSourceStamp = 0;
   int previewScrollLine = -1;  // scroll sync hint from the editor
+  int previewEditorTop = -1;   // the editor's first line when the preview was last put in step with it
+  wstring previewPath;         // the file of `source` ("" untitled), known when that is closed
+  SidePreview side = SidePreview::None;
   bool svgPreview = false;     // Preview of an SVG document (else Markdown)
   std::shared_ptr<csv::Opts> csvOpts;   // a CSV / TSV text: the delimiter chosen, the header row (csv.h)
   std::shared_ptr<csv::Table> csvTable; // Preview shown as a table (csvview.h) instead of Markdown

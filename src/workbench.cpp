@@ -42,6 +42,7 @@
 #include "mdedit.h"
 #include "mdhtml.h"
 #include "mdnet.h"
+#include "previewfollow.h"
 #include "print.h"
 #include "htmlmd.h"
 #include "mermaid.h"
@@ -639,6 +640,7 @@ void Workbench::ForgetDoc(Doc* d) {
   cli::DocClosed(d);  // (a launcher waiting for this file: --wait)
   lang::service::Sync(LangDocs());  // (the index drops the declarations of its unsaved text)
   ReleaseDoc(d);
+  preview::Poke();  // (a preview of it says that it is closed)
 }
 
 Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, bool focus) {
@@ -646,6 +648,8 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
   // on a network path the file is looked at and read on a worker (OpenNetFile); open already: only shown
   bool net = IsNetworkPath(path);
   EditorGroup* g = group >= 0 && group < (int)groups_.size() ? groups_[group].get() : ActiveGroup();
+  if (group < 0 && g && groups_.size() == 2 && preview::IsSide(g->Current()))  // (not over the preview beside the editor)
+    g = groups_[g == groups_[0].get() ? 1 : 0].get();
   if (net && !FindDoc(path)) return OpenNetFile(path, line, col, g, focus);
   if (!net && IsDir(path)) {
     OpenFolder(path);
@@ -1751,19 +1755,16 @@ void Workbench::ReconcileReview() {
 
 void Workbench::OpenPreview(DocPtr src, bool beside) {
   if (!src) return;
+  if (beside) return preview::OpenBeside(src);
   DocPtr pv;
   for (auto& d : docs_)
-    if (d->kind == DocKind::Preview && !d->csvTable && d->source.lock() == src) pv = d;
+    if (d->kind == DocKind::Preview && !d->csvTable && !preview::IsSide(d.get()) && d->source.lock() == src) pv = d;
   if (!pv) {
     pv = std::make_shared<Doc>();
     pv->kind = DocKind::Preview;
     pv->source = src;
     pv->svgPreview = IsSvgDoc(src.get());
-    pv->title = L"预览 " + src->title;
-    pv->tip = (pv->svgPreview                         ? L"SVG 预览: "
-               : mermaid::IsMermaidPath(src->path) ? L"Mermaid 预览: "
-                                                   : L"Markdown 预览: ") +
-              src->DisplayPath();
+    preview::SetNames(pv.get(), src.get());
     pv->readOnly = true;
     pv->lang = src->lang;
     docs_.push_back(pv);
@@ -1772,15 +1773,7 @@ void Workbench::OpenPreview(DocPtr src, bool beside) {
   if (srcGroup) {
     if (auto c = srcGroup->GetCursor(); c.valid) pv->previewScrollLine = (int)c.line - 1;
   }
-  EditorGroup* target = beside ? SplitEditor(false) : ActiveGroup();
-  // SplitEditor duplicates the current document; replace it with the preview
-  target->ShowDoc(pv, false);
-  if (beside && srcGroup && target != srcGroup) {
-    int dup = target->IndexOf(src.get());
-    if (dup >= 0 && target->tabs.size() > 1) target->CloseTab(dup, false);
-    SetActiveGroup(srcGroup);
-    srcGroup->FocusEditor();
-  }
+  if (srcGroup) srcGroup->ShowDoc(pv, false);
 }
 
 void Workbench::OpenVirtual(const wstring& title, const string& utf8, const wchar_t* langId, const wstring& tip) {
@@ -3836,6 +3829,7 @@ void Workbench::RegisterCommands() {
   texttools::RegisterCommands();  // 文本工具: JSON / lines / encode-decode / insert (texttools.h)
   macro::RegisterCommands();      // 宏: Ctrl+Alt+R record / stop, Ctrl+Alt+P play (macro.h)
   logview::RegisterCommands();    // 日志: 跟随文件末尾 / 筛选行 (logview.h)
+  preview::RegisterCommands();   // 预览: 锁定 (previewfollow.h)
   csvview::RegisterCommands();   // CSV: 以表格查看 / 设置分隔符 / 按 CSV 查看 (csvview.h)
   cli::RegisterCommands();        // 设置 Glance 为 Git 的编辑器和比较工具 (cli.h)
   cmds::Add(L"editor.toggleWordWrap", L"切换自动换行", L"Alt+Z", [this] {
@@ -4327,6 +4321,7 @@ wstring Workbench::StateDump() {
       wstring info = Format(L"%d.%d %s%s%s kind=%s lang=%s enc=%s eol=%s", gi, i, i == g->active ? L"*" : L"",
                             i == g->previewTab ? L"(preview)" : L"", d->title.c_str(), kinds[(int)d->kind],
                             d->lang ? d->lang->id : L"-", EncName(d->fmt).c_str(), EolName(d->fmt.eol));
+      if (preview::IsSide(d)) info += preview::Locked(d) ? L" side=locked" : L" side=follows";
       if (d->dirty) info += L" dirty";
       if (d->loading) info += L" loading";
       if (netio::Opening(d)) info += L" opening";

@@ -3250,6 +3250,28 @@ void MarkdownView::ScrollToSourceLine(int line) {
   Invalidate();
 }
 
+MarkdownView::Spot MarkdownView::GetSpot() const {
+  Spot p;
+  p.scroll = scroll_, p.height = contentH_;
+  int i = blocks_.empty() ? -1 : FirstBlockAt(scroll_);
+  if (i < 0 || i >= (int)blocks_.size()) return p;
+  const MdBlock& b = *blocks_[i];
+  double y = b.y - b.marginTop, y2 = b.y + b.h;
+  int next = b.srcLine;
+  if (i + 1 < (int)blocks_.size()) next = blocks_[i + 1]->srcLine, y2 = blocks_[i + 1]->y - blocks_[i + 1]->marginTop;
+  p.line = b.srcLine;
+  if (y2 > y && next > b.srcLine) p.line += (int)((next - b.srcLine) * std::clamp((scroll_ - y) / (y2 - y), 0.0, 1.0));
+  return p;
+}
+
+void MarkdownView::SetSpot(const Spot& p) {
+  ScrollToSourceLine(p.line);
+  if (parsing_ || std::abs(contentH_ - p.height) > 0.5) return;  // (laid out differently: the line is close enough)
+  scroll_ = std::clamp(p.scroll, 0.0, std::max(0.0, contentH_ - H()));
+  Settle();
+  Invalidate();
+}
+
 void MarkdownView::Wheel(float n, bool horizontal, unsigned mods) {
   if (zv_) return ZoomWheel(n, horizontal, mods);
   if (mods & MOD_CTRL_) {

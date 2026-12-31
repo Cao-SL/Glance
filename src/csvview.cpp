@@ -5,6 +5,7 @@
 #include "chrome.h"
 #include "commands.h"
 #include "csv.h"
+#include "previewfollow.h"
 #include "editor.h"
 #include "languages.h"
 #include "quickpick.h"
@@ -200,31 +201,22 @@ bool IsTable(const Doc* d) { return d && d->kind == DocKind::Preview && d->csvTa
 
 void OpenTable(const DocPtr& src, bool beside) {
   if (!src || !csv::IsTableSource(src.get())) return;
+  if (beside) return preview::OpenBeside(src);
   DocPtr tv;
   for (auto& d : g_wb->Docs())
-    if (d->csvTable && d->source.lock() == src) tv = d;
+    if (d->csvTable && !preview::IsSide(d.get()) && d->source.lock() == src) tv = d;
   bool jsonl = csv::IsJsonlDoc(src.get());
   if (!tv) {
     tv = std::make_shared<Doc>();
     tv->kind = DocKind::Preview;
     tv->source = src;
-    tv->title = src->title + L" (表格)";
     tv->readOnly = true;
     tv->csvTable = std::make_shared<csv::Table>(src);
     g_wb->Docs().push_back(tv);
   } else if (tv->csvTable->Jsonl() != jsonl) tv->csvTable->Refresh(true);  // (按 CSV / JSONL 查看: the other format)
-  tv->tip = (jsonl ? L"JSONL 表格: " : L"CSV 表格: ") + src->DisplayPath();
+  preview::SetNames(tv.get(), src.get());
   tv->lang = src->lang;
-  EditorGroup* srcGroup = g_wb->ActiveGroup();
-  EditorGroup* target = beside ? g_wb->SplitEditor(false) : srcGroup;
-  if (!target) return;
-  target->ShowDoc(tv, !beside);
-  if (beside && srcGroup && target != srcGroup) {
-    int dup = target->IndexOf(src.get());  // (SplitEditor shows the current document there too)
-    if (dup >= 0 && target->tabs.size() > 1) target->CloseTab(dup, false);
-    g_wb->SetActiveGroup(srcGroup);
-    srcGroup->FocusEditor();
-  }
+  if (EditorGroup* g = g_wb->ActiveGroup()) g->ShowDoc(tv, true);
 }
 
 CsvView* Create(EditorGroup* g) {

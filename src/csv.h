@@ -80,9 +80,22 @@ struct Column {
   bool user = false;  // added by hand (can be removed)
 };
 
+// How a table was looked at, for one made later for the same document (previewfollow.h)
+struct ViewMemo {
+  char delim = 0;  // (Opts::delim) of other columns or records, the rest means nothing
+  bool header = true, jsonl = false;
+  int sortCol = -1, sortDir = 0, filterCol = -1;
+  wstring filter;
+  uint64_t top = 0, caretRow = 0, anchorRow = 0;
+  uint32_t caretCol = 0, anchorCol = 0;
+  float xoff = 0;
+  std::vector<float> widths;
+};
+
 class Table {
  public:
-  explicit Table(const DocPtr& src);
+  explicit Table(const DocPtr& src, const ViewMemo* as = nullptr);
+  ViewMemo SaveView() const;
   ~Table();
   std::weak_ptr<Doc> src;
   wstring srcPath, srcTitle;

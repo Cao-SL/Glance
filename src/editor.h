@@ -93,6 +93,7 @@ class EditorGroup : public Pane {
   void DiffToggleInline();     // switch between side by side and inline (remembered)
   void DiffRefresh(Doc* d);    // d's texts were replaced: re-diff now if it is shown here (else when next shown)
   void ActivateTab(int i, bool focus = true);
+  void ReplaceTab(int i, const DocPtr& d);  // another document in the tab's place (the one there is let go of)
   bool CloseTab(int i, bool ask = true);
   bool CloseDoc(Doc* d, bool ask = true);
   void CloseOthers(int keep);
@@ -348,6 +349,8 @@ class EditorGroup : public Pane {
   void ApplyGoto(int line, int col, int len);
   void LayoutContent();
   void LayoutTabs();
+  std::vector<int> Actions() const;
+  float ActionsW() const;
   int HitTab(float x, float y, bool* onClose) const;
   int HitAction(float x, float y) const;
   void ShowTabMenu(int i);

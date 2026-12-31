@@ -34,6 +34,12 @@ class ImageView : public Pane {
     bool fit = true;
   };
   Info GetInfo() const;
+  struct Spot {  // where the view is, to come back to
+    bool fit = true;
+    float zoom = 1, panX = 0, panY = 0;
+  };
+  Spot GetSpot() const { return {fit_, zoom_, panX_, panY_}; }
+  void SetSpot(const Spot& p);
   void ZoomMenu();
   std::function<void()> onState;  // info / zoom changed
   std::function<void()> onFocus;

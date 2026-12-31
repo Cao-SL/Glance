@@ -48,7 +48,7 @@ constexpr wchar_t Files = 0xEAF0, Search = 0xEA6D, Scm = 0xEA68, Settings = 0xEB
                   Filter = 0xEAF1, WordWrap = 0xEB80, TextSize = 0xEB69, Key = 0xEB11, Database = 0xEACE,
                   Text = 0xEC5E, Code = 0xEAC4, Color = 0xEB5C, Json = 0xEA8B, Kebab = 0xEB10, Maximize = 0xEB4C,
                   Dash = 0xEACC, Branch = 0xEA68, Merge = 0xEAFE, Pin = 0xEB2B, Edit = 0xEA73, Output = 0xEB9D,
-                  Checklist = 0xEAB3;
+                  Checklist = 0xEAB3, Lock = 0xEA75, Unlock = 0xEB74;
 }
 
 namespace gfx {

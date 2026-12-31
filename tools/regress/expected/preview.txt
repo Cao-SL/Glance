@@ -1,0 +1,76 @@
+## a table follows, in one tab
+  activeGroup=0
+  tab=0.0 *table.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *table.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.1 *two.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+  1: [b] [2]
+  2: [a] [1]
+## other kinds of previews
+  activeGroup=0
+  tab=0.2 *doc.md kind=text lang=markdown enc=UTF-8 eol=LF
+  tab=1.0 *预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.3 *pic.svg kind=text lang=xml enc=UTF-8 eol=CRLF
+  tab=1.0 *预览 pic.svg kind=preview lang=xml enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.4 *pie.mmd kind=text lang=plaintext enc=UTF-8 eol=LF
+  tab=1.0 *预览 pie.mmd kind=preview lang=plaintext enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.5 *rows.jsonl kind=text lang=jsonl enc=UTF-8 eol=LF
+  tab=1.0 *rows.jsonl (表格) kind=preview lang=jsonl enc=UTF-8 eol=CRLF side=follows
+## a file without a preview changes nothing
+  activeGroup=0
+  tab=0.6 *code.cpp kind=text lang=cpp enc=UTF-8 eol=LF
+  tab=1.0 *rows.jsonl (表格) kind=preview lang=jsonl enc=UTF-8 eol=CRLF side=follows
+## a table comes back as it was
+  sort=-1 dir=0 filter=
+  sort=0 dir=1 caret=2,1
+  2: [a] [1]
+  1: [b] [2]
+  3: [c] [3]
+  widths kept: True
+## a Markdown preview comes back to its place
+  36 line=72 within=6 y=1494 | Paragraph 37
+  the same place: True
+## going through tabs quickly reads only the last
+  activeGroup=0
+  tab=0.1 *two.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+## locked: stays, and another one follows
+  activeGroup=0
+  tab=0.0 *table.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  activeGroup=0
+  tab=0.0 *table.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  tab=1.1 *table.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.3 *doc.md kind=text lang=markdown enc=UTF-8 eol=LF
+  tab=1.0 two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  tab=1.1 *预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF side=follows
+## unlocked: takes the place of the other
+  activeGroup=1
+  tab=0.3 *doc.md kind=text lang=markdown enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  tab=1.1 预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.3 *doc.md kind=text lang=markdown enc=UTF-8 eol=LF
+  tab=1.0 *预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF side=follows
+## clicked in the explorer: beside the preview, the closed document said so
+  activeGroup=0
+  tab=0.0 *(preview)table.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *table.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.0 *(preview)two.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=follows
+  activeGroup=0
+  tab=0.0 *(preview)code.cpp kind=text lang=cpp enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格)（源已关闭） kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  activeGroup=0
+  tab=0.0 *(preview)two.csv kind=text lang=csv enc=UTF-8 eol=LF
+  tab=1.0 *two.csv (表格) kind=preview lang=csv enc=UTF-8 eol=CRLF side=locked
+  xk | v
+## ends
+  ended: 0

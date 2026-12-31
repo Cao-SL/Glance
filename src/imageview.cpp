@@ -139,6 +139,14 @@ void ImageView::SetDoc(DocPtr d) {
   Reload();
 }
 
+void ImageView::SetSpot(const Spot& p) {
+  fit_ = p.fit;
+  zoom_ = p.zoom;
+  panX_ = p.panX, panY_ = p.panY;
+  ClampPan();
+  Changed();
+}
+
 void ImageView::Reload() {
   ResetResources();
   px_.reset();
