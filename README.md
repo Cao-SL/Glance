@@ -227,3 +227,7 @@ Mermaid（测试用）：`mermaid check <文件>`：构建 `.mmd`（或 `.md` �
 发布前的回归测试：`pwsh tools\regress\run.ps1 -exe <glance.exe>`（需要 PowerShell 7 和 git，空闲机器上约一分钟）。`-only 组` 只跑一组，`-accept` 接受新的输出（提交前请先看 diff）。发布用的 exe 必须在空的构建目录里重新编译。详见 `tools\regress\README.md`。
 
 `tools\gl.ps1` 把一串远程命令发给指定的测试实例（环境变量 `GL_EXE` 选择 exe），`tools\dlg.ps1` 用来应答该实例弹出的对话框，`tools\menu.ps1` 打开并读取、选择它的右键菜单（按命令 id 选择），三者都只向测试实例发窗口消息，不需要真实的键盘鼠标输入。启动参数 `--test-dpi=144` 让自绘界面按指定 DPI 布局，用来在普通屏幕上检查高分屏下的排版（Scintilla 编辑区仍按真实 DPI）。
+
+## 许可证
+
+Glance 自己的代码以 [Apache License 2.0](LICENSE) 发布，Copyright 2026-2027 Glance contributors。`third_party/`、`res/tslib/` 和 `res/typeshed/` 里的第三方内容仍按各自的许可证，见上面“构建”一节。
