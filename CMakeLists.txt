@@ -57,11 +57,21 @@ file(GLOB_RECURSE TYPESHED_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/res/types
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/typeshed.bin
   COMMAND glance-packlib ${CMAKE_SOURCE_DIR}/res/typeshed ${CMAKE_BINARY_DIR}/typeshed.bin
   DEPENDS glance-packlib ${TYPESHED_FILES} VERBATIM)
+# And PDFium (third_party/pdfium/bin: the DLL and its licences): src/pdfdoc.cpp unpacks and loads it when the first PDF is
+# opened, after comparing it with this hash.
+file(GLOB_RECURSE PDFIUM_FILES CONFIGURE_DEPENDS ${TP}/pdfium/bin/*)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/pdfium.bin
+  COMMAND glance-packlib ${TP}/pdfium/bin ${CMAKE_BINARY_DIR}/pdfium.bin
+  DEPENDS glance-packlib ${PDFIUM_FILES} VERBATIM)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TP}/pdfium/bin/pdfium.dll)
+file(SHA256 ${TP}/pdfium/bin/pdfium.dll PDFIUM_SHA256)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/pdfdoc.cpp PROPERTIES
+  COMPILE_DEFINITIONS "PDFIUM_SHA256=\"${PDFIUM_SHA256}\"" INCLUDE_DIRECTORIES ${TP}/pdfium/include)
 set_source_files_properties(${CMAKE_SOURCE_DIR}/res/glance.rc PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/tslib.bin;${CMAKE_BINARY_DIR}/typeshed.bin")
+  OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/tslib.bin;${CMAKE_BINARY_DIR}/typeshed.bin;${CMAKE_BINARY_DIR}/pdfium.bin")
 target_compile_options(glance PRIVATE /W3 /wd4244 /wd4267 /wd4996)
 target_link_libraries(glance PRIVATE scintilla lexilla md4c vterm
-  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp cabinet)
+  d2d1 dwrite d3d11 dxgi windowscodecs imm32 uxtheme dwmapi shlwapi shell32 ole32 oleaut32 comctl32 msimg32 version dbghelp winhttp cabinet bcrypt)
 target_link_options(glance PRIVATE /MANIFEST:NO)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(glance PRIVATE /O2)

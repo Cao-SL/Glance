@@ -1,0 +1,83 @@
+## a file with pages
+  page=1 pages=12 fit=auto marks=4 copy=1 failed=0
+  ink: True
+## the text of its pages
+  1: Page 1 of the book\nneedle number 1\nThe quick brown fox jumps.\nSee page 9\nhttps://example.com/plain
+  2: A word can be divided at the end of a line.\nTwo words apart.
+  3: 第三页的中文，用于检查查找和复\n制。结尾 end
+  4: left one\nleft two\nleft three\nright one\nright two\nright three
+  5: Turned page
+  6: Cropped page
+## selecting
+  2: A word can be divided at the end of a line.\nTwo words apart.
+  word: be
+  line: A word can be divi
+  one: 1
+  dragged: Page 1 of the book\nneedle number 1
+  one line: needle number 1
+  between two: needle number 1
+  below a column: left one\nleft two\n
+  copied: Page 11 of the book\r\nneedle number 11\r\nThe quick brown fox jumps.\r\nPage 12
+  everything: 750 characters
+## find
+  total=7 cur=1 page=1 shown=1 text=[needle]
+  total=7 cur=2 page=7 shown=1 text=[needle]
+  total=7 cur=7 page=12 shown=1 text=[needle]
+  total=0 cur=0 page=? shown=? text=?
+  total=0 cur=0 page=? shown=? text=?
+  total=3 cur=3 page=12 shown=1 text=[number 12]
+  total=0 bad=1
+  total=1 cur=1 page=2 shown=1 text=[divided at]
+  total=1 cur=1 page=3 shown=1 text=[复\n制]
+  selected: 复\n制
+## outline
+  第一章 开始 -> 1
+    1.1 Words -> 2
+    1.2 中文 -> 3
+  Chapter 2 -> 9
+  doc=book.pdf status=ok rows=4 nodes=4 sort=pos follow=1 filter= sel=1 active=1 computing=0 source=editor
+  0	0	标题	第一章 开始	1	-
+  1	1	标题	1.1 Words	1117	.	AS
+  2	1	标题	1.2 中文	2001	.
+  3	0	标题	Chapter 2	8495	.
+## links
+  1: Page 1 of the book\nneedle number 1\nThe quick brown fox jumps.\nSee page 9\nhttps://example.com/plain
+  page 9
+  https://example.com/a?b=1
+  https://example.com/plain
+  page=9
+  page=1
+## pages and sizes
+  page=7
+  150 -> page=7 fit=fixed
+  in -> page=7 fit=fixed
+  out -> page=7 fit=fixed
+  out -> page=7 fit=fixed
+  width -> page=7 fit=width
+  page -> page=7 fit=page
+  auto -> page=7 fit=auto
+  parts: True
+## the file changes while it is open
+  page=4 pages=11
+  pages=11
+  page=4 pages=12
+## a password
+  ready=0 busy=0 error=password wrong=0
+  ready=0 busy=0 error=password wrong=1
+  1: Behind a password
+## copying not allowed
+  1: Not to be copied
+  copy=0
+  []
+  status=此 PDF 的作者设置了不允许复制文字。
+## pages without text, a form, files that are none
+  1:
+  ink: True
+  total=0 cur=0 page=? shown=? text=?
+  status=此 PDF 里没有文字 (可能是扫描件)，无法查找。
+  form ink: True
+  ready=0 busy=0 error=notpdf wrong=0
+  tab=0.6 *notpdf.pdf kind=text lang=plaintext enc=UTF-8 eol=LF
+## the session
+  ended: 0
+  page=8 pages=12 fit=auto

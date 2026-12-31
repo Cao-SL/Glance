@@ -13,4 +13,8 @@ wstring BuiltinTsLib();
 // The same for Python: typeshed's declarations of the standard library (res/typeshed), the folder holding "stdlib".
 wstring BuiltinTypeshed();
 
+// The same for PDFium (third_party/pdfium/bin), the library PDF files are shown with: the folder holding pdfium.dll.
+// again: what is there is not what was packed (damaged, or changed by somebody): removed and unpacked once more.
+wstring BuiltinPdfium(bool again = false);
+
 }  // namespace lang

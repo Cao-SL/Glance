@@ -52,6 +52,7 @@
 #include "review.h"
 #include "reviewview.h"
 #include "outline.h"
+#include "pdfview.h"
 #include "refsview.h"
 #include "rename.h"
 #include "scm.h"
@@ -608,7 +609,7 @@ void Workbench::FocusActiveEditor() {
 // ---------------------------------------------------------------- documents
 DocPtr Workbench::FindDoc(const wstring& path) const {
   for (auto& d : docs_)
-    if ((d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || (d->kind == DocKind::Hex && d->binary)) &&
+    if ((d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Pdf || (d->kind == DocKind::Hex && d->binary)) &&
         !d->path.empty() && IEq(d->path, path))
       return d;
   return nullptr;
@@ -672,6 +673,12 @@ Doc* Workbench::OpenFile(const wstring& rawPath, int line, int col, int group, b
       d->lang = PlainLang();
       d->size = FileSize(path);
       d->mtime = FileTime(path);
+    } else if (pdf::IsPdfPath(path) && pdf::SniffPdf(path)) {
+      d->kind = DocKind::Pdf;  // (read by its view)
+      d->readOnly = true;
+      d->lang = PlainLang();
+      d->size = FileSize(path);
+      d->mtime = FileTime(path);
     } else if (hexview::SniffBinary(path)) {
       hexview::InitDoc(d.get(), true);  // (not read: the hex view streams it)
     } else if (!LoadDoc(d, &err)) {
@@ -703,7 +710,7 @@ struct NetOpen {
   DWORD attr = INVALID_FILE_ATTRIBUTES, error = 0;
   wstring err;
   uint64_t size = 0, mtime = 0;
-  bool image = false, binary = false, huge = false, readOk = false;
+  bool image = false, pdf = false, binary = false, huge = false, readOk = false;
   std::shared_ptr<string> data;
   std::shared_ptr<HugeDoc> hugeDoc;  // huge: opened here (its index is built in the background)
 
@@ -720,6 +727,7 @@ struct NetOpen {
     size = FileSize(path);
     mtime = FileTime(path);
     if ((image = IsImagePath(path))) return;
+    if ((pdf = pdf::IsPdfPath(path) && pdf::SniffPdf(path))) return;
     if ((binary = hexview::SniffBinary(path))) return;
     if ((huge = size >= kHugeLimit)) {
       if (!(hugeDoc = HugeDoc::Open(path, &err))) readOk = false;
@@ -744,8 +752,8 @@ bool FillNetDoc(Doc* d, const DocPtr& keep, NetOpen& r, wstring* err) {
     d->title = PathName(d->path);
     d->tip = d->path;
   };
-  if (r.image) {
-    d->kind = DocKind::Image;
+  if (r.image || r.pdf) {
+    d->kind = r.pdf ? DocKind::Pdf : DocKind::Image;
     d->readOnly = true;
     d->lang = PlainLang();
     return true;
@@ -1853,7 +1861,7 @@ void Workbench::DocChanged(Doc* d) {
 
 void Workbench::ReloadIfChanged(Doc* d, bool force, const uint64_t* knownTime, const uint64_t* knownSize) {
   if (!d || d->path.empty() || d->loading) return;
-  if (d->kind != DocKind::Text && d->kind != DocKind::Huge && d->kind != DocKind::Image && d->kind != DocKind::Hex) return;
+  if (d->kind != DocKind::Text && d->kind != DocKind::Huge && d->kind != DocKind::Image && d->kind != DocKind::Hex && d->kind != DocKind::Pdf) return;
   if (netio::Saving(d)) {  // our own write of it is in flight: looked at once that has ended
     netio::Recheck(d);
     return;
@@ -1897,6 +1905,14 @@ void Workbench::ReloadIfChanged(Doc* d, bool force, const uint64_t* knownTime, c
     d->size = diskSize();
     for (auto& g : groups_)
       if (g->img->Current() == d) g->img->Reload();
+    return;
+  }
+  if (d->kind == DocKind::Pdf) {  // read again where it is shown, once for all views (the place stays), else when it is next
+    d->mtime = t;
+    d->size = diskSize();
+    for (auto& g : groups_)
+      if (g->pdf->Current() == d) return g->pdf->Reload();
+    d->pdf.reset();
     return;
   }
   if (d->kind == DocKind::Hex) {  // re-read where it is shown (the scroll position stays)
@@ -1985,6 +2001,14 @@ bool Workbench::CurrentNav(NavPos& p) const {
     p.doc = Share(d);
     return g->diff->CaretPlace(p.side, p.line, p.col);
   }
+  if (d && g->PdfActive() && g->pdf->Ready()) {
+    p.doc = Share(d);
+    p.path = d->path;
+    const auto at = g->pdf->GetSpot();
+    p.line = at.page + 1;
+    p.col = std::max(1, (int)at.y + 1);
+    return true;
+  }
   if (!d || (d->kind != DocKind::Text && d->kind != DocKind::Huge)) return false;
   auto c = g->GetCursor();
   if (!c.valid) return false;
@@ -2013,6 +2037,11 @@ void Workbench::OpenNav(const NavPos& p) {
     EditorGroup* g = ActiveGroup();
     g->ShowDoc(d, true);
     if (p.side >= 0) return g->DiffActive() ? g->diff->GoToPlace(p.side, p.line, p.col, 0) : (void)0;
+    if (d->kind == DocKind::Pdf && g->PdfActive()) {  // (as it was: page, points down it)
+      pdf::Spot s = g->pdf->GetSpot();
+      s.page = p.line - 1, s.y = (float)(p.col - 1);
+      return g->pdf->SetSpot(s);
+    }
     g->GotoLine(p.line, -1, 0, true);
     if (d->kind == DocKind::Text && g->GetCursor().valid) {
       sptr_t pos = g->sci(SCI_FINDCOLUMN, p.line - 1, p.col - 1);
@@ -2800,7 +2829,7 @@ void Workbench::SaveSession() {
     int active = 0, idx = 0;
     for (int i = 0; i < (int)g->tabs.size(); i++) {
       Doc* d = g->tabs[i].get();
-      if (d->path.empty() || (d->kind != DocKind::Text && d->kind != DocKind::Huge && !(d->kind == DocKind::Hex && d->binary))) {
+      if (d->path.empty() || (d->kind != DocKind::Text && d->kind != DocKind::Huge && d->kind != DocKind::Pdf && !(d->kind == DocKind::Hex && d->binary))) {
         if (i == g->active) active = std::max(0, idx - 1);  // (not restored: the file tab before it)
         continue;
       }
@@ -2937,7 +2966,7 @@ void Workbench::UpdateTitle() {
   if (name.empty()) name = root;  // (a drive: "D:\")
   SetWindowTextW(hwnd, name.empty() ? L"Glance" : (name + L" - Glance").c_str());
   if (explorer)
-    explorer->SetActiveFile(d && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Hex) ? d->path : L"");
+    explorer->SetActiveFile(d && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Pdf || d->kind == DocKind::Hex) ? d->path : L"");
 }
 
 void Workbench::UpdateStatus() {
@@ -3044,6 +3073,7 @@ void Workbench::UpdateStatus() {
     }
     mdedit::AddStatusItems(R, g, d);  // Markdown: word count
     if (g->hex->Visible() && g->hex->Current() == d) g->hex->StatusItems(R);  // offset, selection, byte, size
+    if (g->PdfActive()) g->pdf->StatusItems(R);  // page, selection, size, zoom
     if (g->img->Visible() && g->img->Current() == d) {
       auto in = g->img->GetInfo();
       if (in.ok) {
@@ -3665,7 +3695,7 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"file.autoSaveMode", L"文件: 自动保存方式...", L"", [] { autosave::PickMode(); });
   cmds::Add(L"editor.openAsHex", L"以十六进制打开", L"", [this] { hexview::OpenAsHex(ActiveDoc()->path); }, [this] {
     Doc* d = ActiveDoc();
-    return d && !d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image);
+    return d && !d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Pdf);
   });
   // While the file tree has the focus these act on its selection (the keys shown in its context menu).
   auto treeFocus = [this] { return explorer && explorer->HasFocus() && !root.empty(); };
@@ -4052,9 +4082,15 @@ void Workbench::RegisterCommands() {
     diag::SetEnabled(!diag::Enabled());
     Notify(diag::Enabled() ? L"已在编辑器中显示任务的问题" : L"已隐藏编辑器中的问题标记", 0);
   }, nullptr, true);
-  cmds::Add(L"view.zoomIn", L"放大", L"Ctrl+=", [this] { ApplyZoom(1); }, nullptr, true);
-  cmds::Add(L"view.zoomOut", L"缩小", L"Ctrl+-", [this] { ApplyZoom(-1); }, nullptr, true);
-  cmds::Add(L"view.zoomReset", L"重置缩放", L"Ctrl+0", [this] { ApplyZoom(-editorZoom); }, nullptr, true);
+  auto pdfZoom = [this](int how) {  // a PDF with the focus: its own size, not the text's
+    EditorGroup* g = ActiveGroup();
+    if (!g || !g->PdfActive() || !g->pdf->HasFocus()) return false;
+    g->pdf->Zoom(how);
+    return true;
+  };
+  cmds::Add(L"view.zoomIn", L"放大", L"Ctrl+=", [this, pdfZoom] { if (!pdfZoom(1)) ApplyZoom(1); }, nullptr, true);
+  cmds::Add(L"view.zoomOut", L"缩小", L"Ctrl+-", [this, pdfZoom] { if (!pdfZoom(-1)) ApplyZoom(-1); }, nullptr, true);
+  cmds::Add(L"view.zoomReset", L"重置缩放", L"Ctrl+0", [this, pdfZoom] { if (!pdfZoom(0)) ApplyZoom(-editorZoom); }, nullptr, true);
   cmds::Add(L"view.fullScreen", L"切换全屏", L"F11", [this] { ToggleFullScreen(); }, nullptr, true);
   cmds::Add(L"view.toggleTheme", L"切换浅色/深色主题", L"", [this] {
     bool dark = !g_theme.dark;
@@ -4316,7 +4352,7 @@ wstring Workbench::StateDump() {
     auto* g = groups_[gi].get();
     for (int i = 0; i < (int)g->tabs.size(); i++) {
       Doc* d = g->tabs[i].get();
-      static const wchar_t* kinds[] = {L"text", L"huge", L"preview", L"diff", L"image", L"hex"};
+      static const wchar_t* kinds[] = {L"text", L"huge", L"preview", L"diff", L"image", L"hex", L"pdf"};
       wstring info = Format(L"%d.%d %s%s%s kind=%s lang=%s enc=%s eol=%s", gi, i, i == g->active ? L"*" : L"",
                             i == g->previewTab ? L"(preview)" : L"", d->title.c_str(), kinds[(int)d->kind],
                             d->lang ? d->lang->id : L"-", EncName(d->fmt).c_str(), EolName(d->fmt.eol));

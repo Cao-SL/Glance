@@ -5,6 +5,7 @@
 #include "doc.h"
 #include "hunk.h"
 #include "pane.h"
+#include "pdfspot.h"
 #include "sci.h"
 
 class HugeView;
@@ -12,6 +13,7 @@ class MarkdownView;
 class FindBar;
 class ImageView;
 class HexView;
+class PdfView;
 class DiffView;
 class Breadcrumbs;
 class StickyScroll;
@@ -75,6 +77,7 @@ class EditorGroup : public Pane {
   std::unique_ptr<FindBar> find;
   std::unique_ptr<ImageView> img;
   std::unique_ptr<HexView> hex;    // DocKind::Hex docs (hexview.h)
+  std::unique_ptr<PdfView> pdf;    // DocKind::Pdf docs (pdfview.h)
   std::unique_ptr<DiffView> diff;  // side-by-side / inline diff of DocKind::Diff docs with sideBySide
   std::unique_ptr<Breadcrumbs> crumbs;  // the bar under the tabs (breadcrumbs.h)
   std::unique_ptr<StickyScroll> sticky;  // pinned scope headers at the top of the text (stickyscroll.h)
@@ -116,6 +119,7 @@ class EditorGroup : public Pane {
   void Find(bool replace);
   void FindNext(int dir);
   bool MdActive() const;  // the current document is shown in the Markdown preview (find acts on it)
+  bool PdfActive() const;  // the current document is shown in the PDF view (find acts on it)
   // autoSave (autosave.h): 0 by hand, 1 after a delay (the text is written as it is: no save-time fixes), 2 on a
   // focus / window change or a close (fixes apply). An auto-save never asks: a problem is reported once.
   bool Save(Doc* d, bool saveAs, int autoSave = 0);
@@ -251,6 +255,7 @@ class EditorGroup : public Pane {
     sptr_t first = 0, anchor = 0, caret = 0, xoff = 0;
     uint64_t hugeTop = 0, hugeLine = 0;
     uint32_t hugeCol = 0;
+    pdf::Spot pdfSpot;
     uint64_t hexTop = 0, hexCaret = 0, hexAnchor = 0;
     int gotoLine = 0, gotoCol = -1, gotoLen = 0;  // pending GotoLine while loading
     bool valid = false;

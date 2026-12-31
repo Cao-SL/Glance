@@ -4,6 +4,7 @@
 #include "editor.h"
 #include "languages.h"
 #include "markdown.h"
+#include "pdfview.h"
 #include "settings.h"
 #include "symbols.h"
 #include "workbench.h"
@@ -693,6 +694,41 @@ void Finish(Built& b, Mode m) {
   walk(b.roots, L"", 0);
 }
 
+// A PDF's own outline. A line here is a place in the document (PdfView::OutlinePos).
+std::shared_ptr<Built> FromPdf(const pdf::File& f) {
+  auto b = std::make_shared<Built>();
+  auto& N = b->nodes;
+  std::vector<int> open;  // the entry of each depth
+  int last = 0;
+  for (auto& m : f.marks) {
+    if ((int)N.size() >= kMaxNodes) break;
+    Node n;
+    n.name = m.title;
+    n.kind = OK::Heading;
+    n.line = PdfView::OutlinePos(m, f);
+    n.synthetic = n.line < 0;  // (leads nowhere: never the current one)
+    if (n.line < 0) n.line = last;
+    last = n.line;
+    n.pos = (int)N.size();
+    n.endLine = INT_MAX;
+    open.resize(std::min(open.size(), (size_t)m.depth));
+    n.parent = open.empty() ? -1 : open.back();
+    open.push_back(n.pos);
+    N.push_back(std::move(n));
+  }
+  Finish(*b, Mode::Markdown);
+  // each reaches to the next one that is not below it
+  std::vector<int> up;
+  for (int i = 0; i < (int)N.size(); i++) {
+    while (!up.empty() && N[up.back()].depth >= N[i].depth) {
+      N[up.back()].endLine = std::max(N[up.back()].line, N[i].line - 1);
+      up.pop_back();
+    }
+    up.push_back(i);
+  }
+  return b;
+}
+
 std::shared_ptr<Built> Compute(Mode m, const Lang* lang, const string& text, std::shared_ptr<const sym::DocSymbols> syms) {
   if (FindLoneCr(text) != text.npos) {  // (the lines are the editor's)
     string lf = text;
@@ -950,6 +986,14 @@ void OutlineView::Refresh(bool sync) {
   };
   if (!d) return empty(preview ? kNoSource : kNoEditor);
   if (d->kind == DocKind::Huge) return empty(kTooBig);
+  if (d->kind == DocKind::Pdf) {  // (its version changes when it was read)
+    if (!d->pdf) return empty(L"");
+    if (d->pdf->marks.empty()) return empty(L"此 PDF 没有目录。");
+    gen_++;
+    computing_ = false;
+    version_ = d->version;
+    return Install(FromPdf(*d->pdf), L"", d);
+  }
   if (d->kind != DocKind::Text || d->binary) return empty(kNotText);
   auto mode = ModeFor(d->lang);
   if (!mode) return empty(kUnsupported);
@@ -1144,6 +1188,9 @@ void OutlineView::FollowCaret(bool reveal) {
       if (prev != -1) Invalidate();
       return;
     }
+  } else if (d && d->kind == DocKind::Pdf) {
+    if (!g || g->Current() != d.get() || !g->PdfActive() || d->version != version_) return;
+    line = g->pdf->OutlinePos();
   } else {
     if (!g || !d || g->Current() != d.get() || g->Attached() != d.get() || d->version != version_) return;
     line = (int)g->sci(SCI_LINEFROMPOSITION, g->sci(SCI_GETCURRENTPOS));
@@ -1270,8 +1317,15 @@ void OutlineView::Open(int row, bool focusEditor) {
     Invalidate();
     return;
   }
+  if (d->kind == DocKind::Pdf && n.synthetic) return;
   g_wb->PushNav();
   if (g->Current() != d.get()) g->ShowDoc(d, focusEditor);
+  if (d->kind == DocKind::Pdf) {
+    if (g->PdfActive() && d->pdf && n.pos < (int)d->pdf->marks.size()) g->pdf->GoToPage(d->pdf->marks[n.pos].page, d->pdf->marks[n.pos].y);
+    if (focusEditor) g->FocusEditor();
+    active_ = rows_[sel_ >= 0 ? sel_ : row];
+    return Invalidate();
+  }
   if (n.synthetic) g->GotoLine(n.line + 1, -1, 0, focusEditor);
   else g->GotoLine(n.line + 1, n.col16 + 1, n.len16, focusEditor);
   Invalidate();

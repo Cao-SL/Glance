@@ -29,6 +29,7 @@
 #include "format.h"
 #include "hugeview.h"
 #include "imageview.h"
+#include "pdfview.h"
 #include "lang/core/index.h"
 #include "lang/service.h"
 #include "languages.h"
@@ -294,6 +295,12 @@ bool EditorGroup::CreateGroup(HWND parent) {
     if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
   };
   hex->onFocus = [this] { g_wb->SetActiveGroup(this); };
+  pdf = std::make_unique<PdfView>();
+  pdf->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+  pdf->onState = [this] {
+    if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
+  };
+  pdf->onFocus = [this] { g_wb->SetActiveGroup(this); };
   table.reset(csvview::Create(this));
   diff = std::make_unique<DiffView>();
   diff->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
@@ -313,6 +320,7 @@ bool EditorGroup::CreateGroup(HWND parent) {
     huge->SetHighlight({});
     diff->FindClose();
     md->FindClose();
+    pdf->FindClose();
     FocusEditor();
   };
   find->onLayout = [this] { LayoutContent(); };
@@ -327,6 +335,18 @@ bool EditorGroup::CreateGroup(HWND parent) {
   };
   md->onOpenFind = [this](const wstring& seed) {
     if (!MdActive()) return;
+    g_wb->SetActiveGroup(this);
+    find->SetCanReplace(false);
+    find->Open(false, seed);
+    LayoutContent();
+  };
+  // find in a PDF (find only)
+  pdf->findBar = find.get();
+  pdf->onFindCount = [this](int cur, int total, bool capped) {
+    if (find->IsOpen()) find->SetCount(cur, total, capped);
+  };
+  pdf->onOpenFind = [this](const wstring& seed) {
+    if (!PdfActive() || !pdf->Ready()) return;
     g_wb->SetActiveGroup(this);
     find->SetCanReplace(false);
     find->Open(false, seed);
@@ -504,6 +524,8 @@ void EditorGroup::SaveState() {
     huge->SaveView(s.hugeTop, s.hugeLine, s.hugeCol);
   } else if (d->kind == DocKind::Hex) {
     if (hex->Current() == d) hex->SaveView(s.hexTop, s.hexCaret, s.hexAnchor);
+  } else if (d->kind == DocKind::Pdf) {
+    if (pdf->Current() == d) s.pdfSpot = pdf->GetSpot();
   } else if (attached_ == d) {
     s.first = sci(SCI_GETFIRSTVISIBLELINE);
     s.anchor = sci(SCI_GETANCHOR);
@@ -524,6 +546,8 @@ void EditorGroup::RestoreState(Doc* d) {
     huge->GotoLine(s.hugeLine, s.hugeCol);
   } else if (d->kind == DocKind::Hex) {
     hex->RestoreView(s.hexTop, s.hexCaret, s.hexAnchor);
+  } else if (d->kind == DocKind::Pdf) {
+    pdf->SetSpot(s.pdfSpot);
   } else {
     sci(SCI_SETSEL, s.anchor, s.caret);
     sci(SCI_SETFIRSTVISIBLELINE, s.first);
@@ -540,11 +564,12 @@ void EditorGroup::Attach(Doc* d) {
     if (attached_ != d) ShowWindow(sci.hwnd, SW_HIDE);
   });
   if (attached_ != d) LangGone();
-  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false;
+  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false, showPdf = false;
   if (d) {
     if (d->kind == DocKind::Diff && d->sideBySide) showDiff = true;  // its (empty) sdoc is never attached
     else if (d->kind == DocKind::Huge) showHuge = true;
     else if (d->kind == DocKind::Hex) showHex = true;
+    else if (d->kind == DocKind::Pdf) showPdf = !d->loading;
     else if (d->kind == DocKind::Image || (d->kind == DocKind::Preview && d->svgPreview)) showImg = true;
     else if (d->kind == DocKind::Preview && d->csvTable) showCsv = true;
     else if (d->kind == DocKind::Preview) showMd = true;
@@ -593,19 +618,25 @@ void EditorGroup::Attach(Doc* d) {
     hex->SetDoc(g_wb->Share(d));
     RestoreState(d);
   }
+  if (showPdf && pdf->Current() != d) {
+    pdf->SetDoc(g_wb->Share(d));
+    RestoreState(d);
+  }
   bool sameDiff = showDiff && diff->Current() == d && diff->Visible();  // still shown: the find bar stays open
   bool sameMd = showMd && md->FindActive() && md->Current() == d && md->Visible();
+  bool samePdf = showPdf && pdf->FindActive() && pdf->Current() == d && pdf->Visible();
   if (showDiff) diff->SetDoc(g_wb->Share(d));  // also re-diffs a doc whose texts changed (diffVersion)
   ShowWindow(sci.hwnd, showSci ? SW_SHOWNA : SW_HIDE);
   huge->Show(showHuge);
   md->Show(showMd);
   img->Show(showImg);
   hex->Show(showHex);
+  pdf->Show(showPdf);
   diff->Show(showDiff);
   table->Show(showCsv);
   if (!showCsv) table->SetDoc(nullptr);
-  if (find->IsOpen() && ((md->FindActive() && !sameMd) || !(showSci || showHuge || sameDiff || sameMd))) find->Close();
-  if (!showDiff && !sameMd) find->SetCanReplace(true);
+  if (find->IsOpen() && ((md->FindActive() && !sameMd) || (pdf->FindActive() && !samePdf) || !(showSci || showHuge || sameDiff || sameMd || samePdf))) find->Close();
+  if (!showDiff && !sameMd && !samePdf) find->SetCanReplace(true);
   LayoutContent();
   if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
@@ -622,6 +653,7 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   if (op.rfind(L"crumb", 0) == 0) return crumbs->Remote(op, arg);
   if (op.rfind(L"sticky", 0) == 0) return sticky->Remote(op, arg);
   if (op.rfind(L"hex.", 0) == 0) return hex->Visible() ? hex->Remote(op.substr(4), arg) : L"error: no hex view shown";
+  if (op.rfind(L"pdf.", 0) == 0) return pdf->Visible() ? pdf->Remote(op.substr(4), arg) : L"error: no PDF shown";
   if (op == L"testhtml") {  // testhtml <file>|off: a CF_HTML (or plain HTML) file as the clipboard's HTML for pastemd
     if (Trim(arg).empty() || Trim(arg) == L"off") return htmlmd::SetTestHtml(false), L"ok off";
     string payload;
@@ -749,6 +781,11 @@ wstring EditorGroup::PasteMarkdown() {
   sci(SCI_SCROLLCARET);
   if (r.omittedImages) g_wb->Notify(Format(L"已粘贴为 Markdown；%d 张内嵌图片过大，已省略（保留了图片说明）", r.omittedImages), 1);
   return Format(L"ok %u bytes; omitted images %d", (unsigned)body.size(), r.omittedImages);
+}
+
+bool EditorGroup::PdfActive() const {
+  Doc* d = Current();
+  return d && d->kind == DocKind::Pdf && pdf->Current() == d && pdf->Visible();
 }
 
 bool EditorGroup::MdActive() const {
@@ -894,6 +931,7 @@ void EditorGroup::LetGo(Doc* d) {
   if (md->Current() == d) md->SetDoc(nullptr);
   if (img->Current() == d) img->SetDoc(nullptr);
   if (hex->Current() == d) hex->SetDoc(nullptr);
+  if (pdf->Current() == d) pdf->SetDoc(nullptr);
   if (table->Current() == d) table->SetDoc(nullptr);
   diff->Forget(d);
   if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
@@ -972,6 +1010,7 @@ void EditorGroup::FocusEditor() {
   }
   if (d->kind == DocKind::Huge) huge->Focus();
   else if (d->kind == DocKind::Hex) hex->Focus();
+  else if (d->kind == DocKind::Pdf && !d->loading) pdf->Focus();
   else if (img->Current() == d && img->Visible()) img->Focus();
   else if (diff->Current() == d && diff->Visible()) diff->Focus();
   else if (table->Current() == d && table->Visible()) table->Focus();
@@ -982,7 +1021,7 @@ void EditorGroup::FocusEditor() {
 
 bool EditorGroup::EditorFocused() const {
   HWND f = GetFocus();
-  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == diff->hwnd || f == table->hwnd || IsChild(table->hwnd, f) || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
+  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == pdf->hwnd || IsChild(pdf->hwnd, f) || f == diff->hwnd || f == table->hwnd || IsChild(table->hwnd, f) || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
 }
 
 // ---------------------------------------------------------------- layout & tabs
@@ -1013,6 +1052,7 @@ void EditorGroup::LayoutContent() {
   md->Move(0, y, w, h);
   img->Move(0, y, w, h);
   hex->Move(0, y, w, h);
+  pdf->Move(0, y, w, h);
   table->Move(0, y, w, h);
   diff->Move(0, y, w, h);
   if (find->IsOpen()) {
@@ -1031,6 +1071,7 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   if (d->kind == DocKind::Diff) return col = Hex(0xE2C08D), ic::Diff;
   if (d->kind == DocKind::Huge) return col = Hex(0xCBCB41), ic::Database;
   if (d->kind == DocKind::Hex) return col = Hex(0x8DA1B9), ic::FileBinary;
+  if (d->kind == DocKind::Pdf) return col = Hex(0xE34C26), ic::FilePdf;
   if (d->kind == DocKind::Image || e == L"svg") return col = Hex(0xA074C4), ic::FileMedia;
   if (e == L"md" || e == L"markdown") return col = Hex(0x519ABA), ic::Markdown;
   if (e == L"csv" || e == L"tsv" || e == L"tab" || e == L"psv") return col = Hex(0x89D185), (wchar_t)0xEBB7;  // (codicon table)
@@ -1288,7 +1329,7 @@ void EditorGroup::ShowTabMenu(int i) {
   if (Previewable(d.get())) AppendMenuW(m, MF_STRING, 9, L"打开预览");
   if (i == previewTab) AppendMenuW(m, MF_STRING, 10, L"固定");
   if (preview::IsSide(d.get())) AppendMenuW(m, MF_STRING, 13, preview::Locked(d.get()) ? L"恢复跟随编辑器" : L"锁定在此文件");
-  if (!d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Hex)) {
+  if (!d->path.empty() && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Pdf || d->kind == DocKind::Hex)) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (lhist::Enabled() ? 0 : MF_GRAYED), 11, L"查看本地历史");
     if (d->kind != DocKind::Hex) AppendMenuW(m, MF_STRING, 12, L"以十六进制打开");
@@ -1824,6 +1865,7 @@ wstring EditorGroup::WordOrSelection() const {
   Doc* d = Current();
   if (!d) return {};
   if (MdActive()) return md->FindSeed();  // (the preview: its selection)
+  if (PdfActive()) return pdf->FindSeed();
   if (d->kind == DocKind::Huge) return huge->HasSelection() ? huge->SelectedText() : L"";
   if (DiffActive()) {  // the selection, if it is within one line
     wstring s = diff->SelectedText();
@@ -1843,6 +1885,7 @@ void EditorGroup::Find(bool replace) {
   Doc* d = Current();
   if (csvview::Find(this)) return;  // (a table: its filter box)
   if (MdActive()) return md->onOpenFind(md->FindSeed());  // (the Markdown preview: find only)
+  if (PdfActive()) return pdf->onOpenFind(pdf->FindSeed());
   if (DiffActive()) {  // find only, seeded with the selection
     find->SetCanReplace(false);
     find->Open(false, WordOrSelection());
@@ -1861,7 +1904,7 @@ void EditorGroup::FindNext(int dir) {
   if (!find->IsOpen() || find->Opts().text.empty()) {
     wstring seed = WordOrSelection();
     if (seed.empty()) return Find(false);
-    find->SetCanReplace(!DiffActive() && !MdActive());
+    find->SetCanReplace(!DiffActive() && !MdActive() && !PdfActive());
     find->Open(false, seed);
     LayoutContent();
     FocusEditor();
@@ -1875,6 +1918,7 @@ void EditorGroup::OnFind(int dir) {
   FindOpts o = find->Opts();
   if (DiffActive()) return diff->Find(o, dir);  // (reports its count through diff->onFindCount)
   if (MdActive()) return md->Find(o, dir);      // (reports its count through md->onFindCount)
+  if (PdfActive()) return pdf->Find(o, dir);
   if (d->kind == DocKind::Huge) {
     huge->SetHighlight(o);
     if (o.text.empty()) {
@@ -2527,6 +2571,11 @@ void EditorGroup::GotoLine(int line, int col, int len, bool focus) {
   Doc* d = Current();
   if (!d) return;
   if (d->kind == DocKind::Hex) return;  // (offsets: hex->PromptGoto)
+  if (d->kind == DocKind::Pdf) {
+    if (pdf->Current() == d) pdf->GoToPage(line - 1);
+    if (focus) FocusEditor();
+    return;
+  }
   if (d->kind == DocKind::Huge) {
     huge->GotoLine(line > 0 ? line - 1 : 0, col > 0 ? col - 1 : 0);
     if (focus) huge->Focus();
@@ -2563,6 +2612,7 @@ void EditorGroup::ApplyGoto(int line, int col, int len) {
 }
 
 int EditorGroup::CurrentLine() const {
+  if (PdfActive()) return pdf->CurrentPage() + 1;  // (a page is what a line is elsewhere)
   Cursor c = GetCursor();
   return c.valid ? (int)c.line : 0;
 }
@@ -2572,6 +2622,7 @@ int EditorGroup::LineCount() const {
   if (!d) return 0;
   if (d->kind == DocKind::Huge) return (int)std::min<uint64_t>(d->huge->LineCount(), INT_MAX);
   if (DiffActive()) return diff->LineCount();
+  if (PdfActive()) return pdf->PageCount();
   if (attached_ == d) return (int)sci(SCI_GETLINECOUNT);
   return 0;
 }
@@ -2691,7 +2742,7 @@ bool EditorGroup::SaveNow(Doc* d, bool saveAs, int autoSave) {
     if (!saveAs && !autoSave && netio::HoldSave(g_wb->Share(d), 0)) return true;  // (renamed meanwhile: see below)
     return !saveAs && !autoSave && hexview::Save(d);
   }
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->binary)
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->kind == DocKind::Pdf || d->binary)
     return false;
   if (autoSave && (saveAs || d->path.empty() || d->kind != DocKind::Text)) return false;  // (never asks for a name)
   if (d->loading) {  // its text is not there yet (still being read): nothing to write (never an empty file)
@@ -4148,6 +4199,7 @@ bool EditorGroup::SelectionLines(int& first, int& last) const {
 wstring EditorGroup::SelectedText() const {
   Doc* d = Current();
   if (DiffActive()) return diff->SelectedText();
+  if (PdfActive()) return pdf->SelectedText();
   if (!d || attached_ != d) return {};
   sptr_t a = sci(SCI_GETSELECTIONSTART), b = sci(SCI_GETSELECTIONEND);
   return a != b ? Widen(sci.Text(a, b)) : L"";

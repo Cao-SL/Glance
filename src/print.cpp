@@ -1108,6 +1108,7 @@ Source Active() {
   switch (d->kind) {
     case DocKind::Image: return s.why = L"图片不能打印", s;
     case DocKind::Hex: return s.why = L"十六进制视图不能打印", s;
+    case DocKind::Pdf: return s.why = L"PDF 请用默认程序打开后打印（在页面上单击右键）", s;
     case DocKind::Diff:
       if (g->DiffActive()) return s.why = L"并排对比不能打印（切换到内联对比后可打印）", s;
       [[fallthrough]];

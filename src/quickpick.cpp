@@ -493,11 +493,14 @@ void QuickPick::Filter() {
     swscanf_s(q.c_str() + 1, L"%d:%d", &line, &col);
     PickItem it;
     int total = g ? g->LineCount() : 0;
+    const bool pages = g && g->PdfActive();
     if (line > 0) {
-      it.label = col > 0 ? Format(L"转到第 %d 行, 第 %d 个字符", line, col) : Format(L"转到第 %d 行", line);
+      it.label = pages ? Format(L"转到第 %d 页", total > 0 ? std::min(line, total) : line) : col > 0 ? Format(L"转到第 %d 行, 第 %d 个字符", line, col) : Format(L"转到第 %d 行", line);
       it.accept = [line, col] {
         if (auto* g = g_wb->ActiveGroup()) g->GotoLine(line, col > 0 ? col : -1);
       };
+    } else if (pages) {
+      it.label = Format(L"当前页: %d, 共 %s 页。请键入要转到的页码。", g->CurrentLine(), FormatCount(total).c_str());
     } else {
       it.label = Format(L"当前行: %d, 共 %s 行。请键入要转到的行号。", g ? g->CurrentLine() : 0, FormatCount(total).c_str());
     }

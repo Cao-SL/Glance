@@ -8,7 +8,7 @@
 namespace lang {
 namespace {
 
-constexpr int kTsLib = 201, kTypeshed = 202;  // IDR_TSLIB and IDR_TYPESHED in res/glance.rc
+constexpr int kTsLib = 201, kTypeshed = 202, kPdfium = 203;  // IDR_TSLIB, IDR_TYPESHED and IDR_PDFIUM in res/glance.rc
 constexpr uint64_t kUnusedTicks = 30ull * 24 * 3600 * 10'000'000;  // an older version's folder goes after 30 days
 constexpr uint64_t kStaleTicks = 3600ull * 10'000'000;            // a folder left half-written, after an hour
 
@@ -180,6 +180,15 @@ wstring BuiltinTypeshed() {
   static std::once_flag once;
   static wstring dir;
   std::call_once(once, [] { dir = Prepare(kTypeshed, L"typeshed"); });
+  return dir;
+}
+
+wstring BuiltinPdfium(bool again) {
+  static std::mutex mu;
+  std::lock_guard l(mu);
+  static wstring dir;
+  if (again && !dir.empty()) RemoveTree(std::exchange(dir, {}));
+  if (dir.empty()) dir = Prepare(kPdfium, L"pdfium");
   return dir;
 }
 

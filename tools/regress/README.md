@@ -52,6 +52,7 @@ of its own, so commit hashes never change. On its own it writes them to `build\r
 | session | file tree, quick open, terminal, unsaved text after a shutdown and after a crash, the question on closing |
 | docs | outline, Markdown preview, mathematics, links, every kind of Mermaid diagram, SVG, Markdown to HTML and back |
 | data | CSV and JSONL tables, hexadecimal view, a file of about 100 MB (made and deleted by the run) |
+| pdf | PDF files: text, Chinese, turned and cropped pages, selection and copying, find, outline, links, zoom, a password, scans, damaged files, a file that changes while it is open, the session. The files are made by `files\pdf\make.js` |
 | lang-ts-py, lang-cs-cpp, lang-go-java-rust | parsing, index, definitions, references, implementations, types, hover, completion, and the definition of every name in the samples |
 | rename | F2 by meaning in all seven languages: what is written, what is only listed or warned about, what is refused; Lombok, cgo, Rust macros; the references view afterwards |
 | rename-files | F2 and the files it writes: encodings and line ends, all or nothing when a file is in the way, several groups, folder links, names that change the meaning, the keyboard |

@@ -15,13 +15,17 @@ struct DocMarks;
 namespace hexview {
 struct Edits;
 }
+namespace pdf {
+class File;
+}
 namespace csv {
 struct Opts;
 class Table;
 }
 
+// Pdf: a PDF file in the PDF view (pdfview.h)
 // Hex: the file's bytes in the hex view (hexview.h) — a binary file, or any file opened with 以十六进制打开
-enum class DocKind { Text, Huge, Preview, Diff, Image, Hex };
+enum class DocKind { Text, Huge, Preview, Diff, Image, Hex, Pdf };
 enum class SidePreview { None, Follows, Locked };  // a preview beside the editor (previewfollow.h)
 
 struct Doc {
@@ -55,6 +59,7 @@ struct Doc {
   int tabWidth = 4;
   std::shared_ptr<HugeDoc> huge;
   std::shared_ptr<hexview::Edits> hexEdits;  // Hex: the bytes typed over, not saved yet, and their undo (hexview.cpp)
+  std::shared_ptr<pdf::File> pdf;            // Pdf: the open file, shared by the views (null: not read yet)
   std::weak_ptr<Doc> source;  // Preview: the markdown document
   wstring diffPath;           // Diff: file path
   wstring diffFrom;           // a git change that renamed the file: its old path, which the left side is read from
@@ -121,14 +126,14 @@ struct Doc {
   std::shared_ptr<std::unordered_map<string, int>> words;  // identifier -> occurrences
 
   // The file on disk (its time stamp t) is not the version this document last read, wrote or was told about: the
-  // time stamp differs or, for a text or hex document, the size. (The size catches another program writing within
+  // time stamp differs or, for a text, hex or PDF document, the size. (The size catches another program writing within
   // the same time stamp as our own save or load: one NTFS tick, 2 s on FAT, a network share's rounding.)
   bool DiskDiffers(uint64_t t) const {
-    return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex) && FileSize(path) != size);
+    return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex || kind == DocKind::Pdf) && FileSize(path) != size);
   }
   // The same with the size read already (with t, on a worker: a file on a network path)
   bool DiskDiffers(uint64_t t, uint64_t sz) const {
-    return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex) && sz != size);
+    return t != mtime || ((kind == DocKind::Text || kind == DocKind::Hex || kind == DocKind::Pdf) && sz != size);
   }
 
   bool IsVirtual() const { return path.empty(); }
