@@ -2932,11 +2932,10 @@ void Workbench::HandleArgs(const std::vector<wstring>& args, const wstring& cwd)
 // ---------------------------------------------------------------- status & title
 void Workbench::UpdateTitle() {
   Doc* d = ActiveDoc();
-  wstring t;
-  if (d) t = (d->dirty ? L"● " : L"") + d->title + L" - ";
-  if (!root.empty()) t += PathName(root) + L" - ";
-  t += L"Glance";
-  SetWindowTextW(hwnd, t.c_str());
+  // The window is named after its folder only, so it keeps its name in the taskbar while tabs change.
+  wstring name = PathName(root);
+  if (name.empty()) name = root;  // (a drive: "D:\")
+  SetWindowTextW(hwnd, name.empty() ? L"Glance" : (name + L" - Glance").c_str());
   if (explorer)
     explorer->SetActiveFile(d && (d->kind == DocKind::Text || d->kind == DocKind::Huge || d->kind == DocKind::Image || d->kind == DocKind::Hex) ? d->path : L"");
 }
