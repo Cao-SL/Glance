@@ -37,7 +37,8 @@ function Same-Bytes([string]$rel, [byte[]]$want) {
 
 # ---------------------------------------------------------------- git (the workspaces' own configuration)
 $gitEnv = @{ GIT_CONFIG_GLOBAL = (Path 'gitconfig'); GIT_CONFIG_NOSYSTEM = '1'; GIT_CEILING_DIRECTORIES = $Run.Replace('\', '/'); GIT_TERMINAL_PROMPT = '0'
-             GIT_AUTHOR_DATE = '1717236000 +0800'; GIT_COMMITTER_DATE = '1717236000 +0800'; GIT_DIR = $null; GIT_WORK_TREE = $null; GIT_INDEX_FILE = $null }
+             GIT_AUTHOR_DATE = '1717236000 +0800'; GIT_COMMITTER_DATE = '1717236000 +0800'; GIT_DIR = $null; GIT_WORK_TREE = $null; GIT_INDEX_FILE = $null
+             GIT_AUTHOR_NAME = $null; GIT_AUTHOR_EMAIL = $null; GIT_COMMITTER_NAME = $null; GIT_COMMITTER_EMAIL = $null }   # (they would change the hashes)
 function Make-Workspaces([string[]]$only) { & (Join-Path $Here 'make-workspaces.ps1') -out $Run -only $only }
 function Git([string]$ws, [string[]]$arguments) {
   $si = [Diagnostics.ProcessStartInfo]::new('git')

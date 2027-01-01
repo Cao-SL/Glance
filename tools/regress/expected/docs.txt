@@ -45,6 +45,8 @@
   tab=0.0 doc.md kind=text lang=markdown enc=UTF-8 eol=LF
   tab=0.1 预览 doc.md kind=preview lang=markdown enc=UTF-8 eol=CRLF
   tab=0.2 *other.md kind=text lang=markdown enc=UTF-8 eol=LF
+## an SVG that would take for ever to draw
+  bomb.svg error 368x26 nat=0x0 label=无法显示图片: bomb.svg (此 SVG 重复引用的元素过多，无法显示)
 ## Mermaid: every kind of diagram, geometry checked
   flowchart: flowchart ok
   sequence: sequence ok

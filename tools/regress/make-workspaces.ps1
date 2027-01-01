@@ -29,7 +29,8 @@ $config = Join-Path $out 'gitconfig'
 	auto = 0
 "@.Replace("`r", ''), $utf8)
 $gitEnv = @{ GIT_CONFIG_GLOBAL = $config; GIT_CONFIG_NOSYSTEM = '1'; GIT_CEILING_DIRECTORIES = $out.Replace('\', '/'); GIT_TERMINAL_PROMPT = '0'
-             GIT_AUTHOR_DATE = '1717236000 +0800'; GIT_COMMITTER_DATE = '1717236000 +0800'; GIT_DIR = $null; GIT_WORK_TREE = $null; GIT_INDEX_FILE = $null }
+             GIT_AUTHOR_DATE = '1717236000 +0800'; GIT_COMMITTER_DATE = '1717236000 +0800'; GIT_DIR = $null; GIT_WORK_TREE = $null; GIT_INDEX_FILE = $null
+             GIT_AUTHOR_NAME = $null; GIT_AUTHOR_EMAIL = $null; GIT_COMMITTER_NAME = $null; GIT_COMMITTER_EMAIL = $null }   # (they would change the hashes)
 
 function Invoke-Git([string]$dir, [string[]]$arguments, [byte[]]$stdin, [switch]$mayFail) {
   $si = [Diagnostics.ProcessStartInfo]::new('git')

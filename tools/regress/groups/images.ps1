@@ -148,6 +148,7 @@ Check 'a conflict: ours and theirs' {
 Check 'two files, and an SVG' {
   Do-It 'run editor.closeAll' "open $(Path 'img\mark.svg')"
   $r = Wait 'state' '(?m)^tab=.*\*.*mark\.svg'; if ($r -like 'TIMEOUT*') { $r }
+  $r = Wait 'index verify' '^same'; if ($r -like 'TIMEOUT*') { $r }   # (the list to choose from stays as it was when opened)
   Do-It 'run compare.withFile'
   $r = Wait 'pick rows 50' 'added\.png'; if ($r -like 'TIMEOUT*') { $r }
   Do-It 'pick enter added.png'

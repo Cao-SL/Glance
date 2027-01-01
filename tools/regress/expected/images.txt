@@ -139,6 +139,11 @@
   mode=side fit
   left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
   right: mark.svg (工作区) | failed: 此 SVG 重复引用的元素过多，无法显示
+  the same, with the references written as escapes:
+  left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
+  mode=side fit
+  left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
+  right: mark.svg (工作区) | failed: 此 SVG 重复引用的元素过多，无法显示
 ## in the change review, and on to the next file
   mode=side fit
   left: big.png (基线 <time>) | 40 x 30 PNG 4898 bytes

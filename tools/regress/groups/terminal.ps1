@@ -306,8 +306,10 @@ Check 'scrolled back while a full-screen program runs: the wheel scrolls' {
 }
 Check 'paths of other computers in the text are not looked for' {
   $share = '//localhost/' + (Path 'work\src\a.c').Replace(':', '$').Replace('\', '/')
-  Print "$wipe$share`r`n$($share.Replace('/', '\'))`r`n$(Path 'work\src\a.c')"
-  foreach ($row in 1..3) { Do-It "view terminal mouse move 5 $row 0 c"; (T 'hover') -replace 'cells=\d+-\d+', 'a link' }
+  # (the last one is a path that is looked for; relative, as a full one does not fit into the row in a deep folder)
+  foreach ($p in $share, $share.Replace('/', '\'), 'src\a.c') {
+    Print "$wipe$p"; Do-It 'view terminal mouse move 5 1 0 c'; (T 'hover') -replace 'cells=\d+-\d+', 'a link'
+  }
   Do-It 'run terminal.kill'
 }
 Check 'closing another tab leaves the one in front' {
