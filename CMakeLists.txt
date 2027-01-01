@@ -84,7 +84,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   endforeach()
   set_source_files_properties(${UI_SRC} PROPERTIES COMPILE_OPTIONS /O1)
   # PDB is written next to the exe (not shipped); crash.log stacks are symbolized from it when present.
-  target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+  # /PDBALTPATH: the exe is given to others, and would carry the full path of the build folder.
+  target_link_options(glance PRIVATE /DEBUG /OPT:REF /OPT:ICF /PDBALTPATH:glance.pdb)
 endif()
 # The lambda processor of /std:c++20 takes the copy of a captured reference ([=] or [name] with const wstring& name) for
 # noexcept: without memory for it the program ends there, whatever catches (MSVC 14.44). The earlier one is right. Not for

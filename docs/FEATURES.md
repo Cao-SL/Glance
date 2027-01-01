@@ -1,6 +1,6 @@
 # Glance 功能说明
 
-每项功能的完整说明。概览、构建和远程控制见 [README](../README.md)，设计与取舍见 [DESIGN](DESIGN.md)。
+每项功能的完整说明。概览见 [README](../README.md)，构建见 [BUILDING](BUILDING.md)，远程控制见 [REMOTE](REMOTE.md)，设计与取舍见 [DESIGN](DESIGN.md)。
 
 - **核对改动**：变更审阅、连续审阅、审阅批注、比较、差异视图代码导航、比较分支、比较文件夹、本地历史、补丁、合并冲突
 - **与助手配合**：与助手配合、命令行、终端、运行任务、问题列表

@@ -75,7 +75,12 @@ void CrashLog(EXCEPTION_POINTERS* ep) {
                  (uint64_t)mc.PrivateUsage >> 20);
   HANDLE proc = GetCurrentProcess();
   SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-  SymInitialize(proc, nullptr, TRUE);
+  // glance.pdb is looked for beside the exe: the exe names it without a folder (/PDBALTPATH), and by default only the
+  // current folder is searched.
+  wchar_t dir[1024]{};
+  GetModuleFileNameW(nullptr, dir, 1023);
+  if (wchar_t* slash = wcsrchr(dir, L'\\')) *slash = 0;
+  SymInitializeW(proc, dir, TRUE);
   CONTEXT ctx = *ep->ContextRecord;
   STACKFRAME64 f{};
   f.AddrPC.Offset = ctx.Rip;
