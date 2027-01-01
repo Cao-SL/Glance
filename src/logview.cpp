@@ -12,6 +12,7 @@
 #include "hugedoc.h"
 #include "hugeview.h"
 #include "languages.h"
+#include "notes.h"
 #include "settings.h"
 #include "textio.h"
 #include "workbench.h"
@@ -931,6 +932,7 @@ void Apply(const std::shared_ptr<Follow>& f, const std::shared_ptr<Result>& r) {
     if (d->partial) throw std::bad_alloc();
     diag::TextReplaced(d.get());
     bookmarks::TextReplaced(d.get());
+    notes::TextReplaced(d.get());
     d->fmt = r->fmt;
     d->size = r->newOffset;
     d->mtime = r->mtime;

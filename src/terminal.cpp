@@ -1344,6 +1344,22 @@ void TerminalPanel::Paste() {
   PasteText(GetClipboardText(hwnd));
 }
 
+bool TerminalPanel::Running() const {
+  TermSession* s = Active();
+  return s && !s->exited;
+}
+
+bool TerminalPanel::TakesPaste() const {
+  TermSession* s = Active();
+  if (!s || s->exited) return false;
+  // (libvterm does not tell the mode, it only acts on it: looks at what it would send)
+  bool marks = false;
+  vterm_output_set_callback(s->vt, [](const char*, size_t, void* p) { *(bool*)p = true; }, &marks);
+  vterm_keyboard_start_paste(s->vt);
+  vterm_output_set_callback(s->vt, OutputCb, s);
+  return marks;
+}
+
 void TerminalPanel::PasteText(const wstring& text) {
   if (text.empty()) return;
   if (!Active()) NewSession();

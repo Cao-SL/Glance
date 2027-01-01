@@ -8,6 +8,7 @@
 #include "foldercmp.h"
 #include "localhistory.h"
 #include "netio.h"
+#include "notes.h"
 #include "scm.h"
 #include "settings.h"
 #include "chrome.h"
@@ -230,6 +231,7 @@ void RetargetDocs(const wstring& from, const wstring& to) {
     g_wb->DocChanged(d.get());
     g_wb->ReloadIfChanged(d.get());  // clears a "deleted" mark the file watcher may have set meanwhile
   }
+  notes::Moved(from, to);  // (after the documents: their markers are put for the new path)
 }
 }  // namespace
 

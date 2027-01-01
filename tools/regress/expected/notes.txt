@@ -76,7 +76,7 @@
   alpha.txt:3 old | Changed text
   sub\delta.js:20 gone | Use one declaration
 ## the notes go into the terminal once
-  status=批注没有发送：终端刚刚打开，请先在里面启动助手，再发送一次。
+  status=批注没有发送：当前终端里没有等待输入的助手。请先启动它再发送，或复制为 Markdown。
   count=2 new=2
   panel=on terminals=1
   count=2 new=0
@@ -112,6 +112,10 @@
   beta.txt:20 | While it is locked
   zeta.txt:2 | From another window
   in the file: While it is locked, And after, From another window
+## a file renamed in Glance takes its notes along
+  moved.txt:5 | Another
+  moved.txt:12 | On the tenth
+  tip: 批注: On the tenth
 ## viewed marks in a branch comparison
   ok
   M +4 -2 alpha.txt

@@ -30,6 +30,8 @@ class TerminalPanel : public Pane {
   void Copy();
   void Paste();
   bool OpenLinkAt(float x, float y);  // the file path or URL printed at this point (DIPs); false if none
+  bool Running() const;     // the active terminal has a program that has not ended
+  bool TakesPaste() const;  // the active program asked for bracketed paste: several lines reach it as one text
   void PasteText(const wstring& text);  // as a (bracketed) paste: multi-line text is not run line by line
   void Clear();
   std::function<void()> onClosePanel, onToggleMaximize;

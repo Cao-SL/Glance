@@ -58,9 +58,11 @@ Check 'edit and remove a note' {
   G 'note edit 0 Changed text' 'note edit 1 '
 }
 Check 'the notes go into the terminal once' {
-  Do-It 'note send'; Said  # (no terminal was open: a shell just started would run them line by line)
+  Do-It 'note send'; Said  # (no terminal: a shell just started would run them line by line)
+  Ask 'note send' 7; Said  # (a shell is running)
   (G 'note state') -split "`n" | Select-Object -First 1
-  Do-It 'note send'
+  Write-Bytes 'asks.txt' "$([char]27)[?2004h"  # (what an assistant prints: it wants a paste marked as one)
+  Do-It "view terminal print $(Path 'asks.txt')" 'note send'
   State '^panel='
   G 'note state' 'note md' 'note clearsent'
   Do-It 'run terminal.kill' 'run terminal.toggle'
@@ -118,7 +120,14 @@ Check 'the notes cannot be read for a moment, damaged lines' {
   G 'note add And after' | Out-Null
   $t = [IO.File]::ReadAllText($store, $utf8); "in the file: $(@('While it is locked', 'And after', 'From another window' | Where-Object { $t.Contains($_) }) -join ', ')"
 }
-Remove-Item (Path 'ws\equal.txt'), (Path 'ws\short.txt')
+Check 'a file renamed in Glance takes its notes along' {
+  Open 'ws\equal.txt'
+  Do-It 'view explorer rename equal.txt|moved.txt'
+  $r = Wait 'state' '(?m)^tab=.*moved\.txt'; if ($r -like 'TIMEOUT*') { $r }
+  (G 'note state') -split "`n" | Where-Object { $_ -match 'equal|moved' }
+  'tip: ' + (G 'note tip 12')
+}
+Remove-Item (Path 'ws\moved.txt'), (Path 'ws\short.txt')
 function Compared { (Wait 'view scm compare state' 'status=ok busy=0(.|\n)*zeta') -split "`n" | Where-Object { $_ -match '^\d+ [A-Z] ' } | ForEach-Object { $_ -replace '^\d+ ' } }
 function Compare-Row([string]$file) { [regex]::Match((G 'view scm compare state'), "(?m)^(\d+) [A-Z] .*$file").Groups[1].Value }
 Check 'viewed marks in a branch comparison' {

@@ -2022,6 +2022,7 @@ void DiffView::MouseUp(float, float, int, unsigned) {
 
 void DiffView::MouseLeave() {
   ClearHover();
+  NoteHover(-1, -1);
   hoverX_ = hoverY_ = -1;
   if (hoverBtn_ >= 0 || vbar_.hot || hhot_ || hoverHunk_ >= 0 || hoverAct_ >= 0 || xhot_) {
     hoverBtn_ = hoverHunk_ = hoverAct_ = -1;

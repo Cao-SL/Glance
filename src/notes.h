@@ -43,6 +43,7 @@ void AddFor(const wstring& path, int side, const std::vector<std::string_view>& 
 // The editor: puts the markers of the notes into d (when the notes or the text changed since)
 void ApplyMarkers(Doc* d);
 void TextReplaced(Doc* d);  // the whole text was replaced (which took the markers)
+void Moved(const wstring& from, const wstring& to);  // a file or a folder was renamed or moved here in Glance
 bool Has(const Doc* d);
 wstring TipAt(Doc* d, int line);   // "" when no note is there
 bool EditAt(Doc* d, int line);     // false: none there

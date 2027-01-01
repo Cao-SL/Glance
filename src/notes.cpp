@@ -472,6 +472,14 @@ void TextReplaced(Doc* d) {
     if (auto* g = g_wb->Group(i); g && g->Attached() == d) g->UpdateDiagMargin();
 }
 
+void Moved(const wstring& from, const wstring& to) {
+  Ensure();
+  bool any = false;
+  for (auto& n : g_notes)
+    if (PathUnder(n.path, from)) n.path = to + n.path.substr(from.size()), any = true;
+  if (any) Changed();
+}
+
 bool Has(const Doc* d) { return d && !d->notesAt.empty(); }
 
 static std::vector<int> IdsAt(Doc* d, int line) {
@@ -546,15 +554,22 @@ static const wchar_t* const kNone = L"还没有批注。在差异或编辑器里
 void Send() {
   Ensure();
   if (!NewCount()) return g_wb->Notify(g_notes.empty() ? kNone : L"没有新的批注：都已发送过。");
-  if (!g_wb->terminal->HasSessions()) {  // (a shell just started would run the text line by line)
+  if (!g_wb->terminal->Running()) {  // (a shell just started would run the text line by line)
     g_wb->ShowPanel(true, true);
-    return g_wb->Notify(L"批注没有发送：终端刚刚打开，请先在里面启动助手，再发送一次。", 1);
+    return g_wb->Notify(L"批注没有发送：当前终端里没有运行中的助手，请先启动它，再发送一次。", 1);
   }
   Follow([](const Gone& gone) {
+    g_wb->ShowPanel(true, true);
+    // A shell would run the text line by line. Asks instead of refusing: an older Windows may not pass on that a
+    // program takes a paste as one text.
+    if (!g_wb->terminal->TakesPaste() &&
+        g_wb->Ask(L"当前终端里的程序没有表示支持整段粘贴，可能只是一个命令行提示符。\n"
+                  L"在命令行提示符里，批注会被逐行当作命令执行。\n\n确定里面正在运行助手，仍要发送吗？",
+                  MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+      return g_wb->Notify(L"批注没有发送。", 1);
     int n = NewCount();
     string md = Markdown(true, gone);
-    if (md.empty()) return;
-    g_wb->ShowPanel(true, true);
+    if (md.empty() || !g_wb->terminal->Running()) return;
     g_wb->terminal->PasteText(Widen(md));
     g_wb->terminal->FocusTerminal();
     MarkSent();
