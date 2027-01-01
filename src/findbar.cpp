@@ -186,7 +186,7 @@ void FindBar::Paint(Canvas& c) {
   wstring label;
   if (find_->Text().empty()) label = L"无结果";
   else if (total_ < 0) label = L"查找中...";  // (a PDF: nothing yet)
-  else if (total_ == 0) label = L"无结果";
+  else if (total_ == 0) label = capped_ ? L"未找完" : L"无结果";  // (given up on a slow pattern: there may be some)
   else label = Format(L"%d / %d%s", cur_, total_, capped_ ? L"+" : L"");
   if (m.label)
     c.Text(label, inputX + inputW + 4, 6, W() - 80 - (inputX + inputW + 4), 24,
