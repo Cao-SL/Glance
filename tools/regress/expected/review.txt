@@ -153,9 +153,9 @@
   2 named here changed=1
   3 before round 1 changed=2
 ## reverting everything, with a question
-  asks: Button: 确定 / Button: 取消 / Static: 把 3 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  asks: Button: 确定 / Button: 取消 / Static: 把 3 个文件全部还原到基线时的内容？ /  / 之后在 Glance 里保存过的文件，恢复为最后一次保存的内容。基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
   plain\a.bin: bytes as expected
-  asks: Button: 确定 / Button: 取消 / Static: 把 3 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  asks: Button: 确定 / Button: 取消 / Static: 把 3 个文件全部还原到基线时的内容？ /  / 之后在 Glance 里保存过的文件，恢复为最后一次保存的内容。基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
   plain\t.txt: bytes as expected
   plain\a.bin: bytes as expected
   c.bin is there: False
@@ -167,7 +167,7 @@
   A file\inner.txt +1 -0
   file: error: file: 现在有一个同名的文件夹，文件夹未改动。
   plain\file\inner.txt: bytes as expected
-  asks: Button: 确定 / Button: 取消 / Static: 把 5 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  asks: Button: 确定 / Button: 取消 / Static: 把 5 个文件全部还原到基线时的内容？ /  / 之后在 Glance 里保存过的文件，恢复为最后一次保存的内容。基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
   plain\file: bytes as expected
   plain\dir\in.txt: bytes as expected
   plain\dir\more\deep.txt: bytes as expected
@@ -186,10 +186,12 @@
   listed: 40
   *0 baseline changed=40
   1 before closing changed=40
-  asks: Button: 确定 / Button: 取消 / Static: 把 40 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  asks: Button: 确定 / Button: 取消 / Static: 把 40 个文件全部还原到基线时的内容？ /  / 之后在 Glance 里保存过的文件，恢复为最后一次保存的内容。基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
   left: 0
 ## the oldest checkpoint goes
   20 checkpoints, the oldest: 20 n2 changed=0
+## a program that writes all the time hides nothing
+  seen: True, still writing: True
 ## files over the limit are counted
   ended: 0
   busy=0 loading=0 listed=10 pending=10 unlisted=3

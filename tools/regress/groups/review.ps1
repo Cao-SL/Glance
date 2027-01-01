@@ -340,6 +340,8 @@ Check 'a program that writes all the time hides nothing' {
   $r = Wait 'review state' '(?m) quiet\.txt '
   "seen: $($r -notlike 'TIMEOUT*'), still writing: $($noise.State -eq 'Running')"
   $noise | Stop-Job -PassThru | Remove-Job
+  Remove-Item (Path 'plain\noise.log'), (Path 'plain\quiet.txt')
+  $r = Wait 'review state' '(?m) (noise\.log|quiet\.txt) ' -not; if ($r -like 'TIMEOUT*') { $r }
 }
 Check 'files over the limit are counted' {
   Stop-Glance

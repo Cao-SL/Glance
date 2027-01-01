@@ -76,7 +76,9 @@
   alpha.txt:3 old | Changed text
   sub\delta.js:20 gone | Use one declaration
 ## the notes go into the terminal once
-  status=批注没有发送：当前终端里没有等待输入的助手。请先启动它再发送，或复制为 Markdown。
+  status=批注没有发送：当前终端里没有运行中的助手，请先启动它，再发送一次。
+  asks: Button: 是(&Y) / Button: 否(&N) / Static: 当前终端里的程序没有表示支持整段粘贴，可能只是一个命令行提示符。 / 在命令行提示符里，批注会被逐行当作命令执行。 /  / 确定里面正在运行助手，仍要发送吗？
+  status=批注没有发送。
   count=2 new=2
   panel=on terminals=1
   count=2 new=0

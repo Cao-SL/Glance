@@ -36,6 +36,9 @@
 ## undo a restored text, save the other
   tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF
   work\a.txt: bytes as expected
+## a symbolic link is saved to the file it leads to
+  work\sub-real.txt: bytes as expected
+  still a link: True
 ## a crash, and the file was changed since
   tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
   tab=1.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty
