@@ -166,6 +166,11 @@ Check 'two files, and an SVG' {
   foreach ($i in 1..8) { $s += "<g id=`"a$i`">" + ("<use xlink:href=`"#a$($i - 1)`" x=`"1`"/>" * 10) + '</g>' }
   Write-Bytes 'img\mark.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" xmlns:xlink=`"http://www.w3.org/1999/xlink`" width=`"20`" height=`"10`"><defs>$s</defs><use xlink:href=`"#a8`"/></svg>`n"
   ((Info '(?m)^right: .*failed') -split "`n")[0..2]
+  'the same, with the references written as escapes:'
+  Write-Bytes 'img\mark.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" width=`"21`" height=`"10`"><rect id=`"r`" width=`"1`" height=`"1`"/><use href=`"#r`"/></svg>`n"
+  ((Info '(?m)^right: .*21 x 10') -split "`n")[1]
+  Write-Bytes 'img\mark.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" xmlns:xlink=`"http://www.w3.org/1999/xlink`" width=`"20`" height=`"10`"><defs>$($s.Replace('"#a', '"&#35;a'))</defs><use xlink:href=`"&#35;a8`"/></svg>`n"
+  ((Info '(?m)^right: .*failed') -split "`n")[0..2]
 }
 Check 'in the change review, and on to the next file' {
   Do-It 'run editor.closeAll'

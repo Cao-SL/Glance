@@ -39,6 +39,17 @@ Check 'a link to a heading of another file' {
   $r = Wait 'state' '(?m)^tab=\d+\.\d+ \*.*other\.md'; $r -split "`n" | Where-Object { $_ -match '^(tab|TIMEOUT)' }
   Do-It 'run editor.closeAll'
 }
+Check 'an SVG that would take for ever to draw' {
+  $s = '<rect id="a0" width="1" height="1"/>'
+  foreach ($i in 1..8) { $s += "<g id=`"a$i`">" + ("<use href=`"#a$($i - 1)`" x=`"1`"/>" * 10) + '</g>' }
+  Write-Bytes 'docs\bomb.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" width=`"20`" height=`"10`"><defs>$s</defs><use href=`"#a8`"/></svg>`n"
+  Write-Bytes 'docs\bomb.md' "![many squares](bomb.svg)`n"
+  Open 'docs\bomb.md'
+  Do-It 'run markdown.preview'
+  (Wait 'view markdown images' 'loading|not laid out' -not) -split "`n" | ForEach-Object { $_ -replace ' at \d+,\d+' -replace '(?<=missing )\d+x\d+ ' }
+  Do-It 'run editor.closeAll'
+  Remove-Item (Path 'docs\bomb.md'), (Path 'docs\bomb.svg')
+}
 Check 'Mermaid: every kind of diagram, geometry checked' {
   foreach ($f in 'flowchart', 'sequence', 'class', 'state', 'er', 'pie', 'gantt', 'mindmap', 'timeline', 'journey', 'gitgraph', 'error', 'unknown') {
     $p = Path "docs\mermaid\$f.mmd"

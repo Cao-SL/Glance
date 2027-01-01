@@ -303,6 +303,8 @@ bool SvgTooComplex(const string& text) {
       p = std::min(e + 1, s.size());
       self = false;
     }
+    // (escapes are not read here: nobody writes them in these names, but to get past this)
+    if (id.find('&') != string::npos || (name == "use" && href.find('&') != string::npos)) return true;
     int at = open.empty() ? 0 : open.back();
     if (!id.empty() && ids.emplace(id, (int)nodes.size()).second) {
       nodes[at].to.push_back((int)nodes.size());

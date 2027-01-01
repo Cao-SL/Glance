@@ -116,6 +116,9 @@ Result Process(const wstring& key, const Job& j) {
     } else if (!SvgNaturalSize(*text, w, h, &r.ratioOnly)) {
       r.st = St::Error;
       r.err = L"不是有效的 SVG 文档";
+    } else if (SvgTooComplex(*text)) {
+      r.st = St::Error;
+      r.err = kSvgTooComplex;
     } else {
       r.st = St::Ready;
       r.svg = true;
