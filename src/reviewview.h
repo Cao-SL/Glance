@@ -11,6 +11,7 @@ class ReviewView : public Pane {
   void RevertAll();
   void NewCheckpoint();     // asks for a name (optional) and records the state
   void PickCheckpoint();    // the list of checkpoints
+  bool Reverting() const { return reverting_; }  // files are being written: the window must not close now
   void DeleteCheckpoint(uint64_t id = review::kCompared);  // asks first
   // A listed file that has no text diff (binary, too large): opens the file instead, an image in the image view, or says
   // that it is gone. False: not such a file.
@@ -57,7 +58,7 @@ class ReviewView : public Pane {
   void OpenDiff(int row);
   void OpenFile(int row);
   void Revert(int row);
-  void RevertFiles(const std::vector<wstring>& paths);
+  void RevertFiles(const std::vector<wstring>& paths, uint64_t against);
   void Accept(int row);
   void ContextMenu(int row, bool keyboard = false);
 };

@@ -159,6 +159,35 @@
   plain\t.txt: bytes as expected
   plain\a.bin: bytes as expected
   c.bin is there: False
+## a file and a folder in each other's place
+  A dir +1 -0
+  D dir\in.txt +0 -1
+  D dir\more\deep.txt +0 -1
+  D file +0 -1
+  A file\inner.txt +1 -0
+  file: error: file: 现在有一个同名的文件夹，文件夹未改动。
+  plain\file\inner.txt: bytes as expected
+  asks: Button: 确定 / Button: 取消 / Static: 把 5 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  plain\file: bytes as expected
+  plain\dir\in.txt: bytes as expected
+  plain\dir\more\deep.txt: bytes as expected
+## the checkpoint asked about is gone when the answer comes
+  answered: True
+  status=还原失败: t.txt: 这个检查点已被删除，文件未改动。
+  plain\t.txt: bytes as expected
+## the index cannot be read for a while
+  ended: 0
+  *0 baseline changed=0
+  *0 baseline changed=2
+  1 kept changed=2
+  plain\a.bin: bytes as expected
+  plain\t.txt: bytes as expected
+## the folder closed and opened again at once
+  listed: 40
+  *0 baseline changed=40
+  1 before closing changed=40
+  asks: Button: 确定 / Button: 取消 / Static: 把 40 个文件全部还原到基线时的内容？ /  / 基线之后新建的文件移到回收站，其他文件的当前内容会先保存到本地历史 (二进制文件或大于 4 MB 的文件移到回收站)，可以找回。
+  left: 0
 ## the oldest checkpoint goes
   20 checkpoints, the oldest: 20 n2 changed=0
 ## files over the limit are counted

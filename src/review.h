@@ -79,8 +79,10 @@ wstring TakeNotice();                  // something to tell the user since the l
 void Accept(const wstring& path);      // the baseline takes the file's content now (checkpoints stay as they are)
 bool Revert(const wstring& path, wstring* err);  // restore the base content (or recycle a created file)
 // Revert for each path on a worker (large files, a network path); true when it is still running, and
-// `done` (UI thread) gets the failures ("name: reason") then; false: done already ran.
-bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done);
+// `done` (UI thread) gets the failures ("name: reason") then; false: done already ran. `against`: what the user was asked
+// about (while a question is open, the checkpoint compared with can be deleted to save space).
+bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done,
+                uint64_t against = kCompared);
 // Unified diff (UTF-8) from the base to the file on disk; false when there is no base or no text to compare.
 bool DiffText(const wstring& path, string& out);
 // Both versions as UTF-8 text: the checkpoint's ("" when the file did not exist) and the current one

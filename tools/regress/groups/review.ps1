@@ -257,6 +257,77 @@ Check 'reverting everything, with a question' {
   Same-Bytes 'plain\a.bin' $pic
   "c.bin is there: $(Test-Path (Path 'plain\c.bin'))"
 }
+Check 'a file and a folder in each other''s place' {
+  Write-Bytes 'plain\file' "a file`n"
+  Write-Bytes 'plain\dir\in.txt' "in a folder`n"
+  Write-Bytes 'plain\dir\more\deep.txt' "deeper`n"
+  Settle plain
+  Do-It 'review checkpoint'
+  Remove-Item -LiteralPath (Path 'plain\file')
+  Write-Bytes 'plain\file\inner.txt' "x`n"
+  Remove-Item -Recurse -LiteralPath (Path 'plain\dir')
+  Write-Bytes 'plain\dir' "now a file`n"
+  Listed plain
+  Revert 'file'   # (not while the folder has something in it)
+  Same-Bytes 'plain\file\inner.txt' (U "x`n")
+  Ask 'run review.revertAll' 1
+  $r = Wait 'state' '(?m)^review=' -not; if ($r -like 'TIMEOUT*') { $r }
+  Listed plain
+  Same-Bytes 'plain\file' (U "a file`n")
+  Same-Bytes 'plain\dir\in.txt' (U "in a folder`n")
+  Same-Bytes 'plain\dir\more\deep.txt' (U "deeper`n")
+}
+Check 'the checkpoint asked about is gone when the answer comes' {
+  Do-It 'review new gone soon'
+  Write-Bytes 'plain\t.txt' "since the checkpoint`n"
+  Settle plain
+  Do-It 'review accept t.txt'
+  Write-Bytes 'plain\t.txt' "since it was accepted`n"
+  Settle plain
+  Do-It 'review use 1'
+  Settle plain
+  $App.Send('review askrevert t.txt', 500) | Out-Null   # (its question stays open)
+  for ($i = 0; $i -lt 400 * $Slow -and -not $App.Dialog(); $i++) { Start-Sleep -Milliseconds 25 }
+  Do-It 'review drop 1'
+  Settle plain
+  "answered: $($App.Press(1, ''))"
+  $r = Wait 'state' '(?m)^status=.*t\.txt: '; ($r -split "`n") -match '^(status|TIMEOUT)'
+  Same-Bytes 'plain\t.txt' (U "since it was accepted`n")
+  Revert 't.txt'
+}
+Check 'the index cannot be read for a while' {
+  Do-It 'review new kept'
+  Write-Bytes 'plain\a.bin' $pic3
+  Write-Bytes 'plain\t.txt' "after kept`n"
+  Settle plain
+  Stop-Glance
+  $index = @(Get-ChildItem -Recurse -File (Path 'app\history') -Filter index.tsv | Where-Object { (Read-Text ([IO.Path]::GetRelativePath($Run, $_.FullName))) -match '\tkept\n' })[0].FullName
+  $f = [IO.File]::Open($index, 'Open', 'Read', 'None')
+  Start-Glance plain -keep
+  Start-Sleep 1   # (however long: nothing may be lost)
+  ((G 'review list') -split "`n")[0]
+  $f.Dispose()
+  Seeded
+  $r = Wait 'review list' 'kept'; if ($r -like 'TIMEOUT*') { $r } else { ($r -split "`n")[0..1] }
+  Do-It 'review use 1'
+  Settle plain
+  Revert 'a.bin'; Revert 't.txt'
+  Same-Bytes 'plain\a.bin' $pic
+  Same-Bytes 'plain\t.txt' (U "since the checkpoint`n")
+  Do-It 'review use 0' 'review checkpoint'
+}
+Check 'the folder closed and opened again at once' {
+  Do-It 'review new before closing'
+  1..40 | ForEach-Object { Write-Bytes "plain\quick\q$_.txt" "$_`n" }
+  Listed plain | Measure-Object | ForEach-Object { "listed: $($_.Count)" }
+  1..5 | ForEach-Object { Do-It 'run file.closeFolder' "folder $(Path 'plain')" }
+  Seeded
+  $r = Wait 'review state' 'listed=40 '; if ($r -like 'TIMEOUT*') { $r }
+  ((G 'review list') -split "`n")[0..1]
+  Ask 'run review.revertAll' 1
+  $r = Wait 'state' '(?m)^review=' -not; if ($r -like 'TIMEOUT*') { $r }
+  "left: $(@(Get-ChildItem (Path 'plain\quick')).Count)"
+}
 Check 'the oldest checkpoint goes' {
   1..21 | ForEach-Object { Do-It "review new n$_" }
   Settle plain

@@ -67,11 +67,18 @@ struct GitRef {  // where git has a content that is not kept here
   }
 };
 
+struct DirLock {
+  HANDLE file;
+  std::mutex run;  // held by the worker: the folder was closed and opened again, and the one before is still at it
+  explicit DirLock(HANDLE h) : file(h) {}
+  ~DirLock() { CloseHandle(file); }
+};
+
 struct Core {
   wstring root, dir;  // workspace, blob directory
   // Held while this tracker lives. Only one window owns a workspace's history folder; a second window on
   // the same folder gets a private one (primary == false) that is not kept across restarts.
-  std::shared_ptr<void> lock;
+  std::shared_ptr<DirLock> lock;
   bool primary = true;
   uint64_t openedAt = 0;
   uint64_t maxBytes = 2 << 20;
@@ -100,12 +107,13 @@ struct Core {
   uint64_t copyBytes = 0;             // those that are copies of binary and large files
   uint64_t written = 0;               // since the last Gc
   bool freed = false;                 // blobs may have become garbage
+  bool unsaved = false;               // the index could not be written (and the user was told)
   uint64_t seedCopies = kSeedCopies, seedHash = kSeedHash;
   std::vector<Job> slow, seeds;  // large files to read: one at a time, between the others; seeds when idle
   // worker only: committed (HEAD) versions fetched in one go for a burst of changes, see PrefetchHead
-  enum class Head { Blob, Missing, Tree, Skip };  // Skip: binary or large
+  enum class Head { NoAnswer, Blob, Missing, Tree, Skip };  // NoAnswer: git failed; Skip: binary or large
   struct HeadEntry {
-    Head state = Head::Missing;
+    Head state = Head::NoAnswer;
     string bytes, oid;
     uint64_t size = 0;
     bool checked = false, same = false;  // the file on disk is what is committed (as git sees it)
@@ -269,7 +277,7 @@ void StoreCopy(Core& c, const string& id, const string& bytes) {
 struct Stat {
   uint64_t size = 0, mtime = 0;
 };
-enum class Cur { Text, Binary, Large, Absent, Skip };
+enum class Cur { Text, Binary, Large, Absent, Folder, Skip };
 // Reads a file to track. Large: `limit` or more, only looked at.
 Cur ReadCurrent(const Core& c, const wstring& path, string& bytes, Stat& st, uint64_t limit = 0) {
   if (!limit) limit = c.maxBytes;
@@ -279,7 +287,7 @@ Cur ReadCurrent(const Core& c, const wstring& path, string& bytes, Stat& st, uin
     DWORD e = GetLastError();
     return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? Cur::Absent : Cur::Skip;
   }
-  if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return Cur::Skip;
+  if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return Cur::Folder;
   st.size = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
   st.mtime = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
   if (st.size > limit) return Cur::Large;
@@ -518,7 +526,7 @@ void FetchHead(Core& c, const wstring& top, const std::vector<Job>& jobs, const 
       h.oid = line.substr(0, s1);
       h.size = strtoull(line.c_str() + s2 + 1, nullptr, 10);
       if (type == "tree") h.state = Core::Head::Tree;
-      else if (type != "blob") continue;
+      else if (type != "blob") h.state = Core::Head::Missing;  // (a submodule: no file)
       else if (h.size > c.maxBytes) h.state = Core::Head::Skip;
       else if (h.size <= budget) {
         budget -= h.size;
@@ -559,7 +567,7 @@ void FetchHead(Core& c, const wstring& top, const std::vector<Job>& jobs, const 
 Core::HeadEntry& HeadOf(Core& c, const Job& j) {
   wstring key = Lower(j.path);
   if (!c.head.count(key)) FetchHead(c, j.top, {j}, {0}, UINT64_MAX);
-  return c.head[key];  // (git had no answer: missing)
+  return c.head[key];
 }
 
 void PrefetchHead(Core& c, const std::vector<Job>& jobs, size_t from, size_t to) {
@@ -648,7 +656,7 @@ bool LfOnDisk(const wstring& path) {
 
 // How large the file was when git last found it unchanged (0: not known). Tells which line ends it had.
 uint64_t IndexSize(const Job& j) {
-  ProcResult r = Git(j.top, L"ls-files --debug -- " + QuoteArg(GitRel(j.path, j.top)));
+  ProcResult r = Git(j.top, L"--literal-pathspecs ls-files --debug -- " + QuoteArg(GitRel(j.path, j.top)));
   size_t at = r.ok() ? r.out.find("\n  size: ") : string::npos;
   return at == string::npos ? 0 : strtoull(r.out.c_str() + at + 9, nullptr, 10);
 }
@@ -790,6 +798,8 @@ void HandleFile(Core& c, const Job& j, const string& id, const string* bytes, co
       switch (h.state) {
         case Core::Head::Tree: return HandleRemovedDir(c, j, id);
         case Core::Head::Missing: before = uncommitted(); break;
+        // (not "created": reverting that would take a file away that may well be committed)
+        case Core::Head::NoAnswer: break;
         case Core::Head::Skip:
         case Core::Head::Blob:
           fromHead = true;
@@ -868,6 +878,13 @@ void HandleChanged(Core& c, const Job& j) {
   Stat st;
   Cur cur = ReadCurrent(c, j.path, bytes, st);
   if (cur == Cur::Skip) return;
+  if (cur == Cur::Folder) {  // in place of a file we know: that one is gone
+    wstring key = Lower(j.path);
+    std::unique_lock lk(c.smu);
+    if (!c.known.count(key) && !Tracks(c, key)) return;
+    lk.unlock();
+    return HandleFile(c, j, kAbsent, nullptr, {});
+  }
   if (cur == Cur::Large) return QueueLarge(c, j);
   std::erase_if(c.slow, [&](const Job& s) { return IEq(s.path, j.path); });
   if (cur == Cur::Text) return HandleFile(c, j, BlobId(bytes), &bytes, {});
@@ -911,7 +928,8 @@ void Recheck(Core& c, const Job& j) {
   switch (ReadCurrent(c, j.path, bytes, st)) {
     case Cur::Skip: return;
     case Cur::Large: return QueueLarge(c, j);
-    case Cur::Absent: return Rechecked(c, j, kAbsent, {});
+    case Cur::Absent:
+    case Cur::Folder: return Rechecked(c, j, kAbsent, {});
     case Cur::Text: return Rechecked(c, j, StoreBlob(c, bytes), st);
     case Cur::Binary: {
       string id = "x" + BlobId(bytes);
@@ -1116,7 +1134,7 @@ void BuildView(Core& c, uint64_t id) {
 // cp <id> <time> <accepted> <name>  a checkpoint, oldest first; its files (f, like b) and unlisted ones (m) follow
 // g <id> <oid> <top> <rel>          a content git has
 // Older versions read the first two and pass over the rest.
-void SaveIndex(Core& c) {
+bool SaveIndex(Core& c) {
   string out;
   {
     std::lock_guard lk(c.smu);
@@ -1139,7 +1157,7 @@ void SaveIndex(Core& c) {
     }
     for (auto& [id, r] : c.gitRefs) out += "g\t" + id + "\t" + r.oid + "\t" + Narrow(r.top) + "\t" + Narrow(r.rel) + "\n";
   }
-  WriteAtomic(PathJoin(c.dir, L"index.tsv"), out);
+  return WriteAtomic(PathJoin(c.dir, L"index.tsv"), out);
 }
 
 // Private folders ("<hash>.<pid>") of second windows that are gone: their lock can be opened.
@@ -1160,8 +1178,9 @@ void RemoveStalePrivateDirs(const Core& c) {
   }
 }
 
-// Worker thread, before any job runs (so no blob written by a job can be mistaken for a stale one).
-void LoadIndex(Core& c) {
+// Worker thread, before any job runs (so no blob written by a job can be mistaken for a stale one). False: it is there but
+// cannot be read now (another program has it open). Without it every blob would look like garbage.
+bool LoadIndex(Core& c) {
   if (c.primary) RemoveStalePrivateDirs(c);
   string in;
   std::unordered_map<wstring, wstring> files;  // all that are tracked: read again
@@ -1170,7 +1189,10 @@ void LoadIndex(Core& c) {
   std::vector<Layer> layers;
   std::unordered_map<string, GitRef> refs;
   uint64_t checkpoint = 0;
-  if (ReadAll(PathJoin(c.dir, L"index.tsv"), in, 256 << 20)) {
+  const wstring file = PathJoin(c.dir, L"index.tsv");
+  if (!ReadAll(file, in)) {
+    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+  } else {
     for (auto line : linediff::SplitLines(in)) {
       string s(line);
       size_t t1 = s.find('\t');
@@ -1223,6 +1245,7 @@ void LoadIndex(Core& c) {
     c.q.insert(c.q.begin(), recheck.begin(), recheck.end());
   }
   Gc(c);  // blobs of earlier sessions that no tracked file refers to anymore
+  return true;
 }
 
 // Drops changes to files git ignores (build output, dependencies) and, outside repositories, well-known
@@ -1339,12 +1362,17 @@ bool Rest(Core& c) {
 
 void RunJobs(const std::shared_ptr<Core>& c, bool& again);
 void Run(std::shared_ptr<Core> c) {
+  // (two at a time would delete each other's blobs, and the later one would load what the other has not saved yet)
+  std::unique_lock<std::mutex> only;
+  if (c->lock) only = std::unique_lock(c->lock->run);
   // (nothing is recorded, and above all nothing saved, before the index is known: it would be overwritten)
-  while (!job::Try([&] { LoadIndex(*c); }))
+  for (bool loaded = false; !job::Try([&] { loaded = LoadIndex(*c); }) || !loaded;)
     if (!Rest(*c)) return;
   c->dirty |= !job::Try([&] { Publish(c); });
   for (bool again = true; again;)
-    if (!job::Try([&] { RunJobs(c, again); }) && !Rest(*c)) return;
+    if (!job::Try([&] { RunJobs(c, again); }) && !Rest(*c)) break;
+  // (closed in the middle of many changes: those already seen are kept)
+  if (c->dirty) job::Try([&] { SaveIndex(*c); });
 }
 
 void Do(Core& c, const Job& j);
@@ -1414,8 +1442,14 @@ void RunJobs(const std::shared_ptr<Core>& c, bool& again) {
     c->seedsLeft = (int)c->seeds.size();
     if (c->dirty) {
       KeepBudget(*c);
-      if (c->freed || c->written > (64 << 20)) Gc(*c);
-      SaveIndex(*c);
+      // (saved first: the index on disk never counts on a blob that is gone; again when that made room on a full disk)
+      bool saved = SaveIndex(*c);
+      if (c->freed || c->written > (64 << 20)) {
+        Gc(*c);
+        if (!saved) saved = SaveIndex(*c);
+      }
+      if (!saved && !c->unsaved) c->notice = L"无法保存变更审阅的记录（磁盘可能已满）：关闭窗口后，新的更改和检查点不会保留。";
+      c->unsaved = !saved;
       Publish(c);
       c->dirty = false;
     }
@@ -1505,15 +1539,17 @@ void Open(const wstring& root) {
   // One tracker per history folder: its start-up removes blobs the index does not list, which would destroy
   // those of another window working on the same folder. The lock is shared with a previous tracker of this
   // process that is still winding down (the folder was closed and reopened).
-  static std::unordered_map<wstring, std::weak_ptr<void>> locks;  // UI thread
-  auto take = [](const wstring& dir) -> std::shared_ptr<void> {
+  static std::unordered_map<wstring, std::weak_ptr<DirLock>> locks;  // UI thread
+  auto take = [](const wstring& dir) -> std::shared_ptr<DirLock> {
+    auto& held = locks[Lower(dir)];
+    if (auto l = held.lock()) return l;
     HANDLE lf = CreateFileW(PathJoin(dir, L"lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (lf == INVALID_HANDLE_VALUE) return nullptr;
-    return std::shared_ptr<void>(lf, [](void* p) { CloseHandle((HANDLE)p); });
+    auto l = std::make_shared<DirLock>(lf);
+    held = l;
+    return l;
   };
-  wstring lockKey = Lower(c->dir);
-  c->lock = locks[lockKey].lock();
-  if (!c->lock && (c->lock = take(c->dir))) locks[lockKey] = c->lock;
+  c->lock = take(c->dir);
   if (!c->lock) {  // another window owns it
     c->primary = false;
     c->dir += Format(L".%u", GetCurrentProcessId());
@@ -1664,6 +1700,26 @@ bool ReadContent(Core& c, const string& id, const GitRef& ref, const std::functi
   return r.ok() && ok && hash.Id() == Plain(id);
 }
 
+// What is at a path: to tell whether another program wrote there meanwhile.
+struct Found {
+  bool there = false;
+  uint64_t size = 0, mtime = 0;
+  bool operator==(const Found&) const = default;
+};
+Found Look(const wstring& path) {
+  WIN32_FILE_ATTRIBUTE_DATA fa;
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return {};
+  return {true, ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow,
+          ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime};
+}
+bool IsSymlink(const wstring& path) {
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(path.c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  FindClose(h);
+  return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK;
+}
+
 // `tmp` takes the place of `path`, which keeps its attributes and permissions when it is there.
 bool PutInPlace(const wstring& tmp, const wstring& path, wstring* err) {
   if (IsFile(path) && ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) return true;
@@ -1678,11 +1734,14 @@ bool PutInPlace(const wstring& tmp, const wstring& path, wstring* err) {
 bool RevertIn(const std::shared_ptr<Core>& c, uint64_t against, const wstring& path, wstring* err) {
   string id;
   GitRef ref;
-  if (!BaseId(*c, against, path, id, ref)) return true;
   auto fail = [&](const wstring& why) {
     if (err) *err = why;
     return false;
   };
+  if (!BaseId(*c, against, path, id, ref)) {
+    std::lock_guard lk(c->smu);
+    return !against || LayerAt(*c, against) >= 0 || fail(L"这个检查点已被删除，文件未改动。");
+  }
   if (id == kUnknown || IsStamp(id)) return fail(L"不知道这个文件更改前的内容，无法还原。");
   const wstring noBin = L"移到回收站 (该位置可能不支持回收站)";
   if (id == kAbsent) {
@@ -1693,6 +1752,8 @@ bool RevertIn(const std::shared_ptr<Core>& c, uint64_t against, const wstring& p
       if (!MoveToRecycleBin(path)) return fail(L"无法把 " + path + L" " + noBin + L"，文件已保留。");
     }
   } else {
+    // (the new content would take the place of the link, not of the file it leads to)
+    if (IsSymlink(path)) return fail(L"这是一个符号链接，无法还原，文件未改动。");
     // the content is complete beside the file, and checked, before anything happens to the file
     wstring tmp = path + L".glance-tmp";
     SHCreateDirectoryExW(nullptr, PathParent(path).c_str(), nullptr);
@@ -1715,17 +1776,29 @@ bool RevertIn(const std::shared_ptr<Core>& c, uint64_t against, const wstring& p
       DeleteFileW(tmp.c_str());
       return fail(e ? LastErrorText(e) : L"更改前的内容没有保存，或者已经读不到了，文件未改动。");
     }
-    if (IsFile(path)) {
+    // a folder is there now: an empty one gives way, any other stays (a linked one too)
+    if (const DWORD a = GetFileAttributesW(path.c_str()); a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) &&
+                                                          ((a & FILE_ATTRIBUTE_REPARSE_POINT) || !RemoveDirectoryW(path.c_str()))) {
+      DeleteFileW(tmp.c_str());
+      return fail(L"现在有一个同名的文件夹，文件夹未改动。");
+    }
+    Found was = Look(path);
+    if (was.there) {
       // local history keeps what is overwritten now (Keep returns once it is written); what it could not keep
       // (binary, too large, history off) goes to the Recycle Bin first; where it cannot (network shares, subst
       // drives) the file is left as it is: the confirmation said the current content can be found again
       bool kept = false;
       job::OnThrow drop([&] { DeleteFileW(tmp.c_str()); });
-      kept = lhist::Keep(path, "prerevert") || MoveToRecycleBin(path);
+      kept = lhist::Keep(path, "prerevert");
+      if (!kept && MoveToRecycleBin(path)) kept = true, was = {};
       if (!kept) {
         DeleteFileW(tmp.c_str());
         return fail(L"本地历史无法保存 " + path + L" 的当前内容，也无法把它" + noBin + L"，文件未改动。");
       }
+    }
+    if (Look(path) != was) {  // (written while its content was being kept: that is not what was kept)
+      DeleteFileW(tmp.c_str());
+      return fail(L"文件刚刚又被其他程序改过，未还原。请查看新的更改后再试。");
     }
     job::Critical may;  // (the file may be in the Recycle Bin now: it is to come back)
     if (!PutInPlace(tmp, path, err)) return false;
@@ -1786,7 +1859,7 @@ bool DiffTextIn(Core& c, uint64_t against, const wstring& label, const wstring& 
 
 bool Revert(const wstring& path, wstring* err) { return g && RevertIn(g, uiSel, path, err); }
 
-bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done) {
+bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std::vector<wstring>& errors)> done, uint64_t against) {
   struct R {
     std::vector<wstring> errors;
   };
@@ -1794,8 +1867,16 @@ bool RevertSoon(const std::vector<wstring>& paths, std::function<void(const std:
   std::shared_ptr<Core> c = g;  // (the folder's tracker as it is now: closed meanwhile, its revert still ends)
   // (what each says until it is through: a file without memory for it is left as it is)
   for (auto& p : paths) r->errors.push_back(PathName(p) + L": 内存不足，未还原。");
-  return RunSoon([r, c, against = uiSel, paths] {
-    for (size_t i = 0; i < paths.size(); i++)
+  return RunSoon([r, c, against = against == kCompared ? uiSel : against, paths] {
+    // created files go first: one may be where the folder of a deleted file was, or in a folder where a file was
+    std::vector<size_t> order, rest;
+    for (size_t i = 0; i < paths.size(); i++) {
+      string id;
+      GitRef ref;
+      (c && BaseId(*c, against, paths[i], id, ref) && id == kAbsent ? order : rest).push_back(i);
+    }
+    order.insert(order.end(), rest.begin(), rest.end());
+    for (size_t i : order)
       job::Try([&] {
         wstring err;
         if (!c || RevertIn(c, against, paths[i], &err)) r->errors[i].clear();

@@ -407,16 +407,17 @@ void ReviewView::Revert(int row) {
                           : L"不知道 " + PathName(e.path) + L" 更改前的内容，无法还原。", 1);
     return;
   }
-  const wstring at = Quoted(review::Compared());
+  const uint64_t against = review::Compared();
+  const wstring at = Quoted(against);
   wstring what = e.letter == L'A' ? L"这个文件是" + at + L"之后新建的，还原会把它移到回收站。"
                : e.letter == L'D' ? L"这个文件已被删除，还原会按" + at + L"时的内容重新创建它。"
                                   : L"文件会恢复为" + at + L"时的内容。" + RevertKeeps();
   if (g_wb->Ask(L"还原 " + PathName(e.path) + L"？\n\n" + what, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
-  RevertFiles({e.path});
+  RevertFiles({e.path}, against);
 }
 
 // On a worker: a file may be large, or come from git (kept in local history, moved or written there too).
-void ReviewView::RevertFiles(const std::vector<wstring>& paths) {
+void ReviewView::RevertFiles(const std::vector<wstring>& paths, uint64_t against) {
   if (reverting_) return g_wb->Notify(L"正在还原，请稍候…", 1);
   reverting_ = true;
   auto late = std::make_shared<bool>(false);
@@ -426,7 +427,7 @@ void ReviewView::RevertFiles(const std::vector<wstring>& paths) {
     if (!errors.empty())
       g_wb->Notify((one ? wstring(L"还原失败: ") : Format(L"有 %d 个文件还原失败。 ", (int)errors.size())) + errors[0], 2);
     else if (*late) g_wb->Notify(L"已还原 " + what + L"。");
-  });
+  }, against);
   if (*late) g_wb->Notify(L"正在还原 " + what + L"…");
 }
 
@@ -452,14 +453,15 @@ void ReviewView::RevertAll() {
   for (auto& e : list)
     if (e.hasBase) paths.push_back(e.path);
   int unknown = (int)(list.size() - paths.size());
-  const wstring at = Quoted(review::Compared());
+  const uint64_t against = review::Compared();
+  const wstring at = Quoted(against);
   if (paths.empty()) return g_wb->Notify(L"这些文件更改前的内容未知或没有保存，无法还原。", 1);
   wstring msg = Format(L"把 %d 个文件全部还原到", (int)paths.size()) + at + L"时的内容？\n\n" + at +
                 L"之后新建的文件移到回收站，其他文件的" + RevertKeeps();
   if (unknown) msg += Format(L"\n\n另有 %d 个文件更改前的内容未知或没有保存，不会改动。", unknown);
   if (int n = review::Unlisted()) msg += Format(L"\n\n另有 %d 个未列出的文件也被修改过，不会改动。", n);
   if (g_wb->Ask(msg, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
-  RevertFiles(paths);
+  RevertFiles(paths, against);
 }
 
 // ---------------------------------------------------------------- checkpoints
