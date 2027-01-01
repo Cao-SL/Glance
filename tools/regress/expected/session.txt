@@ -13,6 +13,9 @@
 ## quick open
   ok at once
   tab=0.0 *c.c kind=text lang=c enc=UTF-8 eol=LF
+## quick open: a file that comes while it says there is none
+  > 没有匹配的结果 |  |
+  > later.c |  | 0,1,2,3,4,
 ## unsaved text in two groups, then Windows shuts down
   activeGroup=1
   tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF dirty

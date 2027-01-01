@@ -351,9 +351,11 @@ void Workbench::CreateChildren() {
   fileindex::onReady = [this] {
     sym::Rebuild(root);
     SeedReview();
+    quick->IndexChanged();
   };
   sym::onReady = [this] {
     for (auto& g : groups_) g->RefreshSemantic();
+    quick->IndexChanged();
   };
 }
 

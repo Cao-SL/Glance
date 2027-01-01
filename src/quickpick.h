@@ -22,6 +22,7 @@ class QuickPick : public Pane {
   void OpenInput(const wstring& prompt, const wstring& initial, std::function<void(const wstring&)> onAccept);
   void Close(bool refocus = true);
   bool IsOpen() const { return open_; }
+  void IndexChanged();  // the files or symbols of the workspace are known now, or others
   void Reposition();
   void AddRecentFile(const wstring& path);
   void AddRecentCommand(const wstring& id);

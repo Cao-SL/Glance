@@ -11,6 +11,7 @@ Check 'file tree' {
   G 'view explorer state'
 }
 Check 'quick open' {
+  $r = Wait 'state' '(?m)^indexedFiles=4\r?$'; if ($r -like 'TIMEOUT*') { $r }
   Do-It 'quick '
   $r = Wait 'pick state' 'open=1 pending=0'; if ($r -like 'TIMEOUT*') { $r }
   Do-It 'key esc'
@@ -19,6 +20,14 @@ Check 'quick open' {
   G 'pick enter dc'
   $r = Wait 'state' '(?m)^tab=\d+\.\d+ \*.*c\.c'; $r -split "`n" | Where-Object { $_ -match '^(tab|TIMEOUT)' }
   Do-It 'run editor.closeAll'
+}
+Check 'quick open: a file that comes while it says there is none' {
+  Do-It 'quick later'
+  $r = Wait 'pick state' 'open=1 pending=0'; G 'pick rows'
+  Write-Bytes 'work\later.c' "int later;`n"
+  Wait 'pick rows' 'later\.c'
+  Do-It 'key esc'; Remove-Item (Path 'work\later.c')
+  $r = Wait 'state' '(?m)^indexedFiles=4\r?$'; if ($r -like 'TIMEOUT*') { $r }
 }
 Check 'unsaved text in two groups, then Windows shuts down' {
   Open 'work\a.txt' '2'

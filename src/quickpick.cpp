@@ -371,6 +371,11 @@ void QuickPick::ShowFiles(std::shared_ptr<FileQuery> q) {
   done_->showMs = FileQuery::Ms() - t0;
 }
 
+// A list that says there is nothing (yet) is made again. One with entries stays as it is: the user is choosing.
+void QuickPick::IndexChanged() {
+  if (open_ && !inputMode_ && !custom_ && !pending_ && items_.size() == 1 && !items_[0].accept) Filter();
+}
+
 void QuickPick::Filter() {
   wstring q = input_->Text();
   int gotoLine = 0;
