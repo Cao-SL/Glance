@@ -75,7 +75,7 @@ try {
   Add-Type -Path "$here\app.cs"
   $groups | ForEach-Object -ThrottleLimit $jobs -Parallel {
     $group = $_; $Here = $using:here; $Slow = $using:slow; $Visible = [bool]$using:visible
-    $Run = Join-Path $using:run $group
+    $Run = Join-Path $using:run $group; $Build = Split-Path $using:exe
     $t = [Diagnostics.Stopwatch]::StartNew(); $err = ''; $ErrorActionPreference = 'Stop'
     try {
       [IO.Directory]::CreateDirectory("$Run\app") | Out-Null

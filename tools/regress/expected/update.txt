@@ -1,0 +1,85 @@
+## a portable copy: nothing is asked by itself
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  asked: 0
+## a newer version: a portable copy is led to the page
+  phase=idle checking=0 version=99.1.0 details=1 installer=1 installed=0 auto=0 status=新版本 99.1.0
+  > 查看更新内容 |  |
+    在浏览器中打开下载页 | 便携版不能直接更新，请下载安装包 |
+    跳过此版本 | 不再提示 99.1.0，有更新的版本时再提示 |
+  the request names nothing: True
+## what is new, as a page
+  0.0 *预览 更新内容 99.1.0 kind=preview lang=markdown enc=UTF-8 eol=CRLF
+## not newer, and answers that are none
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=已是最新版本 (<this>)。
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=已是最新版本 (<this>)。
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: 无法识别服务器的回答
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: 无法识别服务器的回答
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: 无法识别服务器的回答
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: GitHub 暂时限制了查询次数，请稍后再试
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: 没有找到发布的版本
+  phase=idle checking=0 version= details=0 installer=0 installed=0 auto=0 status=
+  status=无法检查更新: 服务器返回 HTTP 500
+## an installed copy looks by itself, once a day, and only says so
+  phase=idle checking=0 version= details=0 installer=0 installed=1 auto=1 status=
+  phase=idle checking=0 version=99.1.0 details=1 installer=1 installed=1 auto=1 status=新版本 99.1.0
+  a list came up: False
+  asked: 1
+## an installer that cannot be checked is not offered
+  digest=: installer=0
+  digest=md5:00: installer=0
+  size=0: installer=0
+  size=943718400: installer=0
+  browser_download_url=http://127.0.0.1:1/x/Glance-Setup.exe: installer=0
+  name=Other.exe: installer=0
+## a download that is not what it should be
+  status=无法下载更新: 下载的文件没有通过校验，已删除
+  files:
+  status=无法下载更新: 下载的文件没有通过校验，已删除
+  files:
+  status=无法下载更新: 文件大小不对，已放弃
+  files:
+## a download is cancelled
+  phase=downloading checking=0 version=99.1.0 details=1 installer=1 installed=1 auto=1 status=正在下载更新 <n>%
+  phase=idle checking=0 version=99.1.0 details=1 installer=1 installed=1 auto=1 status=新版本 99.1.0
+  status=已取消下载更新。
+  files:
+## downloaded, and not now
+  asks: Button: 确定 / Button: 取消 / Static: 安装 Glance 99.1.0？ /  / Glance 会关闭，装好后自动重新打开，恢复现在的文件夹和标签页。 /  / 有未保存的文件时会先询问是否保存；终端里正在运行的程序会结束。
+  phase=ready checking=0 version=99.1.0 details=1 installer=1 installed=1 auto=1 status=安装更新 99.1.0
+  files: Glance-Setup-99.1.0.exe
+## the file is changed before it is used
+  asks: Button: 确定 / Button: 取消 / Static: 安装 Glance 99.1.0？ /  / Glance 会关闭，装好后自动重新打开，恢复现在的文件夹和标签页。 /  / 有未保存的文件时会先询问是否保存；终端里正在运行的程序会结束。
+  status=下载的安装文件已被改动或删除，请重新下载。
+  running: True
+## a version is skipped
+  phase=idle checking=0 version=99.1.0 details=1 installer=1 installed=1 auto=1 status=
+  phase=idle checking=0 version=99.2.0 details=1 installer=1 installed=1 auto=1 status=新版本 99.2.0
+  > 下载并安装 | 488.3 KB，安装前会再确认 |
+    查看更新内容 |  |
+    在浏览器中打开下载页 |  |
+    跳过此版本 | 不再提示 99.2.0，有更新的版本时再提示 |
+## a window with unsaved text stays: no update
+  second window: True
+  asks: Button: 确定 / Button: 取消 / Static: 安装 Glance 99.3.0？ /  / Glance 会关闭，装好后自动重新打开，恢复现在的文件夹和标签页。另外 1 个窗口也会一起关闭并重新打开。 /  / 有未保存的文件时会先询问是否保存；终端里正在运行的程序会结束。
+  the other one asks: Button: 是(&Y) / Button: 否(&N) / Button: 取消 / Static: 是否要保存对 "b.txt" 的更改？ /  / 如果不保存，你的更改将丢失。
+  status=有 Glance 窗口没有关闭，更新已取消。
+  the exe: the old one
+  windows: 2
+## installed: both windows come back in the new version
+  asks: Button: 确定 / Button: 取消 / Static: 安装 Glance 99.3.0？ /  / Glance 会关闭，装好后自动重新打开，恢复现在的文件夹和标签页。另外 1 个窗口也会一起关闭并重新打开。 /  / 有未保存的文件时会先询问是否保存；终端里正在运行的程序会结束。
+  ended: True 0
+  the exe: the new one
+  root=<run>\other folder tab=0.0 *b.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  root=<run>\work tab=0.0 *a.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  other folder\b.txt: bytes as expected
+  registered: True <run>\app
+  shortcuts, menu, PATH: 00
+  files: Glance-Setup-99.1.0.exe Glance-Setup-99.3.0.exe

@@ -3,6 +3,9 @@
 //  Glance-Setup.exe                 the dialog: the folder and what to add, then 安装
 //  Glance-Setup.exe /S [/D=<folder>] [/MENU=0|1] [/STARTMENU=0|1] [/DESKTOP=0|1] [/PATH=0|1]
 //                                   without a window (exit code 0 done, 1 failed, 2 Glance is running)
+//  Glance-Setup.exe /S /UPDATE /D=<folder> /REOPEN=<file>
+//                                   started by Glance itself (src/update.cpp) as it closes: waits for glance.exe to be
+//                                   free, replaces it and opens the windows again, a line of arguments each
 //  uninstall.exe /uninstall [/S] [/PURGE]     (in the folder; also from 设置 > 应用)
 //
 // Installs for the current user only (HKCU and, by default, %LOCALAPPDATA%\Programs\Glance): no administrator
@@ -377,7 +380,8 @@ int Pack(const wstring& in, const wstring& out) {
 struct Opts {
   wstring dir;
   bool menu = true, startMenu = true, desktop = false, path = false;
-  bool silent = false, purge = false;
+  bool silent = false, purge = false, update = false;
+  wstring reopen;  // (update) the file that lists the windows
 };
 wstring DefaultDir() {
   wstring l = Known(FOLDERID_LocalAppData);
@@ -474,6 +478,52 @@ int Install(const Opts& o, const Self& s, wstring& why) {
   RegSetNum(kUninstKey, L"GlancePath", o.path);
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
   return 0;
+}
+
+// ---------------------------------------------------------------- an update, started by Glance
+// Until nobody runs the exe (or a virus scanner has let go of it); false: still in use after a minute.
+bool WaitFree(const wstring& exe) {
+  for (ULONGLONG end = GetTickCount64() + 60000;; Sleep(100)) {
+    HANDLE h = CreateFileW(exe.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) return CloseHandle(h), true;
+    DWORD e = GetLastError();
+    if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED && e != ERROR_USER_MAPPED_FILE) return true;  // (Install says what is wrong)
+    if (GetTickCount64() >= end) return false;
+  }
+}
+// Whatever happens, the windows come back: in the new version, or in the one that is still there.
+int Update(const Opts& o, const Self& s) {
+  wstring exe = Join(o.dir, L"glance.exe"), why;
+  int r = 2;
+  for (int i = 0; i < 5 && r == 2 && WaitFree(exe); i++) r = Install(o, s, why);
+  if (r != 0)
+    MessageBoxW(nullptr, (L"Glance 没有更新，原来的版本仍可使用。\n\n" + (r == 2 ? L"glance.exe 一直被占用，无法替换。" : why)).c_str(), L"Glance 更新",
+                MB_ICONWARNING | MB_SETFOREGROUND);
+  std::vector<uint8_t> raw;
+  std::vector<wstring> windows;
+  if (!o.reopen.empty() && ReadAll(o.reopen, raw) && !raw.empty()) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char*)raw.data(), (int)raw.size(), nullptr, 0);
+    wstring t(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, (const char*)raw.data(), (int)raw.size(), t.data(), n);
+    for (size_t i = 0; i < t.size();) {
+      size_t e = std::min(t.find(L"\r\n", i), t.size());
+      if (e > i) windows.push_back(t.substr(i, e - i));
+      i = e + 2;
+    }
+    DeleteFileW(o.reopen.c_str());
+  }
+  if (windows.empty()) windows.push_back(L"--empty");
+  for (size_t i = windows.size(); i-- > 0;) {  // (the one the update was started from comes last, in front)
+    wstring cmd = L"\"" + exe + L"\" --new-window " + windows[i];
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, o.dir.c_str(), &si, &pi)) continue;
+    AllowSetForegroundWindow(pi.dwProcessId);
+    if (i) WaitForInputIdle(pi.hProcess, 3000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+  return r;
 }
 
 // ---------------------------------------------------------------- uninstall
@@ -832,6 +882,16 @@ int PathTest(const wstring& out) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+  // (the checks: a key that stands for HKEY_CURRENT_USER, so that the user's own entries are left alone)
+  wchar_t test[200];
+  DWORD tn = GetEnvironmentVariableW(L"GLANCE_TEST_HKCU", test, 200);
+  if (tn) {
+    HKEY k;
+    if (tn >= 200 || RegCreateKeyExW(HKEY_CURRENT_USER, test, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k, nullptr) != ERROR_SUCCESS ||
+        RegOverridePredefKey(HKEY_CURRENT_USER, k) != ERROR_SUCCESS)
+      return 1;
+    RegCloseKey(k);
+  }
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   std::vector<wstring> a;
@@ -854,6 +914,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     };
     wstring v;
     if (is(L"/S")) o.silent = true;
+    else if (is(L"/UPDATE")) o.update = o.silent = true;
+    else if (val(L"/REOPEN=", v)) o.reopen = v;
     else if (is(L"/uninstall")) uninstall = true;
     else if (is(L"/PURGE")) o.purge = true;
     else if (val(L"/D=", v)) o.dir = CleanDir(v);
@@ -876,6 +938,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     Self self;
     if (!LoadSelf(self) || !self.payload) {
       if (!o.silent) MessageBoxW(nullptr, L"安装包不完整（没有程序文件），请重新下载。", L"Glance 安装", MB_ICONERROR);
+    } else if (o.update) {
+      rc = o.dir.empty() ? 1 : Update(o, self);
     } else if (o.silent) {
       wstring why;
       rc = o.dir.empty() ? 1 : Install(o, self, why);

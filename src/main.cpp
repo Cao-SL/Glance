@@ -12,6 +12,7 @@
 #include "jumplist.h"
 #include "settings.h"
 #include "textio.h"
+#include "update.h"
 #include "workbench.h"
 
 extern "C" int Scintilla_RegisterClasses(void* hInstance);
@@ -241,6 +242,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     return 1;
   }
   wb->Restore(args);
+  update::Start();
   jumplist::Update();
 
   MSG msg;

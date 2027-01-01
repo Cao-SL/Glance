@@ -29,6 +29,8 @@ Mermaid（测试用）：`mermaid check <文件>`：构建 `.mmd`（或 `.md` �
 
 `dlgdpi DPI`：给当前打开的提示对话框发送 WM_DPICHANGED，模拟拖到另一 DPI 的显示器。
 
+`update state|click|tick|source http://127.0.0.1:<端口>/<路径>`（测试用）：检查更新的状态和状态栏文字、点状态栏里的那一项、做一次每天的自动检查、把查询地址换成本机的测试服务器（只接受 127.0.0.1）。环境变量 `GLANCE_TEST_HKCU` 让 Glance 和安装程序把注册表项放到 HKCU 下的另一个键里。
+
 `cli state`（当前的等待：`waits=N`，每项 `类型 from=git|- docs=标签;`，以及活动标签、语言、状态栏提示和文本开头）、`cli help`（`--help` 的文字）、`cli setup values`（设置命令将写入的 git 配置值）、`cli setup read`（当前的 git 全局配置，遵循 `GIT_CONFIG_GLOBAL`）。`tools\gl.ps1` / `tools\dlg.ps1` 现在从所有同路径的 glance 进程里挑有窗口的那个（`--wait` 的启动进程与实例同一个 exe 但没有窗口）。
 
 语言功能的测试接口：

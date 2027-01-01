@@ -54,6 +54,7 @@ of its own, so commit hashes never change. On its own it writes them to `build\r
 | images | two versions of an image: working tree, index, commits, a branch, a conflict, two files; added, deleted, renamed, damaged ones, a Git LFS pointer, SVG; which pixels differ, modes and zoom, following the file. The images are made by the script |
 | modules | submodules (check out), worktrees (add, open) |
 | search | search and replace across files, bytes compared in UTF-8, BOM, UTF-16 LE / BE, GBK and mixed line ends; find, fold, split |
+| update | the answer about the latest release, the daily look, a download that is wrong, cancelled or changed afterwards; the real installer replacing the exe while two windows are open, and both coming back. Asks a server it runs itself; the registry entries are under a key of their own, removed at the end |
 | session | file tree, quick open, terminal, unsaved text after a shutdown and after a crash, the question on closing |
 | terminal | bells, notifications and ended tasks (marks, flashing, what is no message), find in the scrollback and the screen while output goes on, the mouse for programs (needs node), marked links (OSC 8) and what they open |
 | docs | outline, Markdown preview, mathematics, links, every kind of Mermaid diagram, SVG, Markdown to HTML and back |

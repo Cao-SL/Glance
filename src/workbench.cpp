@@ -67,6 +67,7 @@
 #include "terminal.h"
 #include "texttools.h"
 #include "worktree.h"
+#include "update.h"
 #include "version.h"
 
 #define GLANCE_WIDE2(s) L##s
@@ -3082,6 +3083,7 @@ void Workbench::UpdateStatus() {
   texttools::AddStatusItems(L);  // a JSON format / minify running on a large text
   macro::AddStatusItems(L);      // "● 正在录制宏", a long play's progress
   cli::AddStatusItems(L, ActiveDoc());  // a launcher (git, a terminal) waits for this tab to close
+  update::AddStatusItems(L);            // a newer version, its download
   Doc* d = ActiveDoc();
   EditorGroup* g = ActiveGroup();
   if (int n = notes::NewCount(); n > 0) {  // review notes waiting to be handed over
@@ -3351,6 +3353,7 @@ void Workbench::SettingsMenu(int selected) {
     };
     items.push_back(std::move(it));
   }
+  toggle(L"自动检查更新", L"update", L"check", update::AutoDefault(), L"每天最多向 GitHub 查询一次最新版本；只提示，不会自己安装", nullptr, true);
   {
     PickItem it;
     it.label = L"打开设置文件 (glance.ini)";
@@ -3673,6 +3676,7 @@ void Workbench::ShowMainMenu(int x, int y) {
   add(m, L"view.toggleTheme");
   add(m, L"workbench.settings");
   add(m, L"help.keybindings");
+  add(m, L"help.checkUpdate");
   add(m, L"help.about");
   sep(m);
   add(m, L"app.exit");
@@ -4292,6 +4296,7 @@ void Workbench::RegisterCommands() {
         L"当前内存 (私有): " + FormatSize(pm.PrivateUsage) + L"\n设置文件: " + settings::Path(),
         MB_OK | MB_ICONINFORMATION);
   });
+  update::RegisterCommands();
   cmds::Add(L"app.exit", L"退出", L"", [this] { PostMessageW(hwnd, WM_CLOSE, 0, 0); });
 
   // user keybinding overrides: [keys] commandId=Ctrl+Shift+X
@@ -4728,6 +4733,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
   else if (cmd == L"mem") out = job::Remote(arg);  // mem state|fail|over|ui|off (job.cpp: memory that runs out, a test hook)
   else if (cmd == L"net") out = netio::Remote(arg);  // net state|delay <ms> (netio.h; the delay is a test hook)
   else if (cmd == L"log") out = logview::Remote(arg);  // log state|follow 1|0|filter ...|filterstate|jump n|... (logview.h)
+  else if (cmd == L"update") out = update::Remote(arg);  // update state|click|tick|source <url> (update.h)
   else if (cmd == L"cli") out = cli::Remote(arg);  // cli state|help|setup values|setup read (cli.h)
   else if (cmd == L"mermaid") out = mermaid::Remote(arg);  // mermaid dump|check|time|fuzz <file>, blocks (mermaid.h)
   else if (cmd == L"mdhtml") out = mdhtml::Remote(arg);  // mdhtml <in.md> | <out.html> [| clip|export] (mdhtml.h)
@@ -4837,6 +4843,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (cd->dwData == 4)  // a launcher's request (--wait / --diff / --merge / stdin): cwd \n token... (cli.h)
         return cli::HandleRequest(std::vector<wstring>(parts.begin() + (parts.empty() ? 0 : 1), parts.end()), true) ? 1 : 0;
+      if (cd->dwData == 5) return update::CloseRequested(data);  // another window installs an update (update.h)
       if (cd->dwData == 3) {  // a new process asks which window should take a path: 10 + how well it fits here
         wstring p = NormPath(data);
         if (root.empty()) return 10 + (docs_.empty() ? 1 : 0);  // 1: nothing open, free to take a folder
@@ -4861,6 +4868,9 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       }
       return TRUE;
     case WM_CLOSE: {
+      ScopeExit stays{[this] {
+        if (!closing_) update::CloseRefused();
+      }};
       // Asked again (from the taskbar) while a question of ours is open: that one is answered first. Its caller is
       // still running and uses what closing would destroy.
       if (!IsWindowEnabled(hwnd)) {
@@ -4892,6 +4902,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       logview::Shutdown();  // (its readers and filters stop and are joined)
       cli::Shutdown();      // (launchers waiting for files of this window are released)
       print::Shutdown();    // (a print still running is withdrawn, its half-written file deleted)
+      update::Closed();     // (the installer of an update waits for this process to end)
       watcher_.reset();
       PostQuitMessage(0);
       return 0;

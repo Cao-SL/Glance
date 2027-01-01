@@ -50,7 +50,10 @@ public sealed class App : IDisposable {
   [DllImport("user32")] static extern IntPtr GetDlgItem(IntPtr h, int id);
   [DllImport("user32")] static extern IntPtr MB_GetString(uint i);  // what Windows writes on button i of a message box
 
-  readonly string reply_;
+  [DllImport("kernel32", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr p, uint flags, StringBuilder s, ref int n);
+
+  readonly string reply_, exe_;
   IntPtr desk_, job_, process_, window_;
   int replies_;
   public int Pid { get; private set; }
@@ -60,6 +63,7 @@ public sealed class App : IDisposable {
   // replies: a path the answers are written to (a number is appended); visible: on the user's own desktop, to look at
   public App(string exe, string args, string cwd, IDictionary env, string replies, bool visible) {
     reply_ = replies;
+    exe_ = exe;
     var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>(), flags = 1, show = 4 };  // SW_SHOWNOACTIVATE
     if (!visible) {
       string name = "glance-regress-" + Guid.NewGuid().ToString("N");
@@ -118,6 +122,34 @@ public sealed class App : IDisposable {
       if (window_ != IntPtr.Zero) return true;
     }
     return false;
+  }
+
+  // the processes that show a window of this exe (an update starts another one, "new window" a second one)
+  public int[] Others() => On(() => {
+    var pids = new List<int>();
+    EnumWindows((h, l) => {
+      if (Class(h) != "GlanceMain") return true;
+      GetWindowThreadProcessId(h, out int p);
+      if (p != Pid && !pids.Contains(p) && ExeOf(p).Equals(exe_, StringComparison.OrdinalIgnoreCase)) pids.Add(p);
+      return true;
+    }, IntPtr.Zero);
+    return pids.ToArray();
+  });
+  static string ExeOf(int pid) {
+    IntPtr p = OpenProcess(0x1000, false, pid);
+    if (p == IntPtr.Zero) return "";
+    var s = new StringBuilder(1024); int n = s.Capacity;
+    bool ok = QueryFullProcessImageNameW(p, 0, s, ref n);
+    CloseHandle(p);
+    return ok ? s.ToString() : "";
+  }
+  // from now on commands go to that one (it is in the same job)
+  public bool Follow(int pid, int ms) {
+    IntPtr p = OpenProcess(0x101000, false, pid);  // SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION
+    if (p == IntPtr.Zero) return false;
+    CloseHandle(process_);
+    process_ = p; Pid = pid;
+    return WaitWindow(ms);
   }
 
   string SendNow(string cmd, int ms) {

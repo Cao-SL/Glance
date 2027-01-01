@@ -1,6 +1,6 @@
 # What the check scripts (groups\*.ps1) use. run.ps1 loads this and one group in a runspace of its own, with $Run
 # (this group's folder: app\glance.exe, the workspaces it asks for, scratch files), $Here (tools\regress) and $Slow (the
-# factor for every timeout) set.
+# factor for every timeout) set; $Build is the folder the exe came from.
 $ErrorActionPreference = 'Stop'
 $script:App = $null
 $script:Checks = [Collections.Generic.List[object]]::new()
