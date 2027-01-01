@@ -411,7 +411,7 @@ void ReviewView::Revert(int row) {
   const wstring at = Quoted(against);
   wstring what = e.letter == L'A' ? L"这个文件是" + at + L"之后新建的，还原会把它移到回收站。"
                : e.letter == L'D' ? L"这个文件已被删除，还原会按" + at + L"时的内容重新创建它。"
-                                  : L"文件会恢复为" + at + L"时的内容。" + RevertKeeps();
+                                  : L"文件会恢复为" + at + L"时的内容（之后在 Glance 里保存过的，恢复为最后一次保存的内容）。" + RevertKeeps();
   if (g_wb->Ask(L"还原 " + PathName(e.path) + L"？\n\n" + what, MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
   RevertFiles({e.path}, against);
 }
@@ -456,7 +456,7 @@ void ReviewView::RevertAll() {
   const uint64_t against = review::Compared();
   const wstring at = Quoted(against);
   if (paths.empty()) return g_wb->Notify(L"这些文件更改前的内容未知或没有保存，无法还原。", 1);
-  wstring msg = Format(L"把 %d 个文件全部还原到", (int)paths.size()) + at + L"时的内容？\n\n" + at +
+  wstring msg = Format(L"把 %d 个文件全部还原到", (int)paths.size()) + at + L"时的内容？\n\n之后在 Glance 里保存过的文件，恢复为最后一次保存的内容。" + at +
                 L"之后新建的文件移到回收站，其他文件的" + RevertKeeps();
   if (unknown) msg += Format(L"\n\n另有 %d 个文件更改前的内容未知或没有保存，不会改动。", unknown);
   if (int n = review::Unlisted()) msg += Format(L"\n\n另有 %d 个未列出的文件也被修改过，不会改动。", n);

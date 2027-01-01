@@ -45,6 +45,17 @@ Check 'undo a restored text, save the other' {
   Do-It 'text redo' 'run file.save'
   Same-Bytes 'work\a.txt' $utf8.GetBytes("one`n`u{672A}`u{4FDD}`u{5B58}_two`nthree`n")
 }
+$real = Path 'work\sub-real.txt'; Write-Bytes 'work\sub-real.txt' "real`n"
+try { New-Item -ItemType SymbolicLink (Path 'work\link.txt') -Target $real -ErrorAction Stop | Out-Null; $needsLink = '' } catch { $needsLink = 'the right to make symbolic links' }
+Check 'a symbolic link is saved to the file it leads to' {
+  Open 'work\link.txt'
+  Do-It 'type linked_' 'run file.save'
+  $r = Wait 'state' '(?m)^tab=.*link\.txt.* dirty' -not; if ($r -like 'TIMEOUT*') { $r }
+  Same-Bytes 'work\sub-real.txt' $utf8.GetBytes("linked_real`n")
+  'still a link: ' + ((Get-Item (Path 'work\link.txt')).LinkType -eq 'SymbolicLink')
+  Do-It 'run editor.close'
+} $needsLink
+Open 'work\a.txt' | Out-Null
 Check 'a crash, and the file was changed since' {
   Do-It 'goto 1' 'type unsaved_'
   $dir = Path 'app\backups'

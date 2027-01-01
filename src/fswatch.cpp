@@ -84,7 +84,7 @@ void Run(std::shared_ptr<WatchState> st) {
   buf.resize(64 * 1024);
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   std::set<wstring> pending;
-  uint64_t lastEvent = 0;
+  uint64_t lastEvent = 0, firstEvent = 0;  // firstEvent: of those pending
   auto flush = [&] {
     if (pending.empty()) return;
     std::vector<wstring> v(pending.begin(), pending.end());
@@ -120,6 +120,7 @@ void Run(std::shared_ptr<WatchState> st) {
       bytes = 0;
     }
     lastEvent = NowMs();
+    if (pending.empty()) firstEvent = lastEvent;
     if (bytes == 0) {  // overflow: report the root
       pending.insert(dir_);
       continue;
@@ -145,7 +146,8 @@ void Run(std::shared_ptr<WatchState> st) {
       if (!p->NextEntryOffset) break;
       p = (FILE_NOTIFY_INFORMATION*)((BYTE*)p + p->NextEntryOffset);
     }
-    if (pending.size() > 5000) flush();
+    // (a program that writes without a pause must not keep everything else from being seen)
+    if (pending.size() > 5000 || lastEvent - firstEvent >= 1000) flush();
   }
   if (!stopped) {
     // the folder went (deleted, renamed, the share dropped) or cannot be read: told once, as a change of the folder

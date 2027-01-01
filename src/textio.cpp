@@ -342,7 +342,26 @@ wstring LastErrorText(DWORD code) {
   return r;
 }
 
-bool WriteAtomic(const wstring& path, std::string_view data, wstring* err) {
+// The file a symbolic link leads to, else the path itself. (Replacing the link would leave a plain file in its place and
+// the real file unchanged.)
+static wstring LinkTarget(const wstring& path) {
+  WIN32_FIND_DATAW fd;
+  HANDLE f = FindFirstFileExW(path.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+  if (f == INVALID_HANDLE_VALUE) return path;
+  FindClose(f);
+  if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || fd.dwReserved0 != IO_REPARSE_TAG_SYMLINK) return path;
+  HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return path;
+  wstring to(32768, 0);
+  DWORD n = GetFinalPathNameByHandleW(h, to.data(), (DWORD)to.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  CloseHandle(h);
+  if (!n || n >= to.size()) return path;
+  to.resize(n);
+  return to;
+}
+
+bool WriteAtomic(const wstring& link, std::string_view data, wstring* err) {
+  const wstring path = LinkTarget(link);
   wstring tmp = path + L".glance-tmp";
   HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) {

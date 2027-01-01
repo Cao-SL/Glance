@@ -333,6 +333,14 @@ Check 'the oldest checkpoint goes' {
   Settle plain
   $r = (G 'review list') -split "`n"; "$($r.Count - 1) checkpoints, the oldest: $($r[-1])"
 }
+Check 'a program that writes all the time hides nothing' {
+  $noise = Start-ThreadJob { param($f) while ($true) { [IO.File]::WriteAllText($f, [string][DateTime]::Now.Ticks); Start-Sleep -Milliseconds 15 } } -ArgumentList (Path 'plain\noise.log')
+  Start-Sleep -Milliseconds 300   # (changes are coming in already when this one comes)
+  Write-Bytes 'plain\quiet.txt' "once`n"
+  $r = Wait 'review state' '(?m) quiet\.txt '
+  "seen: $($r -notlike 'TIMEOUT*'), still writing: $($noise.State -eq 'Running')"
+  $noise | Stop-Job -PassThru | Remove-Job
+}
 Check 'files over the limit are counted' {
   Stop-Glance
   Start-Glance plain "[layout]`nside=3`n[review]`nmaxFiles=10"

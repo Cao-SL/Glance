@@ -1834,7 +1834,7 @@ bool Workbench::SaveAll() {
 // operation off half-way (the worker threads die with the process), so it has to finish first.
 bool Workbench::BackgroundWorkBlocks(const wchar_t* what) {
   const wchar_t* running = explorer->Busy() ? L"文件操作（复制 / 移动 / 删除）" : search->Replacing() ? search->RenamePreview(false) ? L"跨文件重命名" : L"跨文件替换"
-                         : folderCmp->Copying() ? L"文件夹比较的复制" : nullptr;
+                         : folderCmp->Copying() ? L"文件夹比较的复制" : reviewView->Reverting() ? L"变更审阅的还原" : nullptr;
   if (!running) return false;
   Ask(wstring(running) + L"仍在进行，请等它完成后再" + what + L"。", MB_OK | MB_ICONINFORMATION);
   return true;
