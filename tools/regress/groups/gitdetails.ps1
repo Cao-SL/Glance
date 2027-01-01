@@ -144,7 +144,7 @@ Check 'the reason when there is no index version' {
 Check 'markers and blame count a lone CR as the editor does' {
   At-Line 'cr.txt' '4'
   $r = Wait 'view editor git.markers' '^\d'; $r
-  G 'view editor git.picked'
+  Wait 'view editor git.picked' '^base=2'   # (git's version may be read again)
   Do-It 'run git.toggleBlame'
   Pick (Wait 'view editor blame.info' 'state=ready') @('lines', 'doclines')
   foreach ($l in 1..6) { "line ${l}: " + ((G "view editor blame.line $l") -replace '^hash=(\w{7}).* summary=(.*) file=.*', '$1 $2') }
