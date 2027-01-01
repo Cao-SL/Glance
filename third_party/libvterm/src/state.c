@@ -276,7 +276,8 @@ static int on_text(const char bytes[], size_t len, void *user)
   VTermPos oldpos = state->pos;
 
   uint32_t *codepoints = (uint32_t *)(state->vt->tmpbuffer);
-  size_t maxpoints = (state->vt->tmpbuffer_len) / sizeof(uint32_t);
+  /* Glance: one less than there is room for: a byte that breaks off a UTF-8 sequence gives two codepoints */
+  size_t maxpoints = (state->vt->tmpbuffer_len) / sizeof(uint32_t) - 1;
 
   int npoints = 0;
   size_t eaten = 0;
@@ -321,10 +322,11 @@ static int on_text(const char bytes[], size_t len, void *user)
         saved_i++;
 
       /* Add extra ones */
+      /* Glance: no more than a cell keeps. Output of nothing else would grow the buffer, and be read anew each time */
       while(i < npoints && vterm_unicode_is_combining(codepoints[i])) {
-        if(saved_i >= state->combine_chars_size)
-          grow_combine_buffer(state);
-        state->combine_chars[saved_i++] = codepoints[i++];
+        if(saved_i < VTERM_MAX_CHARS_PER_CELL)
+          state->combine_chars[saved_i++] = codepoints[i];
+        i++;
       }
       if(saved_i >= state->combine_chars_size)
         grow_combine_buffer(state);
@@ -367,7 +369,8 @@ static int on_text(const char bytes[], size_t len, void *user)
         abort();
       }
 #endif
-      width += this_width;
+      if(this_width > 0) /* Glance: U+0080 to U+009F have -1, which moved the cursor out of the screen */
+        width += this_width;
     }
 
     while(i < npoints && vterm_unicode_is_combining(codepoints[i]))
@@ -577,6 +580,11 @@ static void savecursor(VTermState *state, int save)
     VTermPos oldpos = state->pos;
 
     state->pos = state->saved.pos;
+    /* Glance: the terminal may have become smaller since */
+    if(state->pos.row >= state->rows)
+      state->pos.row = state->rows - 1;
+    if(state->pos.col >= state->cols)
+      state->pos.col = state->cols - 1;
 
     settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
     settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
@@ -698,6 +706,8 @@ static int on_escape(const char *bytes, size_t len, void *user)
   case 'c': // RIS - ECMA-48 8.3.105
   {
     VTermPos oldpos = state->pos;
+    /* Glance: the reset only forgets the mode: the screen would go on with the alternate buffer */
+    settermprop_bool(state, VTERM_PROP_ALTSCREEN, 0);
     vterm_state_reset(state, 1);
     if(state->callbacks && state->callbacks->movecursor)
       (*state->callbacks->movecursor)(state->pos, oldpos, state->mode.cursor_visible, state->cbdata);
@@ -1234,7 +1244,8 @@ static int on_csi(const char *leader, const long args[], int argcount, const cha
     count = CSI_ARG_COUNT(args[0]);
     col = state->pos.col + count;
     UBOUND(col, row_width);
-    while (state->pos.col < col) {
+    /* Glance: a last glyph without width (or none yet) never got there; a wide one has to fit */
+    while (state->combine_width > 0 && state->pos.col < col && state->pos.col + state->combine_width <= row_width) {
       putglyph(state, state->combine_chars, state->combine_width, state->pos);
       state->pos.col += state->combine_width;
     }
@@ -1983,6 +1994,15 @@ static int on_resize(int rows, int cols, void *user)
     UBOUND(state->scrollregion_bottom, state->rows);
   if(state->scrollregion_right > -1)
     UBOUND(state->scrollregion_right, state->cols);
+  /* Glance: a region that is no longer on the screen: scrolling it moved a negative number of rows */
+  if(state->scrollregion_top >= (state->scrollregion_bottom > -1 ? state->scrollregion_bottom : state->rows)) {
+    state->scrollregion_top = 0;
+    state->scrollregion_bottom = -1;
+  }
+  if(state->scrollregion_left >= (state->scrollregion_right > -1 ? state->scrollregion_right : state->cols)) {
+    state->scrollregion_left = 0;
+    state->scrollregion_right = -1;
+  }
 
   VTermStateFields fields = {
     .pos       = state->pos,

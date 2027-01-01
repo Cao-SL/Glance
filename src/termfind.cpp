@@ -64,6 +64,37 @@ Row ReadRow(const TermSession* s, int64_t a) {
   }
   return r;
 }
+
+// std::regex counts its steps anew for each search, and never asks whether the result is still wanted: in a long line
+// ".*z|y" looks through the rest of it for each y, which took half a minute. So the text is read through an iterator
+// that looks.
+struct Watch {
+  const std::atomic<uint64_t>* latest;
+  uint64_t seq, until;
+  uint32_t n = 0;
+  void Look() const {
+    if (latest->load(std::memory_order_relaxed) != seq || NowMs() > until) throw std::regex_error(std::regex_constants::error_complexity);
+  }
+};
+struct Reader {
+  using iterator_category = std::bidirectional_iterator_tag;
+  using value_type = wchar_t;
+  using difference_type = ptrdiff_t;
+  using pointer = const wchar_t*;
+  using reference = const wchar_t&;
+  const wchar_t* p = nullptr;
+  Watch* w = nullptr;
+  reference operator*() const {
+    if (!(++w->n & 0x3FFF)) w->Look();
+    return *p;
+  }
+  pointer operator->() const { return p; }
+  Reader& operator++() { return ++p, *this; }
+  Reader& operator--() { return --p, *this; }
+  Reader operator++(int) { return {p++, w}; }
+  Reader operator--(int) { return {p--, w}; }
+  bool operator==(const Reader& o) const { return p == o.p; }
+};
 }  // namespace
 
 struct TermFindJob {
@@ -104,16 +135,19 @@ struct TermFindJob {
     if (re) {
       for (size_t from = 0; from < s.size(); from += kRegexLine) {
         const uint64_t t0 = NowMs();
+        Watch w{latest.get(), seq, t0 + 300};
         try {
           const wchar_t *p = s.c_str() + from, *q = p, *e = p + std::min(kRegexLine, s.size() - from);
-          std::wcmatch m;
-          while (q < e && std::regex_search(q, e, m, *re, q > s.c_str() ? std::regex_constants::match_prev_avail : std::regex_constants::match_default)) {
+          std::match_results<Reader> m;
+          while (q < e && std::regex_search(Reader{q, &w}, Reader{e, &w}, m, *re, q > s.c_str() ? std::regex_constants::match_prev_avail : std::regex_constants::match_default)) {
             const size_t x = (size_t)(q - s.c_str()) + m.position(0), z = x + m.length(0);
             if (z > x && (!o.word || word(x, z)) && !add(x, z)) return;
             q = s.c_str() + (z > x ? z : x + 1);
           }
         } catch (const std::regex_error&) {  // (too complex for this line)
           lost += (double)(NowMs() - t0);
+          if (Stopped()) return;
+          capped = true;  // (there can be more in it)
         }
       }
       return;
@@ -130,6 +164,7 @@ struct TermFindJob {
   // From the end: when there are too many, the newest are the ones that count.
   void Run() {
     double lost = 0;
+    const uint64_t t0 = NowMs();
     for (size_t b = rows.size(); b > 0;) {
       size_t a = b - 1;
       while (a > 0 && rows[a - 1].wraps) a--;
@@ -137,8 +172,8 @@ struct TermFindJob {
       Line(a, b, lost);
       std::reverse(hits.begin() + had, hits.end());
       b = a;
-      if (hits.size() >= kMaxHits || lost > 1000) {
-        capped = b > 0 || hits.size() >= kMaxHits;
+      if (hits.size() >= kMaxHits || lost > 1000 || NowMs() - t0 > 10000) {
+        capped |= b > 0 || hits.size() >= kMaxHits;
         break;
       }
       if (Stopped()) return;
@@ -314,8 +349,8 @@ void TerminalPanel::FindGot(TermFindJob* j, uint64_t uid, uint32_t epoch, int64_
   if (!on) f.hits.clear(), f.capped = false;
   auto before = [](const TermFind::Hit& h, int64_t row) { return h.r0 < row; };
   f.hits.erase(std::lower_bound(f.hits.begin(), f.hits.end(), j->first, before), f.hits.end());
-  f.hits.erase(f.hits.begin(), std::lower_bound(f.hits.begin(), f.hits.end(), s->dropped, before));
   f.hits.insert(f.hits.end(), j->hits.begin(), j->hits.end());
+  f.hits.erase(f.hits.begin(), std::lower_bound(f.hits.begin(), f.hits.end(), s->dropped, before));  // (rows gone meanwhile too)
   f.capped |= j->capped;
   if (f.hits.size() > kMaxHits) {
     f.hits.erase(f.hits.begin(), f.hits.end() - kMaxHits);

@@ -219,25 +219,33 @@ size_t vterm_input_write(VTerm *vt, const char *bytes, size_t len)
       /* fallthrough */
     case CSI_ARGS:
       /* Numerical value of argument */
+      /* Glance: argi == CSI_ARGS_MAX means that there is no room for this parameter and those behind it: they are read
+       * and dropped (they would be written over the callbacks). Values are bounded, far from CSI_ARG_FLAG_MORE. */
       if(c >= '0' && c <= '9') {
+        if(vt->parser.v.csi.argi >= CSI_ARGS_MAX)
+          break;
         if(vt->parser.v.csi.args[vt->parser.v.csi.argi] == CSI_ARG_MISSING)
           vt->parser.v.csi.args[vt->parser.v.csi.argi] = 0;
         vt->parser.v.csi.args[vt->parser.v.csi.argi] *= 10;
         vt->parser.v.csi.args[vt->parser.v.csi.argi] += c - '0';
+        if(vt->parser.v.csi.args[vt->parser.v.csi.argi] > 0xffff)
+          vt->parser.v.csi.args[vt->parser.v.csi.argi] = 0xffff;
         break;
       }
       if(c == ':') {
-        vt->parser.v.csi.args[vt->parser.v.csi.argi] |= CSI_ARG_FLAG_MORE;
+        if(vt->parser.v.csi.argi < CSI_ARGS_MAX - 1)
+          vt->parser.v.csi.args[vt->parser.v.csi.argi] |= CSI_ARG_FLAG_MORE;
         c = ';';
       }
       if(c == ';') {
-        vt->parser.v.csi.argi++;
-        vt->parser.v.csi.args[vt->parser.v.csi.argi] = CSI_ARG_MISSING;
+        if(vt->parser.v.csi.argi < CSI_ARGS_MAX && ++vt->parser.v.csi.argi < CSI_ARGS_MAX)
+          vt->parser.v.csi.args[vt->parser.v.csi.argi] = CSI_ARG_MISSING;
         break;
       }
 
       /* else fallthrough */
-      vt->parser.v.csi.argi++;
+      if(vt->parser.v.csi.argi < CSI_ARGS_MAX)
+        vt->parser.v.csi.argi++;
       vt->parser.intermedlen = 0;
       vt->parser.state = CSI_INTERMED;
     case CSI_INTERMED:
@@ -266,6 +274,8 @@ size_t vterm_input_write(VTerm *vt, const char *bytes, size_t len)
         else
           vt->parser.v.osc.command *= 10;
         vt->parser.v.osc.command += c - '0';
+        if(vt->parser.v.osc.command > 0xffffff) /* Glance: a number that overflows must not become another command */
+          vt->parser.v.osc.command = 0xffffff;
         break;
       }
       if(c == ';') {
@@ -377,7 +387,7 @@ string_state:
 
   if(string_start) {
     size_t string_len = bytes + pos - string_start;
-    if(vt->parser.in_esc)
+    if(vt->parser.in_esc && string_len) /* Glance: a NUL or control behind the ESC has begun a new, empty fragment */
       string_len -= 1;
     string_fragment(vt, string_start, string_len, false);
   }

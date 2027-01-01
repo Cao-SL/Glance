@@ -41,7 +41,7 @@ Glance 是配合 Claude、ChatGPT 等助手使用的轻量编辑器，**编辑�
 | --- | --- | --- |
 | Scintilla 5.6.9 | 代码编辑控件（Notepad++、SciTE 同款） | HPND (MIT-like) |
 | Lexilla 5.5.5 | 词法高亮（自带 120+ 种，只链接用到的 30 个） | HPND |
-| libvterm 0.3.3 | VT220/xterm 终端仿真（Neovim、Qt Creator 同款） | MIT |
+| libvterm 0.3.3 | VT220/xterm 终端仿真（Neovim、Qt Creator 同款）。带有少量修正（越界、死循环等），在源码里用“Glance:”注释标出，换新版本时要保留 | MIT |
 | md4c 0.5.3 | CommonMark + GFM 解析 | MIT |
 | PDFium（pdfium-binaries，版本见 `third_party/pdfium/README.md`） | PDF 的解析、绘制与文字 | BSD / Apache-2.0 |
 | Codicons 字体 | 界面图标 | CC BY 4.0 |

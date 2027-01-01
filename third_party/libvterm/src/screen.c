@@ -186,7 +186,8 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   if(i < VTERM_MAX_CHARS_PER_CELL)
     cell->chars[i] = 0;
 
-  for(int col = 1; col < info->width; col++)
+  /* Glance: not past the end of the row (a wide character with wide combining ones in a narrow terminal) */
+  for(int col = 1; col < info->width && pos.col + col < screen->cols; col++)
     getcell(screen, pos.row, pos.col + col)->chars[0] = (uint32_t)-1;
 
   VTermRect rect = {
@@ -534,7 +535,8 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
   while(old_row >= 0) {
     int old_row_end = old_row;
     /* TODO: Stop if dwl or dhl */
-    while(REFLOW && old_lineinfo && old_row >= 0 && old_lineinfo[old_row].continuation)
+    /* Glance: > 0, not >= 0: the top row can go on with a line that has left the screen, and there is no row above it */
+    while(REFLOW && old_lineinfo && old_row > 0 && old_lineinfo[old_row].continuation)
       old_row--;
     int old_row_start = old_row;
 
@@ -596,12 +598,14 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 #endif
 
     if(new_row_start < 0) {
-      if(old_row_start <= old_cursor.row && old_cursor.row < old_row_end) {
+      /* Glance: old_row_end belongs to the line. Without it the cursor there had no place, which ended the program */
+      if(old_row_start <= old_cursor.row && old_cursor.row <= old_row_end) {
         new_cursor.row = 0;
         new_cursor.col = old_cursor.col;
         if(new_cursor.col >= new_cols)
           new_cursor.col = new_cols-1;
       }
+      old_row = old_row_end; /* Glance: all rows of the line go to the scrollback, not only its first */
       break;
     }
 

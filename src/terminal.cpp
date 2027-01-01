@@ -31,7 +31,7 @@ static int CbSetProp(VTermProp prop, VTermValue* v, void* u) {
       if (v->string.initial) s->titleBuf.clear();
       if (s->titleBuf.size() < 1024) s->titleBuf.append(v->string.str, std::min<size_t>(v->string.len, 1024));
       if (v->string.final) {
-        s->title = Widen(s->titleBuf);
+        s->title = CleanText(s->titleBuf, 300);
         // shells often set the full exe path as title
         if (s->title.size() > 3 && s->title[1] == L':') s->title = PathName(s->title);
       }
@@ -425,6 +425,7 @@ void TerminalPanel::CloseSession(int i) {
   if (i < 0 || i >= (int)sessions_.size()) return;
   int id = sessions_[i]->id;
   sessions_.erase(sessions_.begin() + i);
+  if (i < active_) active_--;  // (the same terminal stays in front)
   if (onSessionClosed) onSessionClosed(id);
   if (active_ >= (int)sessions_.size()) active_ = (int)sessions_.size() - 1;
   if (sessions_.empty()) active_ = -1;
@@ -510,6 +511,7 @@ void TerminalPanel::PrintTo(int id, const string& utf8) {
   s->linkMark = 0;  // (a program can end within its link)
   s->Feed(utf8);
   if (s != Active()) return;
+  CheckHover();
   FindChanged();
   Invalidate();
 }
@@ -624,7 +626,7 @@ void TerminalPanel::OnSessionExit(TermSession* s) {
   }
   string msg = "\r\n\x1b[90m[进程已退出，代码 " + std::to_string((int)s->exitCode) + "。按任意键关闭]\x1b[0m";
   s->Feed(msg);
-  if (s == Active()) FindChanged();
+  if (s == Active()) CheckHover(), FindChanged();
   Invalidate();
 }
 
@@ -885,6 +887,9 @@ bool ResolveOutputPath(wstring p, const std::vector<wstring>& bases, const std::
   std::replace(p.begin(), p.end(), L'/', L'\\');
   while (IStarts(p, L".\\")) p.erase(0, 2);
   if (p.empty()) return false;
+  // Any text can look like a path of another computer, also "//name/x", and only to ask whether the file is there tells
+  // that computer who is logged on here (and can take long): only where the program works there anyway.
+  if (IStarts(p, L"\\\\") && std::none_of(bases.begin(), bases.end(), [n = NormPath(p)](auto& b) { return PathUnder(n, b); })) return false;
   if ((p.size() > 2 && p[1] == L':') || IStarts(p, L"\\\\")) {
     out = p;
     return IsFile(p);
@@ -1302,7 +1307,7 @@ void TerminalPanel::Wheel(float n, bool horizontal, unsigned mods) {
     return;
   }
   int lines = (int)std::round(n * 3);
-  if (s->altscreen) {  // full-screen apps (less, vim): send arrow keys
+  if (s->altscreen && !s->scrollOff) {  // full-screen apps (less, vim): send arrow keys (unless they are out of sight)
     for (int i = 0; i < std::abs(lines); i++) vterm_keyboard_key(s->vt, lines > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN, VTERM_MOD_NONE);
     return;
   }
@@ -1365,10 +1370,12 @@ void TerminalPanel::PasteText(const wstring& text) {
   if (!Active()) NewSession();
   TermSession* s = Active();
   if (!s) return;
-  // normalize newlines to CR, as typed
+  // normalize newlines to CR, as typed. Control characters are not text: an ESC could end the bracketed paste, and what
+  // follows it would be run.
   wstring norm;
   for (size_t i = 0; i < text.size(); i++) {
     if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') continue;
+    if ((text[i] < 0x20 && !wcschr(L"\t\r\n", text[i])) || !text[i] || (text[i] >= 0x7F && text[i] < 0xA0)) continue;
     norm += text[i] == L'\n' ? L'\r' : text[i];
   }
   s->scrollOff = 0;
@@ -1630,6 +1637,10 @@ wstring TerminalPanel::Remote(const wstring& op, const wstring& arg) {
   }
   if (op == L"tab") {
     Activate(num(0));
+    return L"ok";
+  }
+  if (op == L"tabclose") {  // tabclose <i>: as the x of a tab does
+    CloseSession(num(0));
     return L"ok";
   }
   if (!s) return L"error: no terminal";

@@ -127,6 +127,9 @@
     row=[last ab]
   query=[!] bad=0 total=300 cur=300 capped=0 rows=1 col=40 shown=1
     row=[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!]
+## find: a pattern that is slow without an error
+  capped=1
+  query=[LAST] bad=0 total=1 cur=1 capped=0 rows=1 col=0 shown=1
 ## find: without memory it says so, and works afterwards
   query=[needle] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
   status=查找没有完成: 内存不足
@@ -223,6 +226,58 @@
   ?1003l -> mouse=0
   ?1000h -> mouse=1
   ?1000l -> mouse=0
+## damaged output: control sequences
+    many parameters
+    many parameters
+  the 16th counts: mouse=1
+  the ones behind it do not change it: mouse=0
+  mouse=0
+   <far right>x
+    last row
+    colour without a number
+  none
+## damaged output: repeating the last character
+    aaaa|
+    |no width
+    <a row of them> / wide
+    a<a row of them> / wide
+## damaged output: characters
+    C1 controls
+    cut off
+    �� not characters
+    a|marks
+## damaged output: strings that are cut off
+    x
+    xy
+    xy /   z
+    string
+    after
+## damaged output: the terminal becomes smaller
+    narrower
+  only what was printed: True
+    lower
+## a reset ends what a program left behind
+  mouse=3 alt=1
+  mouse=0 alt=0
+  scrollback: True
+  mouse=0
+## scrolled back while a full-screen program runs: the wheel scrolls
+  alt=1, further back: True
+  alt=1 off=0
+## paths of other computers in the text are not looked for
+  none
+  none
+  a link osc=0
+## closing another tab leaves the one in front
+    the last one
+   0 mark=0 []
+   1 mark=0 []
+   2 mark=0 []
+  *3 mark=0 []
+    the last one
+   0 mark=0 []
+   1 mark=0 []
+  *2 mark=0 []
 ## marked links through a pseudo console
   https://example.com/through
   none
@@ -249,5 +304,7 @@
   0;<last>;<last>m
   35;8;8M
   held=0 sel=[]
+## a selection sent to a program cannot end its paste (node)
+  "one[201~\rtwo"
 ## the end
   ended: 0

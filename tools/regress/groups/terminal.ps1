@@ -148,6 +148,13 @@ Check 'find: a pattern that takes for ever does not' {
   Search-For '!'
   Do-It 'view terminal find close'
 }
+Check 'find: a pattern that is slow without an error' {
+  Print "$wipe$('y' * 200000)`r`nlast"
+  Do-It 'run terminal.find'
+  Pick ((Search-For '.*z|.*w|.*q|.*x|y' 'r')[0]) capped   # (how many it got to depends on the time)
+  (Search-For 'LAST')[0]
+  Do-It 'view terminal find opts -' 'view terminal find close'
+}
 
 Check 'find: without memory it says so, and works afterwards' {
   Print "$($wipe)one needle`r`ntwo needles"
@@ -233,6 +240,82 @@ Check 'the mouse without a program that asks for it: selection' {
 Check 'the modes a program sets' {
   foreach ($m in '?1000h', '?1002h', '?1003h', '?1003l', '?1000h', '?1000l') { Print "$e[$m"; "$m -> $(Pick (T 'state') mouse)" }
 }
+# What a program prints is not to be trusted: each of these once ended the program, stopped it or was read wrongly. (In
+# the terminal of a task that is over: no pseudo console paints over what is printed here.)
+function Shown([int]$rows = 1) { "  " + (((T "text $rows") -split "`n" | Where-Object { $_ }) -join ' / ') }
+Check 'damaged output: control sequences' {
+  Do-It 'task run good'
+  $r = Wait 'task state' '(?m)^done good'; if ($r -like 'TIMEOUT*') { $r }
+  $r = Wait 'view terminal text' "`u{2713}"; if ($r -like 'TIMEOUT*') { $r }
+  foreach ($sep in ';', ':') { Print "$wipe$e[$("1$sep" * 400)mmany parameters$e[0m"; Shown }
+  Print "$wipe$e[?$('4;' * 15)1000h"; "the 16th counts: $(Pick (T 'state') mouse)"
+  Print "$e[?$('4;' * 15)1000;1002;1003l"; "the ones behind it do not change it: $(Pick (T 'state') mouse)"
+  Print "$e[?$('4;' * 15)1000:3h$e[?1000l"; Pick (T 'state') mouse
+  Print "$wipe$e[99999999999999999999999Cx"; (Shown) -replace ' {9,}x', ' <far right>x'
+  Print "$wipe$e[4294967297;1Hlast row"; Shown
+  Print "$wipe$e[38mcolour without a number$e[0m"; Shown
+  Print "$wipe$e]8589934600;;https://example.com$($st)not a link"; T 'link 1 1'
+}
+Check 'damaged output: repeating the last character' {
+  Print "${wipe}a$e[3b|"; Shown
+  Print "$wipe`u{0301}$e[5b|no width"; Shown
+  foreach ($first in '', 'a') {   # (in one of the two a half is left at the end of the row)
+    Print "$wipe$first`u{4E2D}$e[99999b`r`nwide"; (Shown 2) -replace "`u{4E2D}+", '<a row of them>'
+  }
+}
+Check 'damaged output: characters' {
+  Print "$wipe$("`u{80}" * 30)$e[K$e`H$e[@C1 controls"; Shown
+  $b = $utf8.GetBytes($wipe)
+  Write-Bytes 'seq.txt' ($b + (, [byte]0x61 * 1022) + 0xC3 + 0x62 + $utf8.GetBytes("`r`ncut off"))
+  Do-It "view terminal print $(Path 'seq.txt')"; Shown
+  Write-Bytes 'seq.txt' ($b + 0xF4, 0x90, 0x80, 0x80 + 0xF7, 0xBF, 0xBF, 0xBF + $utf8.GetBytes(' not characters'))
+  Do-It "view terminal print $(Path 'seq.txt')"; Shown
+  Print "${wipe}a$("`u{0301}" * 300000)|marks"; Shown
+}
+Check 'damaged output: strings that are cut off' {
+  Print "$wipe$e]8;;https://example.com/cut$e`0"; Print "$($st)x"; Shown
+  Print "$e]0;title$e`0"; Print "$e\y"; Shown
+  Print "$e]0;title$e`n"; Print "$e\z"; (Shown 2)
+  Print "$wipe${e}P`$q$e`0"; Print "$e\string"; Shown
+  Print "$wipe$e]8;;https://example.com/never-ended"; foreach ($i in 1..20) { Print ('x' * 50000) }; Print "$($bel)after"; Shown
+}
+Check 'damaged output: the terminal becomes smaller' {
+  $s = T 'state'; $cols = [int][regex]::Match($s, 'cols=(\d+)').Groups[1].Value; $rows = [int][regex]::Match($s, 'rows=(\d+)').Groups[1].Value
+  Print "$wipe$('<' * ($cols * $rows - 1))"   # one line, as high as the terminal, the cursor at its end
+  Do-It 'size 800 820'; Print "$e[2J$e[Hnarrower"; Shown
+  Do-It 'size 1280 820'
+  Print "$wipe$('<' * ($cols * 3))$("`r`n" * ($rows - 1))bottom"   # the top row goes on with a line that has left
+  Do-It 'size 1000 820'; $r = T 'text'; "only what was printed: $(($r -replace '[<\s]') -ceq 'bottom')"
+  Do-It 'size 1280 820'
+  Print "$wipe$e[$($rows - 1);${rows}r$e[$rows;1H${e}7"
+  Do-It 'size 1280 600'
+  Print "${e}8$("line`r`n" * 50)lower"; Shown
+  Do-It 'size 1280 820'
+}
+Check 'a reset ends what a program left behind' {
+  Print "$wipe$e[?1049h$e[?1003hx"; Pick (T 'state') mouse, alt
+  Print "${e}c"; Pick (T 'state') mouse, alt
+  Do-It 'view terminal feed 100 line'; "scrollback: $([int][regex]::Match((T 'state'), 'scrollback=(\d+)').Groups[1].Value -gt 0)"
+  Print "$e[?1000h$e[!p"; Pick (T 'state') mouse
+}
+Check 'scrolled back while a full-screen program runs: the wheel scrolls' {
+  Do-It 'view terminal scroll 20'; Print "$e[?1049h"
+  Do-It 'view terminal mouse wheel 4 4 2'; $s = T 'state'; "$(Pick $s alt), further back: $([int][regex]::Match($s, '(?<!\w)off=(\d+)').Groups[1].Value -gt 20)"
+  Do-It 'view terminal mouse wheel 4 4 -60'; Pick (T 'state') alt, off
+  Print "$e[?1049l"
+}
+Check 'paths of other computers in the text are not looked for' {
+  $share = '//localhost/' + (Path 'work\src\a.c').Replace(':', '$').Replace('\', '/')
+  Print "$wipe$share`r`n$($share.Replace('/', '\'))`r`n$(Path 'work\src\a.c')"
+  foreach ($row in 1..3) { Do-It "view terminal mouse move 5 $row 0 c"; (T 'hover') -replace 'cells=\d+-\d+', 'a link' }
+  Do-It 'run terminal.kill'
+}
+Check 'closing another tab leaves the one in front' {
+  Do-It 'run terminal.new'; Prompt-Ready; Do-It 'run terminal.new'; Prompt-Ready
+  Print "${wipe}the last one"; Shown; (Tabs) -split "`n" -match ' mark='
+  Do-It 'view terminal tabclose 0'; Shown; (Tabs) -split "`n" -match ' mark='
+  Do-It 'run terminal.kill'
+}
 Check 'marked links through a pseudo console' {
   Do-It 'run terminal.new'; Prompt-Ready
   Write-Bytes 'link.txt' "$e]8;;https://example.com/through$st$e[32mgreen$e[0mrest$e]8;;$st end-of-it`r`n"
@@ -275,5 +358,23 @@ process.stdin.on('data', (d) => {
   Do-It 'term q'
   $r = Wait 'view terminal state' 'mouse=0'; if ($r -like 'TIMEOUT*') { $r }
   T 'mouse down 1 1'; Do-It 'view terminal mouse up 1 1'
+} $needsNode
+Check 'a selection sent to a program cannot end its paste (node)' {
+  Write-Bytes 'paste.js' @'
+process.stdin.setRawMode(true);
+process.stdout.write('\x1b[2J\x1b[H\x1b[?2004hready\r\n');
+let all = '';
+process.stdin.on('data', (d) => {
+  all += d.toString('latin1');
+  if (all.includes('two')) { process.stdout.write('\x1b[?2004l' + JSON.stringify(all) + '\r\n'); process.exit(0); }
+});
+'@
+  Write-Bytes 'work\paste.txt' "one$e[201~`r`ntwo"
+  Open 'work\paste.txt'
+  Do-It "term node $(Path 'paste.js')"
+  $r = Wait 'view terminal text' '(?m)^ready'; if ($r -like 'TIMEOUT*') { return $r }
+  Do-It 'text select 0 14' 'run terminal.sendSelection'
+  (Wait 'view terminal text' '(?m)^".*two') -split "`n" -match '^("|TIMEOUT)'
+  Do-It 'run editor.closeAll'
 } $needsNode
 Check 'the end' { Do-It 'run terminal.kill'; Stop-Glance }

@@ -95,7 +95,7 @@ static uint32_t Rgb(const VTermColor& c) { return (c.rgb.red << 16) | (c.rgb.gre
 
 TCell TermSession::Convert(const VTermScreenCell& vc) const {
   TCell t;
-  t.ch = vc.chars[0];
+  t.ch = vc.chars[0] == 0xFFFFFFFFu ? 0 : vc.chars[0];  // (the second half of a wide character whose first is gone)
   t.width = (uint8_t)std::max<int>(1, vc.width);
   if (vc.attrs.bold) t.attr |= A_BOLD;
   if (vc.attrs.italic) t.attr |= A_ITALIC;
@@ -173,8 +173,9 @@ static int OnScroll(VTermRect rect, int downward, int rightward, void* u) {
   return r;
 }
 
-static int OnInitPen(void* u) {  // (a reset of the terminal ends the link too)
+static int OnInitPen(void* u) {  // (a reset of the terminal ends the link too, and forgets the mouse without a word)
   Of(u)->linkMark = 0;
+  Of(u)->mouse = VTERM_PROP_MOUSE_NONE;
   return 1;
 }
 
