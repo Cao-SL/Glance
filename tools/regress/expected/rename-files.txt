@@ -67,7 +67,7 @@
   done: 已将 6 处 'CIRCLE' 重命名为 'Circle'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销），文件已改名为 Circle.java
   Circle.java Shape.java
   every file is as it was
-  done: 已将 6 处 'Circle' 重命名为 'Disc'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销）。文件 Circle.java 没有改名：重命名失败: 当文件已存在时，无法创建该文件。
+  done: 已将 6 处 'Circle' 重命名为 'Disc'（2 个文件，其中 1 个已打开，尚未保存；其余 1 个已写入磁盘，不能用 Ctrl+Z 撤销）。文件 Circle.java 没有改名：重命名失败: <the file exists>
   0.0 *Circle.java kind=text lang=java enc=UTF-8 eol=LF dirty
   // in the way\n
 ## names that would mean something else

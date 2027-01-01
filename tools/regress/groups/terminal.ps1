@@ -15,10 +15,16 @@ function Print([string]$text) { Write-Bytes 'seq.txt' $text; Do-It "view termina
 $wipe = "$e[0m$e[2J$e[3J$e[H"
 function Prompt-Ready { $r = Wait 'view terminal text' '>\s*$'; if ($r -like 'TIMEOUT*') { $r } }
 function Tabs { (T 'tabs') -replace ' beeps=\d+' }   # (how many beeps depends on the time between them)
-function Status { (State '^status=') -replace '^status=.*cmd\.exe[^:]*: ', 'status=<title>: ' }
+function Status { (State '^status=') -replace '^status=.*cmd\.[^:]*: ', 'status=<title>: ' }   # (as an administrator it is longer, and cut short)
 function Found { $r = Wait 'view terminal find state' 'busy=0'; Pick $r query, bad, total, cur, capped, rows, col, shown; if ($r -match 'row=\[.*\]$') { "  $($Matches[0])" } }
 function Search-For([string]$text, [string]$opts = '-') { Do-It "view terminal find opts $opts"; Do-It "view terminal find text $text"; Found }
 
+Check 'the first terminal starts with the width it keeps' {
+  "new: resized $(Do-It 'run terminal.new'; T 'resized')"; Prompt-Ready
+  Do-It 'run terminal.kill'   # (the last one: the panel goes too)
+  "the panel: resized $(Do-It 'run terminal.toggle'; T 'resized')"; Prompt-Ready
+  Do-It 'run terminal.kill'
+}
 Check 'a program asks for the user: nothing to do while it is looked at' {
   Do-It 'view terminal front 1' 'run terminal.new'; Prompt-Ready
   Print "$bel$e]9;looking at it$bel"
@@ -318,13 +324,15 @@ Check 'closing another tab leaves the one in front' {
   Do-It 'view terminal tabclose 0'; Shown; (Tabs) -split "`n" -match ' mark='
   Do-It 'run terminal.kill'
 }
+# (the pseudo console of earlier Windows drops the marks)
+$needsMarks = if ([Environment]::OSVersion.Version.Build -ge 22000) { '' } else { 'Windows 11' }
 Check 'marked links through a pseudo console' {
   Do-It 'run terminal.new'; Prompt-Ready
   Write-Bytes 'link.txt' "$e]8;;https://example.com/through$st$e[32mgreen$e[0mrest$e]8;;$st end-of-it`r`n"
   Do-It "term type $(Path 'link.txt')"
   $r = Wait 'view terminal linkof greenrest' 'https'; $r
   T 'linkof end-of-it'
-}
+} $needsMarks
 $needsNode = if (Get-Command node -ErrorAction SilentlyContinue) { '' } else { 'node' }
 Check 'the mouse of a program (node)' {
   Write-Bytes 'mouse.js' @'

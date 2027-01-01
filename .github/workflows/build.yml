@@ -27,6 +27,7 @@ jobs:
       - name: Regression checks
         shell: pwsh
         run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force   # (1024 x 768 is too small for two versions side by side)
           ./tools/regress/run.ps1 -exe build/Release/glance.exe -jobs 2 -slow 4 -only notes,diffopts,review,images,commitsearch,terminal,changes,conflict,history,gitdetails,modules,search,session,docs,data,preview,rename-files
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4

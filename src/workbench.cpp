@@ -476,11 +476,13 @@ void Workbench::ToggleSidebar() {
 }
 
 void Workbench::ShowPanel(bool on, bool focus, bool newShell) {
-  if (on && newShell && !terminal->HasSessions()) terminal->NewSession();
   bool wasFocused = TerminalFocused();
   panelOn_ = on;
   if (!on) panelMax_ = false;
   Layout();
+  // after the layout, so that the shell starts with the panel's width: the pseudo console of Windows 10 does not put
+  // together again what it broke into short lines before
+  if (on && newShell && !terminal->HasSessions()) terminal->NewSession();
   if (on && focus) terminal->FocusTerminal();
   if (!on && wasFocused) FocusActiveEditor();
 }
@@ -532,8 +534,8 @@ wstring Workbench::FileReferenceForEditor() const {
 void Workbench::NewTerminal(const wstring& cwd) {
 
   panelOn_ = true;
+  Layout();  // (first: see ShowPanel)
   terminal->NewSession(L"", cwd);
-  Layout();
   terminal->FocusTerminal();
 }
 

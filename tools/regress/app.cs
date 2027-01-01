@@ -48,6 +48,7 @@ public sealed class App : IDisposable {
   [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, string l, uint f, uint t, out IntPtr r);
   [DllImport("user32")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+  [DllImport("user32")] static extern IntPtr MB_GetString(uint i);  // what Windows writes on button i of a message box
 
   readonly string reply_;
   IntPtr desk_, job_, process_, window_;
@@ -134,10 +135,16 @@ public sealed class App : IDisposable {
 
   // the dialog that is up, as text ("" if none)
   public string Dialog() => On(() => Describe(FindTop(IsDialog)));
+  // OK, Cancel, Yes and No are written in the language of Windows: always the same here
+  static readonly (uint, string)[] buttons_ = { (0, "\u786E\u5B9A"), (1, "\u53D6\u6D88"), (5, "\u662F(&Y)"), (6, "\u5426(&N)") };
+  static string Label(string text) {
+    foreach (var (i, name) in buttons_) if (text == Marshal.PtrToStringUni(MB_GetString(i))) return name;
+    return text;
+  }
   static string Describe(IntPtr d) {
     if (d == IntPtr.Zero) return "";
     var s = new StringBuilder("[" + Text(d) + "]");
-    EnumChildWindows(d, (h, l) => { var t = Text(h); if (t.Length > 0) s.Append('\n').Append(Class(h)).Append(": ").Append(t); return true; }, IntPtr.Zero);
+    EnumChildWindows(d, (h, l) => { var t = Text(h); var c = Class(h); if (t.Length > 0) s.Append('\n').Append(c).Append(": ").Append(c == "Button" ? Label(t) : t); return true; }, IntPtr.Zero);
     return s.ToString();
   }
   // presses a button of the dialog (1 OK, 2 Cancel, 6 Yes, 7 No), after filling in its edit box

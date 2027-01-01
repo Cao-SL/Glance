@@ -122,7 +122,7 @@ Check 'the notes cannot be read for a moment, damaged lines' {
 }
 Check 'a file renamed in Glance takes its notes along' {
   Open 'ws\equal.txt'
-  Do-It 'view explorer rename equal.txt|moved.txt'
+  $r = Wait 'view explorer rename equal.txt|moved.txt' '^ok'; if ($r -like 'TIMEOUT*') { $r }   # (the tree shows a new file a moment later)
   $r = Wait 'state' '(?m)^tab=.*moved\.txt'; if ($r -like 'TIMEOUT*') { $r }
   (G 'note state') -split "`n" | Where-Object { $_ -match 'equal|moved' }
   'tip: ' + (G 'note tip 12')

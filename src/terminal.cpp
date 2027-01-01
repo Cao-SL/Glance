@@ -228,7 +228,7 @@ void TermSession::Resize(int r, int c) {
   r = std::max(2, r), c = std::max(10, c);
   if (r == rows && c == cols) return;
   resizing = true, pushed = 0, scrolled = rows;
-  rows = r, cols = c;
+  rows = r, cols = c, resized++;
   vterm_set_size(vt, rows, cols);
   resizing = false, scrolled = 0;
   epoch++;  // (rows went to the scrollback or came back from it)
@@ -1647,6 +1647,7 @@ wstring TerminalPanel::Remote(const wstring& op, const wstring& arg) {
   if (op == L"state")
     return Format(L"mouse=%d alt=%d cols=%d rows=%d scrollback=%d off=%d links=%d sel=%d", s->mouse, s->altscreen, s->cols, s->rows,
                   (int)s->sb.size(), (int)s->scrollOff, (int)s->links.Count(), s->hasSel);
+  if (op == L"resized") return std::to_wstring(s->resized);
   if (op == L"text") {  // text [rows]: the last rows with something in them
     std::vector<wstring> lines;
     for (int64_t r = std::max<int64_t>(0, s->AbsRows() - 3000); r < s->AbsRows(); r++) lines.push_back(RowText(s, r));

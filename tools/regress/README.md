@@ -1,7 +1,7 @@
 # Release regression suite
 
 Drives a `glance.exe` through its remote commands (`WM_COPYDATA`) and compares what it answers with
-`expected\<group>.txt`. Needs PowerShell 7 and git; nothing is downloaded.
+`expected\<group>.txt`. Needs PowerShell 7, git and a screen of at least 1280 x 820; nothing is downloaded.
 
     pwsh tools\regress\run.ps1 -exe dist\glance.exe             # everything
     pwsh tools\regress\run.ps1 -exe dist\glance.exe -only search,docs

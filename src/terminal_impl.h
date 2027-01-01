@@ -76,6 +76,7 @@ struct TermSession {
   VTerm* vt = nullptr;
   VTermScreen* screen = nullptr;
   int rows = 24, cols = 80;
+  int resized = 0;  // how often, for the test hooks
   std::deque<std::vector<TCell>> sb;
   int64_t dropped = 0;  // rows that left the scrollback at its start: dropped + index names a row for good ...
   uint32_t epoch = 0;   // ... until this changes (resized, cleared)

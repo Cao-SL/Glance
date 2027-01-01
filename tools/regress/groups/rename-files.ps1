@@ -1,6 +1,7 @@
 # Rename (F2) and the files it writes: encodings and line ends stay, all or nothing when a file is in the way, several
 # groups, folder links, names that would change what the code means, the keyboard. (What is found: rename.ps1.)
 Start-Glance '' "[layout]`nside=0"
+Name-Path ([ComponentModel.Win32Exception]::new(183).Message) '<the file exists>'   # (in the language of Windows)
 
 function Workspace([string]$ws, [string]$sample = '') {
   if ($sample) { Copy-Item -Recurse (Join-Path $Here "samples\rename\$sample") (Path $ws) }

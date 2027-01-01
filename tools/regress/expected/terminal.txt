@@ -1,3 +1,6 @@
+## the first terminal starts with the width it keeps
+  new: resized 0
+  the panel: resized 0
 ## a program asks for the user: nothing to do while it is looked at
   front=1 flashing=0 flashes=0
   *0 mark=0 []
