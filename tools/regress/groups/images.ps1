@@ -158,6 +158,14 @@ Check 'two files, and an SVG' {
   Do-It "view scm open $(Row 'change g2 .*mark\.svg')"; Names
   Do-It 'run imageCompare.svg'
   Info 'mark'; Names
+  'a size of its own beyond every number of pixels:'
+  Write-Bytes 'img\mark.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" viewBox=`"0 0 4e10 2e10`"><rect width=`"2e10`" height=`"2e10`" fill=`"#c00`"/></svg>`n"
+  ((Info '(?m)^right: .*1000000 x') -split "`n")[0..2]
+  'a few bytes that draw a hundred million squares:'
+  $s = '<rect id="a0" width="1" height="1"/>'
+  foreach ($i in 1..8) { $s += "<g id=`"a$i`">" + ("<use xlink:href=`"#a$($i - 1)`" x=`"1`"/>" * 10) + '</g>' }
+  Write-Bytes 'img\mark.svg' "<svg xmlns=`"http://www.w3.org/2000/svg`" xmlns:xlink=`"http://www.w3.org/1999/xlink`" width=`"20`" height=`"10`"><defs>$s</defs><use xlink:href=`"#a8`"/></svg>`n"
+  ((Info '(?m)^right: .*failed') -split "`n")[0..2]
 }
 Check 'in the change review, and on to the next file' {
   Do-It 'run editor.closeAll'
@@ -179,5 +187,11 @@ Check 'in the change review, and on to the next file' {
   Do-It 'run diff.markViewed'
   Info 'logo'; Names
   $r = Wait 'review state' '(?m)^M big\.png' -not; if ($r -like 'TIMEOUT*') { $r } else { 'big.png is not listed' }
+}
+Check 'a version whose content is not in the repository is not called missing' {   # (as in a partial clone)
+  $id = Git img @('rev-parse', 'HEAD:added.png')
+  Remove-Item -Force (Path "img\.git\objects\$($id.Substring(0, 2))\$($id.Substring(2))")
+  Do-It 'run editor.closeAll' "view scm open $(Row 'commitFile .*added\.png')"
+  Info 'added'
 }
 Stop-Glance

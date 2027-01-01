@@ -33,6 +33,7 @@ bool Date(const wstring& s, bool end, wstring& out) {
   st.wYear = (WORD)y, st.wMonth = (WORD)m, st.wDay = (WORD)d;
   FILETIME ft;
   if (y < 1970 || m < 1 || d < 1 || !SystemTimeToFileTime(&st, &ft)) return false;
+  if (y > 2099) y = 2099, m = 12, d = 31;  // (git takes a later one for a time near now, without a word)
   out = Format(L"%04d-%02d-%02d %s", y, m, d, end ? L"23:59:59" : L"00:00:00");
   return true;
 }
@@ -117,7 +118,7 @@ const wchar_t* kFormat =
 
 // Everything the user wrote is part of an argument that starts with an option's name, or comes after "--" as a
 // pathspec with its magic spelled out: none of it can be taken for an option or a revision.
-wstring LogArgs(const Query& q, bool matchCase, bool regex, bool all) {
+wstring LogArgs(const Query& q, bool matchCase, bool regex, bool all, bool unborn) {
   wstring a = L"log -n " + std::to_wstring(kMaxHits + 1) + kFormat;
   if (!matchCase) a += L" -i";
   if (!q.words.empty() || !q.author.empty()) a += regex ? L" -E" : L" -F";
@@ -127,7 +128,7 @@ wstring LogArgs(const Query& q, bool matchCase, bool regex, bool all) {
   if (!q.code.empty()) a += L" " + Arg((regex ? L"-G" : L"-S") + q.code);
   if (!q.since.empty()) a += L" " + Arg(L"--since=" + q.since);
   if (!q.until.empty()) a += L" " + Arg(L"--until=" + q.until);
-  a += all ? L" --branches --remotes --tags HEAD --" : L" HEAD --";
+  a += !all ? L" HEAD --" : unborn ? L" --branches --remotes --tags --" : L" --branches --remotes --tags HEAD --";
   if (!q.path.empty()) {
     wstring p;
     for (wchar_t c : q.path) {
@@ -144,6 +145,17 @@ struct Job {
   wstring top, hash;  // hash: commits whose id starts with it, before the others
   wstring args;       // of git log; "": only the hash is looked for
 };
+
+// `-S` for a text of several lines: git compares bytes, and a repository may hold files with CRLF as well as with LF
+wstring LinesArg(const wstring& text) {
+  wstring re;
+  for (wchar_t c : text) {
+    if (c == L'\n') re += L"\r?";
+    else if (wcschr(L"\\^$.[|()*+?{", c)) re += L'\\';
+    re += c;
+  }
+  return L"--pickaxe-regex " + Arg(L"-S" + re);
+}
 
 std::atomic<int> g_testWait{0};  // remote command `view scm searchdelay <ms>`: a search that lasts
 
@@ -166,7 +178,7 @@ void Work(const Job& j, Run& r) {
   auto run = [&](const wstring& args) {
     rest.clear();
     ProcResult p = RunCancellable(GitCmd(args), j.top, r.cancel, take, kTimeoutMs);
-    if (!rest.empty()) take("\n", 1, false);
+    if (!rest.empty() && p.ok()) take("\n", 1, false);  // (else the line may be cut off)
     return p;
   };
   if (!j.hash.empty()) {
@@ -180,7 +192,7 @@ void Work(const Job& j, Run& r) {
       if (size_t s = l.find(" commit "); s != string::npos) ids += L" " + Widen(l.substr(0, s)), n++;
       a = e + 1;
     }
-    if (n && !r.cancel) run(wstring(L"log --no-walk=unsorted") + kFormat + ids);
+    if (n && !r.cancel) run(wstring(L"log --no-walk=unsorted") + kFormat + ids + L" --");
   }
   if (j.args.empty() || r.cancel) return;
   ProcResult p = run(j.args);
@@ -339,7 +351,7 @@ void ScmView::RunSearch() {
   if (!s.code.empty()) {
     // --literal-pathspecs: the file's name is a name (--follow takes one file and no pattern)
     j.args = L"--literal-pathspecs log --follow -n " + std::to_wstring(kMaxHits + 1) + kFormat + L" " +
-             Arg(L"-S" + Widen(s.code)) + L" HEAD -- " + Arg(s.codePath);
+             (s.code.find('\n') == string::npos ? Arg(L"-S" + Widen(s.code)) : LinesArg(Widen(s.code))) + L" HEAD -- " + Arg(s.codePath);
   } else {
     Query q;
     if (!Parse(s.box.Text(), s.regex, q, s.error)) {
@@ -352,7 +364,7 @@ void ScmView::RunSearch() {
     if (q.words.size() == 1 && q.words[0].size() >= 7 && q.words[0].size() <= 64 && IsHex(q.words[0]) && q.author.empty() &&
         q.path.empty() && q.code.empty() && q.since.empty() && q.until.empty())
       j.hash = q.words[0];
-    if (q.hash.empty()) j.args = LogArgs(q, s.matchCase, s.regex, allBranches_);
+    if (q.hash.empty()) j.args = LogArgs(q, s.matchCase, s.regex, allBranches_, state_->unborn);
   }
   s.status = Search::Running;
   s.started = NowMs();
@@ -401,7 +413,7 @@ void ScmView::SearchEnded(const std::shared_ptr<Run>& run) {
   KillTimer(hwnd, kSearchTimer);
   if (run->code == kProcNoMemory) s.status = Search::Failed, s.error = kNoMemText;
   else if (run->code == 0) s.status = Search::Done;
-  else if (state_ && state_->unborn) s.status = Search::Done;  // (no HEAD to look from)
+  else if (state_ && state_->unborn && !allBranches_) s.status = Search::Done;  // (no HEAD to look from)
   else s.status = Search::Failed, s.error = Why(*run);
   Invalidate();
 }
@@ -422,7 +434,7 @@ wstring ScmView::SearchStatus() const {
   }
   if (s.truncated) return Format(L"前 %d 个，还有更多", n);
   if (n) return Format(L"%d 个提交", n);
-  if (state_ && state_->unborn) return L"还没有提交";
+  if (state_ && state_->unborn && !allBranches_) return L"还没有提交";
   return s.code.empty() ? L"没有匹配的提交" : L"没有找到，可能还未提交";
 }
 

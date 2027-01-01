@@ -42,6 +42,7 @@ Check 'author, file, code' {
 Check 'dates' {   # (days are those of this machine: the one commit of June was made at 10:00 UTC)
   Find "${from}:2024-06-01 ${to}:2024/6/1"
   Find "${to}:2024-04-15 ${who}:ann"
+  Find "${from}:2024-02-01 ${to}:9999-12-31 ${who}:bob"
   Find "${from}:2024/3/40"
   Find "${from}:yesterday"
 }
@@ -102,5 +103,32 @@ Check 'another folder ends the search' {
   Do-It "folder $(Path 'gitdetails')"
   $r = Wait 'state' '(?m)^root=.*gitdetails'; if ($r -like 'TIMEOUT*') { $r }
   Wait 'view scm searchstate' 'no search'
+}
+Check 'several lines of code, in a file with CRLF and in one with LF' {
+  New-Item -ItemType Directory (Path 'lines') | Out-Null
+  Git lines @('init', '-q') | Out-Null
+  $code2 = "if (a[0] == '*' || b.c) {`n  d = `"x\`" + 1;`n}`n"
+  foreach ($eol in 'crlf', 'lf') { Write-Bytes "lines\$eol.txt" $(if ($eol -eq 'lf') { "first`n" } else { "first`r`n" }) }
+  Git lines @('add', '-A') | Out-Null; Git lines @('commit', '-q', '-m', 'First lines') | Out-Null
+  foreach ($eol in 'crlf', 'lf') { $t = "first`n$code2"; Write-Bytes "lines\$eol.txt" $(if ($eol -eq 'lf') { $t } else { $t.Replace("`n", "`r`n") }) }
+  Git lines @('add', '-A') | Out-Null; Git lines @('commit', '-q', '-m', 'The condition') | Out-Null
+  foreach ($eol in 'crlf', 'lf') { [IO.File]::AppendAllText((Path "lines\$eol.txt"), $(if ($eol -eq 'lf') { "last`n" } else { "last`r`n" })) }
+  Git lines @('commit', '-q', '-a', '-m', 'A last line') | Out-Null
+  Do-It "folder $(Path 'lines')"
+  $r = Wait 'state' '(?ms)^root=\S*\\lines\r?$.*^git=main changes=0 '; if ($r -like 'TIMEOUT*') { $r }
+  foreach ($eol in 'crlf', 'lf') {
+    Open "lines\$eol.txt"
+    $n = (Read-Text "lines\$eol.txt").IndexOf('last')
+    Do-It "text select $(if ($eol -eq 'lf') { 6 } else { 7 }) $n" 'run git.searchSelection'
+    Found
+  }
+}
+Check 'a branch without commits' {
+  Git lines @('checkout', '-q', '--orphan', 'empty') | Out-Null
+  Do-It 'run git.refresh' 'view scm searchclose'
+  $r = Wait 'state' '(?m)^git=empty '; if ($r -like 'TIMEOUT*') { $r }
+  Find 'condition'
+  'in all branches:'; Do-It 'view scm allbranches 1'; Found
+  Do-It 'view scm allbranches 0'
 }
 Stop-Glance

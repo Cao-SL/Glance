@@ -8,6 +8,9 @@
 #include "languages.h"
 #include "svgtext.h"
 
+#include <string_view>
+#include <unordered_map>
+
 bool IsImagePath(const wstring& path) {
   static const wchar_t* exts[] = {L"png",  L"jpg", L"jpeg", L"jfif", L"jpe", L"gif",  L"bmp",  L"dib", L"ico", L"cur",
                                   L"tif",  L"tiff", L"webp", L"heic", L"heif", L"avif", L"jxr", L"wdp", L"dds"};
@@ -91,7 +94,7 @@ std::shared_ptr<ImageView::Pixels> ImageView::Decode(IWICImagingFactory* wic, IW
   ComPtr<IWICBitmapSource> src = frame;
   UINT w = 0, h = 0;
   frame->GetSize(&w, &h);
-  if (!w || !h) {
+  if (!w || !h || w > INT_MAX || h > INT_MAX) {  // (a damaged TIFF can say 2^32 - 1)
     err = L"图片尺寸无效";
     return nullptr;
   }
@@ -140,15 +143,17 @@ std::shared_ptr<ImageView::Pixels> ImageView::Decode(IWICImagingFactory* wic, IW
     }
   }
   ComPtr<IWICFormatConverter> conv;
-  if (FAILED(wic->CreateFormatConverter(&conv)) ||
-      FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-    err = L"无法转换像素格式";
+  HRESULT hr = wic->CreateFormatConverter(&conv);
+  if (SUCCEEDED(hr))
+    hr = conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom);
+  if (FAILED(hr)) {
+    err = hr == E_OUTOFMEMORY ? kNoMemText : L"无法转换像素格式";
     return nullptr;
   }
   px->w = (int)w, px->h = (int)h;
   px->data.resize((size_t)w * h * 4);
-  if (FAILED(conv->CopyPixels(nullptr, w * 4, (UINT)px->data.size(), px->data.data()))) {
-    err = L"解码失败 (文件可能已损坏)";
+  if (FAILED(hr = conv->CopyPixels(nullptr, w * 4, (UINT)px->data.size(), px->data.data()))) {
+    err = hr == E_OUTOFMEMORY ? kNoMemText : L"解码失败 (文件可能已损坏)";
     return nullptr;
   }
   return px;
@@ -241,7 +246,101 @@ void ImageView::LoadSvg() {
   svgText_ = src ? DocText(src.get()) : string();
   svgW_ = svgH_ = 0;
   if (!SvgNaturalSize(svgText_, svgW_, svgH_)) error_ = L"不是有效的 SVG 文档";
+  else if (SvgTooComplex(svgText_)) error_ = kSvgTooComplex;
   else svgText_ = SvgPrepare(svgText_);
+}
+
+bool SvgTooComplex(const string& text) {
+  constexpr double kMost = 1e5;  // elements drawn beyond those written (some seconds)
+  if (text.find("use") == string::npos) return false;
+  // Nodes: the elements with an id (0: all of it). Each counts the elements below it up to the next ones with an id,
+  // and leads to those and to what it uses.
+  struct Node {
+    double n = 0;
+    std::vector<int> to;
+    std::vector<std::string_view> uses;
+    int state = 0;  // 1: being counted, 2: counted
+  };
+  const std::string_view s = text;
+  std::vector<Node> nodes(1);
+  std::unordered_map<std::string_view, int> ids;
+  std::vector<int> open;  // of each open element, the node it belongs to
+  auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  for (size_t i = s.find('<'); i != string::npos; i = s.find('<', i)) {
+    if (s.compare(i, 4, "<!--") == 0 || s.compare(i, 9, "<![CDATA[") == 0) {
+      i = s.find(s[i + 2] == '-' ? "-->" : "]]>", i + 4);
+      if (i == string::npos) break;
+      continue;
+    }
+    if (++i >= s.size()) break;
+    if (s[i] == '!' || s[i] == '?') continue;
+    if (s[i] == '/') {
+      if (!open.empty()) open.pop_back();
+      continue;
+    }
+    size_t p = i;
+    while (p < s.size() && !space(s[p]) && s[p] != '>' && s[p] != '/') p++;
+    std::string_view name = s.substr(i, p - i), id, href;
+    if (size_t c = name.find(':'); c != string::npos) name = name.substr(c + 1);
+    bool self = false;
+    while (p < s.size() && s[p] != '>') {
+      if (space(s[p]) || s[p] == '/' || s[p] == '=') {
+        self = s[p] == '/';
+        p++;
+        continue;
+      }
+      size_t k = p;
+      while (p < s.size() && !space(s[p]) && s[p] != '=' && s[p] != '>' && s[p] != '/') p++;
+      std::string_view key = s.substr(k, p - k);
+      while (p < s.size() && space(s[p])) p++;
+      if (p >= s.size() || s[p] != '=') continue;
+      for (p++; p < s.size() && space(s[p]);) p++;
+      if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) continue;
+      size_t e = std::min(s.find(s[p], p + 1), s.size());
+      std::string_view v = s.substr(p + 1, e - p - 1);
+      if (key == "id") id = v;
+      else if (key == "href" || key == "xlink:href") href = v;
+      p = std::min(e + 1, s.size());
+      self = false;
+    }
+    int at = open.empty() ? 0 : open.back();
+    if (!id.empty() && ids.emplace(id, (int)nodes.size()).second) {
+      nodes[at].to.push_back((int)nodes.size());
+      at = (int)nodes.size();
+      nodes.emplace_back();
+    }
+    nodes[at].n++;
+    if (name == "use" && href.size() > 1 && href[0] == '#') nodes[at].uses.push_back(href.substr(1));
+    if (!self) open.push_back(at);
+    i = p;
+  }
+  double written = 0;  // (a large drawing that uses nothing is not refused)
+  for (auto& n : nodes) written += n.n;
+  for (auto& n : nodes)
+    for (auto& u : n.uses)
+      if (auto it = ids.find(u); it != ids.end()) n.to.push_back(it->second);
+  // what each comes to, those below it first (a stack of its own: the nesting can be deep); a circle is not followed
+  std::vector<std::pair<int, size_t>> todo{{0, 0}};
+  nodes[0].state = 1;
+  while (!todo.empty()) {
+    auto& [k, next] = todo.back();
+    Node& n = nodes[k];
+    if (next < n.to.size()) {
+      Node& c = nodes[n.to[next]];
+      if (c.state == 0) {
+        c.state = 1;
+        todo.push_back({n.to[next], 0});  // (and its sum is taken when this one is looked at again)
+        continue;
+      }
+      if (c.state == 2) n.n += c.n;
+      if (n.n > kMost + 4 * written) return true;
+      next++;
+      continue;
+    }
+    n.state = 2;
+    todo.pop_back();
+  }
+  return false;
 }
 
 bool SvgNaturalSize(const string& text, float& outW, float& outH, bool* ratioOnly) {
@@ -275,7 +374,10 @@ bool SvgNaturalSize(const string& text, float& outW, float& outH, bool* ratioOnl
     w = vw, h = vh;
     if (ratioOnly) *ratioOnly = true;
   } else w = 300, h = 150;
-  outW = w, outH = h;
+  // A viewBox can have any size and shape: kept to what fits an int and can be divided by, its aspect ratio as it is
+  w = std::min(w, 1e30f), h = std::min(h, 1e30f);
+  if (float m = std::max(w, h); m > 1e6f) w = w / m * 1e6f, h = h / m * 1e6f;
+  outW = std::max(w, 1e-6f), outH = std::max(h, 1e-6f);
   return true;
 }
 

@@ -11,6 +11,10 @@ bool IsSvgDoc(const Doc* d);  // a text document with an .svg extension
 // viewBox it is 300 x 150. ratioOnly: neither length is given, only a viewBox: w x h is that viewBox, and a browser
 // would fill the width it has with that aspect ratio. False when the text has no <svg element.
 bool SvgNaturalSize(const string& text, float& w, float& h, bool* ratioOnly = nullptr);
+// Whether its <use> elements multiply to more than can be drawn: a few KB that use what uses others ten times over, some
+// levels deep, keep Direct2D busy without end and take all memory. To be asked before CreateSvgDocument. Any thread.
+bool SvgTooComplex(const string& text);
+inline const wchar_t* const kSvgTooComplex = L"此 SVG 重复引用的元素过多，无法显示";
 struct ID2D1SvgDocument;
 struct IWICBitmapDecoder;
 struct IWICImagingFactory;

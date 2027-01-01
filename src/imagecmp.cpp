@@ -43,10 +43,9 @@ struct Meta {
   bool svg = false;   // sizes in CSS px
   double scale = 1;   // bitmap pixels per unit of the natural size, the same for both sides
   int64_t differ = 0, total = 0;  // pixels (of the bitmaps)
+  bool equal = false;  // the same bytes (compared, not by their hashes: a file can be made to have another one's)
   bool Both() const { return side[0].Shown() && side[1].Shown(); }
-  bool SameFile() const {
-    return Both() && side[0].size == side[1].size && side[0].hash == side[1].hash;
-  }
+  bool SameFile() const { return Both() && equal; }
   int CanvasW() const { return std::max(side[0].Shown() ? side[0].w : 0, side[1].Shown() ? side[1].w : 0); }
   int CanvasH() const { return std::max(side[0].Shown() ? side[0].h : 0, side[1].Shown() ? side[1].h : 0); }
 };
@@ -169,6 +168,7 @@ std::shared_ptr<ImageView::Pixels> DrawSvg(const string& text, float w, float h,
   if (SUCCEEDED(hr))
     hr = d2d->CreateWicBitmapRenderTarget(bmp.Get(), D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, pf, 96, 96), &rt);
   if (SUCCEEDED(hr)) hr = rt.As(&dc);
+  if (hr == E_OUTOFMEMORY) return err = kNoMemText, nullptr;
   if (FAILED(hr)) return err = L"此系统不支持 SVG 渲染 (需要 Windows 10 1703 或更高版本)", nullptr;
   ComPtr<IStream> stream;
   stream.Attach(SHCreateMemStream((const BYTE*)text.data(), (UINT)text.size()));
@@ -269,6 +269,7 @@ std::shared_ptr<Shot> Read(const Spec& spec, const Meta* had) {
     }
   }
   if (same) return nullptr;
+  m.equal = in[0].state == Side::Data && in[1].state == Side::Data && in[0].bytes == in[1].bytes;
   int rasters = 0, svgs = 0;
   float sw[2] = {}, sh[2] = {};
   for (int i = 0; i < 2; i++) {
@@ -284,6 +285,10 @@ std::shared_ptr<Shot> Read(const Spec& spec, const Meta* had) {
       string text;
       if (!DecodeText(in[i].bytes, text) || !SvgNaturalSize(text, sw[i], sh[i])) {
         fail(L"不是有效的 SVG 文档");
+        continue;
+      }
+      if (SvgTooComplex(text)) {
+        fail(kSvgTooComplex);
         continue;
       }
       svg[i] = SvgPrepare(text);
@@ -471,6 +476,7 @@ void Load(const DocPtr& d) {
       shown = true;
       ((CmpView*)v)->Got(r->shot);
     });
+    if (r->failed && shown && s->shot.lock()) TellNoMemory(L"无法重新读取图片");  // (the view goes on showing the last ones)
     // asked for meanwhile, or shown again after its pixels had been let go
     if (std::exchange(s->again, false) || (bare && shown))
       if (shown) Load(d);
@@ -685,6 +691,7 @@ void CmpView::PaintNote(Canvas& c, int i, const Rect& f) {
 
 void CmpView::PaintSide(Canvas& c, int i, const Rect& f, float opacity) {
   if (!M().side[i].Shown()) return PaintNote(c, i, f);
+  if (Canvas::rec) return;  // (asked for its texts only)
   Rect r = ImageRect(i, f);
   Checker(c, r);
   ID2D1Bitmap* b = Bitmap(i);
@@ -711,7 +718,9 @@ void CmpView::Paint(Canvas& c) {
   State* s = S();
   if (!s) return;
   if (checkerDark_ != t.dark) checker_.Reset(), checkerDark_ = t.dark;
-  if (c.rt != rtKey_) {
+  // (not for a screen reader's question, which is painted elsewhere: the pictures would be handed to Direct2D for it,
+  // and for the window again)
+  if (c.rt != rtKey_ && !Canvas::rec) {
     DropBitmaps();
     rtKey_ = c.rt, rtRef_ = c.rt;
   }
@@ -756,7 +765,7 @@ void CmpView::Paint(Canvas& c) {
     PaintSide(c, 1, body, 0.3f);
     Rect r = ImageRect(-1, body);
     D2D1_COLOR_F mark = t.dark ? Hex(0xFF5C8A) : Hex(0xE0115F);
-    if (!shot_->mask.empty()) {
+    if (!shot_->mask.empty() && !Canvas::rec) {
       if (!mask_) {
         auto bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
         c.rt->CreateBitmap(D2D1::SizeU(shot_->maskW, shot_->maskH), shot_->mask.data(), shot_->maskW, bp, &mask_);
@@ -1004,6 +1013,7 @@ Reader FileReader(const wstring& path) {
 Reader GitReader(const wstring& top, const wstring& object) {
   return [top, object]() -> Side {
     netio::TestDelay(top);
+    if (object.find(L'\n') != wstring::npos) return Fail(L"路径中有换行，无法读取");  // (a name from a commit: its first line is another's)
     // its name on stdin (no quoting, never an option); then the blob by its id: the bytes as stored, whatever
     // textconv or line ending conversion the repository sets up for `git show`
     string in = Narrow(object) + "\n";
@@ -1011,7 +1021,11 @@ Reader GitReader(const wstring& top, const wstring& object) {
     if (r.code == kProcNoMemory) return Fail(kNoMemText);
     if (!r.ok()) return Fail(L"git 执行失败: " + Trim(Widen(r.err)));
     string line = r.out.substr(0, r.out.find('\n'));
-    if (line.size() > 8 && line.compare(line.size() - 8, 8, " missing") == 0) return {};
+    if (line.size() > 8 && line.compare(line.size() - 8, 8, " missing") == 0) {
+      // not in this version, or there without its content (a partial clone, a damaged repository): not the same thing
+      if (Git(top, L"rev-parse --verify --quiet " + QuoteArg(object)).ok()) return Fail(L"此版本的内容不在本地仓库中");
+      return {};
+    }
     size_t a = line.find(' '), b = a == string::npos ? a : line.find(' ', a + 1);
     if (b == string::npos || line.compare(a, b - a, " blob") != 0) return Fail(L"此版本中的这个路径不是文件");
     uint64_t size = _strtoui64(line.c_str() + b + 1, nullptr, 10);

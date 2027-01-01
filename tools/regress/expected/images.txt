@@ -131,6 +131,14 @@
   right: mark.svg (工作区) | 20 x 10 SVG 112 bytes
   50.0% 的画面不同 [regions 1]
   0.2 *(preview)mark.svg (工作区) imagecmp
+  a size of its own beyond every number of pixels:
+  mode=side fit
+  left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
+  right: mark.svg (工作区) | 1000000 x 500000 SVG 117 bytes
+  a few bytes that draw a hundred million squares:
+  mode=side fit
+  left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
+  right: mark.svg (工作区) | failed: 此 SVG 重复引用的元素过多，无法显示
 ## in the change review, and on to the next file
   mode=side fit
   left: big.png (基线 <time>) | 40 x 30 PNG 4898 bytes
@@ -161,3 +169,8 @@
   4 个像素不同 (6.67%) [regions 1]
   0.0 *(preview)logo.png (审阅) imagecmp
   big.png is not listed
+## a version whose content is not in the repository is not called missing
+  mode=side fit
+  left: added.png (3ab5281 之前) | absent
+  right: added.png (3ab5281) | failed: 此版本的内容不在本地仓库中
+  新增 [regions 0]

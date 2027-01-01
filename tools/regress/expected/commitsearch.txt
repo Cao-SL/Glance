@@ -76,6 +76,11 @@
   b9f9584 Ann Lee Merge branch 'feature/login'
   e8e43aa Ann Lee Port 8080
   9feccfd Ann Lee Project skeleton
+  done | 4 个提交 | 从:2024-02-01 到:9999-12-31 作者:bob
+  1f798dc Bob Stone Merge branch 'hotfix'
+  02a21b9 Bob Stone Rename the guide
+  75d1efb Bob Stone Hotfix: no crash without settings
+  87c89ba Bob Stone Read the settings
   failed | 日期要写成 2026-01-31 的样子: 2024/3/40 | 从:2024/3/40
   failed | 日期要写成 2026-01-31 的样子: yesterday | 从:yesterday
 ## hash
@@ -154,3 +159,13 @@
   stopped | 已停止，找到 0 个 | guide
 ## another folder ends the search
   no search
+## several lines of code, in a file with CRLF and in one with LF
+  done | 1 个提交 | 代码:if (a[0] == '*' || b.c) {   d = "x\" + 1; } 文件:crlf.txt
+  337877f Tess Tester The condition
+  done | 1 个提交 | 代码:if (a[0] == '*' || b.c) {   d = "x\" + 1; } 文件:lf.txt
+  337877f Tess Tester The condition
+## a branch without commits
+  done | 还没有提交 | condition
+  in all branches:
+  done | 1 个提交 | condition
+  337877f Tess Tester The condition
