@@ -92,6 +92,9 @@ function Ask([string]$cmd, [int]$button, [string]$text = '') {
   if ($r[1]) { 'asks: ' + (($r[1] -split "`n" | Where-Object { $_ -notmatch '^\[Glance\]$' }) -join ' / ').Replace("`r", '') } else { 'asks: nothing' }
   if ($r[0] -like 'error*') { $r[0] }
 }
+# Until the index has everything. In short pieces: the command holds up the window, and the list of files the index is
+# made from reaches it through the window's queue. Asked before that arrived, one long wait would wait for itself.
+function Wait-Index { $r = Wait 'lang index wait 300' '^idle' 60; if ($r -ne 'idle') { "index: $r" } }
 function State([string]$match) { @((G 'state') -split "`n" | Where-Object { $_ -cmatch $match }) }
 function Tab { @(State '^tab=\d+\.\d+ \*') -replace '^tab=', '' }   # the active tab (of each group)
 # The named values of an answer made of name=value words (pixel sizes and timings are left out this way)
@@ -134,7 +137,7 @@ function Open-Sample([string]$name) {
   $r = Wait 'state' "(?m)^root=.*\\$name\r?$"; if ($r -like 'TIMEOUT*') { $r }
   $n = @(Get-ChildItem -Recurse -File (Path $name)).Count
   $r = Wait 'state' "(?m)^indexedFiles=$n\r?$"; if ($r -like 'TIMEOUT*') { $r }
-  $r = G 'lang index wait 60000'; if ($r -ne 'idle') { "index: $r" }
+  Wait-Index
 }
 function Is-Own([string]$file) { @(Get-ChildItem -Recurse -File -LiteralPath (Path $script:Source) | Where-Object Name -EQ $file).Count -gt 0 }
 function Lib-Text([string]$s) {   # full paths of library files: the name only, no position

@@ -61,7 +61,7 @@ Check 'inside a comparison' {
   [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('one!.label.toUpperCase()', '"up " + one!.label'))
   $script:Source = 'tsdiff'
   Do-It 'run editor.closeAll' "folder $(Path tsdiff)"
-  $r = Wait 'view scm state' 'change g2 .*main\.ts'; $r2 = G 'lang index wait 60000'
+  $r = Wait 'view scm state' 'change g2 .*main\.ts'; $r2 = Wait 'lang index wait 300' '^idle' 60
   $row = [regex]::Match($r, '(?m)^(\d+) change g2 .*main\.ts').Groups[1].Value
   Do-It "view scm open $row"
   $r = Wait 'view editor diff.info' 'rows=[1-9].* loading=0'; if ($r -like 'TIMEOUT*') { $r }

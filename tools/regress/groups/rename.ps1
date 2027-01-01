@@ -18,7 +18,7 @@ function Fresh([string]$sample) {
   $r = Wait 'state' "(?m)^root=.*\\$Ws\r?$"; if ($r -like 'TIMEOUT*') { $r }
   $n = @(Get-ChildItem -Recurse -File (Path $Ws)).Count
   $r = Wait 'state' "(?m)^indexedFiles=$n\r?$"; if ($r -like 'TIMEOUT*') { $r }
-  $r = G 'lang index wait 60000'; if ($r -ne 'idle') { "index: $r" }
+  Wait-Index
 }
 function Last-Rename { (Wait 'view search rename last' '^(looking|asking|writing)' -not) -replace '^stale.*', 'STALE' }
 function Changed-Lines {

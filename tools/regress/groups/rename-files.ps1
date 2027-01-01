@@ -12,7 +12,7 @@ function Workspace([string]$ws, [string]$sample = '') {
   $n = @(Get-ChildItem -Recurse -File (Path $ws) | Where-Object { $_.FullName -notmatch '\\\.git\\' }).Count
   $r = Wait 'state' "(?m)^indexedFiles=$n\r?$"; if ($r -like 'TIMEOUT*') { $r }
   Start-Sleep -Milliseconds 200   # (the wait holds the thread that hands the list to the index)
-  $r = G 'lang index wait 60000'; if ($r -ne 'idle') { "index: $r" }
+  Wait-Index
 }
 function Ended([string]$until = '^(looking|asking|writing)') { (Wait 'view search rename last' $until -not) -replace '^stale.*', 'STALE' }
 function View-State([string]$match = '^(ready|applied|status|warn|move|file)') {
@@ -104,7 +104,7 @@ Check 'the same files through a folder link' {
   Do-It 'run editor.closeAll' "folder $(Path 'link')"
   $r = Wait 'state' '(?m)^indexedFiles=9\r?$'; if ($r -like 'TIMEOUT*') { State '^indexedFiles' }
   Start-Sleep -Milliseconds 200   # (the wait holds the thread that hands the list to the index)
-  $r = G 'lang index wait 60000'
+  $r = Wait 'lang index wait 300' '^idle' 60
   Ask-Name 'link\src\A.cs' '1:7' 'Purchase'; View-State; Apply; Save-All; Count 'link\src' Order, Purchase
   Ask-Name 'link\src\m.ts' '1:18' 'fetchAll'; View-State; Apply; Save-All; Count 'link\src' load, fetchAll; Show (Read-Text 'link\top.ts')
 }

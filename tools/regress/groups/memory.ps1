@@ -13,7 +13,7 @@ $line = 0..($text.Count - 1) | Where-Object { $text[$_] -match '^\s*(public|inte
 $name = [regex]::Match($text[$line], 'class (\w+)').Groups[1].Value
 Start-Glance ws "[layout]`nside=1`n[files]`nautoSave=off"
 $r = Wait 'state' '(?m)^indexedFiles=[1-9]'
-$r = G 'lang index wait 60000'
+$r = Wait 'lang index wait 300' '^idle' 60
 $r = Wait 'state' '(?m)^git=main changes=1'
 function Status { @(State '^status=') }
 function Said([string]$re) { $r = Wait 'state' "(?m)^status=.*$re"; if ($r -like 'TIMEOUT*') { $r } else { Status } }
