@@ -162,3 +162,12 @@
   beta.txt (main ↔ 工作区) hunks=1 cur=0
   status=已是最后一处更改，再按 F7 转到下一个文件: delta.js (2/2)
   (preview)delta.js (main ↔ 工作区) hunks=1 cur=0
+## unsaved text comes back, the note is on its line
+  before: 批注: While it is locked
+
+  批注: And after
+  agrees to the shutdown: True
+  line 22: 批注: While it is locked
+
+  批注: And after
+  line 1:

@@ -2820,6 +2820,7 @@ bool Workbench::BackupApplyPending() {
       g->sci(SCI_REPLACETARGET, p.text.size(), (sptr_t)p.text.data());
       g->sci(SCI_ENDUNDOACTION);
       bookmarks::TextReplaced(d.get());
+      notes::TextReplaced(d.get());
       g->sci(SCI_GOTOPOS, 0);
     }
     p.doc = d;

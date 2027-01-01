@@ -161,4 +161,15 @@ Check 'F7 passes over a file that cannot be opened' {
   Do-It 'run diff.nextChange'; Said
   Do-It 'run diff.nextChange'; Shows 'delta.js'; Now
 }
+Check 'unsaved text comes back, the note is on its line' {
+  Open 'ws\beta.txt' '1:1'
+  Do-It 'key enter' 'key enter'
+  'before: ' + (G 'note tip 22')
+  Kill-Glance -shutdown
+  Start-Glance ws -keep
+  $r = Wait 'state' '(?m)^tab=.*beta\.txt.* dirty'; if ($r -like 'TIMEOUT*') { $r }
+  Open 'ws\beta.txt'
+  'line 22: ' + (G 'note tip 22'); 'line 1: ' + (G 'note tip 1')
+  Do-It 'run file.revert'
+}
 Stop-Glance
