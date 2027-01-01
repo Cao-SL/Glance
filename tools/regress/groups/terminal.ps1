@@ -384,7 +384,8 @@ process.stdin.on('data', (d) => {
   Do-It "term node $(Path 'paste.js')"
   $r = Wait 'view terminal text' '(?m)^ready'; if ($r -like 'TIMEOUT*') { return $r }
   Do-It 'text select 0 14' 'run terminal.sendSelection'
-  (Wait 'view terminal text' '(?m)^".*two') -split "`n" -match '^("|TIMEOUT)'
+  # (the marks around it are there when the terminal has heard by then that the program wants them)
+  (Wait 'view terminal text' '(?m)^".*two') -split "`n" -match '^("|TIMEOUT)' -replace '^"\\u001b\[200~', '"' -replace '\\u001b\[201~"', '"'
   Do-It 'run editor.closeAll'
 } $needsNode
 Check 'the end' { Do-It 'run terminal.kill'; Stop-Glance }
