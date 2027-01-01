@@ -195,9 +195,14 @@ Check 'in the change review, and on to the next file' {
   $r = Wait 'review state' '(?m)^M big\.png' -not; if ($r -like 'TIMEOUT*') { $r } else { 'big.png is not listed' }
 }
 Check 'a version whose content is not in the repository is not called missing' {   # (as in a partial clone)
+  # Its files were listed above, and are not any more when the history was read while the other branch was checked out.
+  # Listed before the picture is gone: git looks for renames in the contents.
+  $commit = Row 'commit g3 \w+ A dot'
+  if ((G 'view scm state') -notmatch '(?m)^\d+ commitFile ') { Do-It "view scm open $commit" }
+  $row = Row 'commitFile .*added\.png'
   $id = Git img @('rev-parse', 'HEAD:added.png')
   Remove-Item -Force (Path "img\.git\objects\$($id.Substring(0, 2))\$($id.Substring(2))")
-  Do-It 'run editor.closeAll' "view scm open $(Row 'commitFile .*added\.png')"
+  Do-It 'run editor.closeAll' "view scm open $row"
   Info 'added'
 }
 Stop-Glance
