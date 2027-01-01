@@ -24,6 +24,7 @@ struct CanvasRec {
   void Text(std::wstring_view s, float x, float y, float w, float h);
   void Icon(wchar_t glyph, float cx, float cy);
   void Fill(float x, float y, float w, float h, const D2D1_COLOR_F& c);
+  void Clip(float x, float y, float w, float h);
 };
 
 namespace uia {

@@ -124,27 +124,30 @@ int ScmView::ViewedCount() const {
 void ScmView::SetViewed(const wstring& key, bool on, std::function<void()> done) {
   int i = CompareFileOf(key);
   if (i < 0) return;
-  LoadViewed();
+  auto stored = [this] {
+    SaveViewed();
+    if (cmpBusy_) cmpAgain_ = true;  // (the result being made knows the marks as they were)
+    Invalidate();
+    for (int g = 0; g < g_wb->GroupCount(); g++) g_wb->Group(g)->DiffRepaint();
+  };
   CmpFile& f = cmp_.files[i];
   if (!on) {
+    LoadViewed();
     viewed_.erase(Lower(f.path));
     f.viewed = 0;
-    SaveViewed();
-    Invalidate();
-    g_wb->ActiveGroup()->DiffRepaint();
+    stored();
     if (done) done();
     return;
   }
-  auto mark = [this, key, done](uint64_t id) {
+  auto mark = [this, key, done, stored](uint64_t id) {
     int i = CompareFileOf(key);
     if (i < 0) return;
+    LoadViewed();  // (another window may have marked something meanwhile)
     CmpFile& f = cmp_.files[i];
     if (!f.newId) f.newId = id;
     f.viewed = 1;
     viewed_[Lower(f.path)] = {f.oldId, id};
-    SaveViewed();
-    Invalidate();
-    g_wb->ActiveGroup()->DiffRepaint();
+    stored();
     if (done) done();
   };
   if (f.fixedId) return mark(f.newId);

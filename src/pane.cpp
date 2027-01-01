@@ -26,11 +26,9 @@ static void RegisterPaneClass() {
 }
 
 Pane::~Pane() {
+  if (hwnd) SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);  // (first: nothing may ask this view any more)
   uia::Gone(this);
-  if (hwnd) {
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-    DestroyWindow(hwnd);
-  }
+  if (hwnd) DestroyWindow(hwnd);
 }
 
 float g_testDpi = 0;
@@ -111,9 +109,13 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       if (FAILED(dc->BindDC((HDC)wp, &rc))) return 0;
       dc->BeginDraw();
       dc->SetTransform(D2D1::Matrix3x2F::Identity());
-      {
+      try {
         Canvas c(dc.Get());
         Paint(c);
+      } catch (const std::bad_alloc&) {  // (as in Render: nothing may be kept for this target)
+        dc->EndDraw();
+        TargetGone(dc.Get());
+        throw;
       }
       dc->EndDraw();
       TargetGone(dc.Get());

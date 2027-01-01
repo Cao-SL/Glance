@@ -24,6 +24,7 @@
 
 #include "files.h"
 #include "chrome.h"
+#include "diffseq.h"
 #include "diffview.h"
 #include "commands.h"
 #include "findbar.h"
@@ -654,6 +655,7 @@ void EditorGroup::Attach(Doc* d) {
   if (showCmp) imgCmp->SetDoc(g_wb->Share(d));  // (with its size known)
   if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
+  diffseq::Shown(d);
   preview::Poke();
 }
 

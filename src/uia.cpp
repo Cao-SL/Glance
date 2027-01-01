@@ -23,6 +23,15 @@ void CanvasRec::Fill(float x, float y, float w, float h, const D2D1_COLOR_F& c) 
   auto is = [&](const D2D1_COLOR_F& o) { return c.r == o.r && c.g == o.g && c.b == o.b && c.a > 0.3f; };
   if (h > 8 && (is(g_theme.selected) || is(g_theme.selectedInactive))) selected.push_back({x, y, x + w, y + h});
 }
+// (within the one it is in, as Direct2D has it)
+void CanvasRec::Clip(float x, float y, float w, float h) {
+  D2D1_RECT_F r{x, y, x + w, y + h};
+  if (!clips.empty()) {
+    const auto& c = clips.back();
+    r = {std::max(r.left, c.left), std::max(r.top, c.top), std::min(r.right, c.right), std::min(r.bottom, c.bottom)};
+  }
+  clips.push_back(r);
+}
 
 namespace uia {
 namespace {
@@ -121,7 +130,10 @@ class Root final : public IRawElementProviderSimple, public IRawElementProviderF
   wstring lastSel;
   explicit Root(Pane* pane) : p(pane) {}
   const std::vector<Element>& Els() {
-    if (p && GetTickCount64() - at > 150) els = Snapshot(p), at = GetTickCount64();  // (a client asks many things in a row)
+    if (p && GetTickCount64() - at > 150) {  // (a client asks many things in a row)
+      if (!job::Try([&] { els = Snapshot(p); })) els.clear();  // (COM is the caller: nothing may be thrown at it)
+      at = GetTickCount64();
+    }
     return els;
   }
   int Selected() {
@@ -131,6 +143,11 @@ class Root final : public IRawElementProviderSimple, public IRawElementProviderF
     return -1;
   }
   ComPtr<IRawElementProviderFragment> Make(int i);
+  // Whether the user could click there: not behind a dialog (its owner is disabled, which messages do not respect)
+  HRESULT Reachable() const {
+    if (!p || !p->Visible()) return UIA_E_ELEMENTNOTAVAILABLE;
+    return IsWindowEnabled(p->hwnd) && IsWindowEnabled(GetAncestor(p->hwnd, GA_ROOT)) ? S_OK : UIA_E_ELEMENTNOTENABLED;
+  }
 
   ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
   ULONG STDMETHODCALLTYPE Release() override {
@@ -181,7 +198,7 @@ class Root final : public IRawElementProviderSimple, public IRawElementProviderF
   HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* r) override { return *r = {}, S_OK; }
   HRESULT STDMETHODCALLTYPE GetEmbeddedFragmentRoots(SAFEARRAY** o) override { return *o = nullptr, S_OK; }
   HRESULT STDMETHODCALLTYPE SetFocus() override {
-    if (!p) return UIA_E_ELEMENTNOTAVAILABLE;
+    if (HRESULT hr = Reachable(); FAILED(hr)) return hr;
     p->Focus();
     return S_OK;
   }
@@ -210,7 +227,7 @@ class Root final : public IRawElementProviderSimple, public IRawElementProviderF
   }
 
  private:
-  ULONG refs_ = 0;
+  std::atomic<ULONG> refs_ = 0;
 };
 
 class Item final : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider, public ISelectionItemProvider {
@@ -292,7 +309,7 @@ class Item final : public IRawElementProviderSimple, public IRawElementProviderF
  private:
   // A click where it is now: only when it is still what the client was told about
   HRESULT Click() {
-    if (!root_->p) return UIA_E_ELEMENTNOTAVAILABLE;
+    if (HRESULT hr = root_->Reachable(); FAILED(hr)) return hr;
     root_->at = 0;
     auto& els = root_->Els();
     int k = i_ < (int)els.size() && els[i_].name == e_.name ? i_ : -1, same = 0;
@@ -310,14 +327,20 @@ class Item final : public IRawElementProviderSimple, public IRawElementProviderF
   ComPtr<Root> root_;
   int i_;
   Element e_;
-  ULONG refs_ = 0;
+  std::atomic<ULONG> refs_ = 0;
 };
 
-ComPtr<IRawElementProviderFragment> Root::Make(int i) { return i < (int)els.size() ? new Item(this, i, els[i]) : nullptr; }
+ComPtr<IRawElementProviderFragment> Root::Make(int i) {
+  ComPtr<IRawElementProviderFragment> r;
+  if (i < (int)els.size()) job::Try([&] { r = new Item(this, i, els[i]); });
+  return r;
+}
 }  // namespace
 
 std::vector<Element> Snapshot(Pane* p) {
+  if (!p->Visible()) return {};  // (painting could load again what a hidden view let go of)
   CanvasRec rec;
+  rec.Clip(0, 0, p->W(), p->H());
   HDC dc = CreateCompatibleDC(nullptr);
   HBITMAP bmp = CreateBitmap(1, 1, 1, 32, nullptr);
   if (dc && bmp) {
@@ -377,7 +400,7 @@ std::vector<Element> Snapshot(Pane* p) {
 
 bool GetObject(Pane* p, WPARAM wp, LPARAM lp, LRESULT& result) {
   if ((long)lp != UiaRootObjectId || !Load()) return false;
-  auto& r = g_roots[p];
+  ComPtr<Root>& r = g_roots[p];
   if (!r) r = new Root(p);
   result = g_core.ret(p->hwnd, wp, lp, r.Get());
   return true;
@@ -418,6 +441,7 @@ void Gone(Pane* p) {
   ComPtr<Root> r = it->second;
   g_roots.erase(it);
   r->p = nullptr;
+  if (p->hwnd) g_core.ret(p->hwnd, 0, 0, nullptr);  // (UI Automation forgets the window)
   if (g_core.disconnect) g_core.disconnect(r.Get());
 }
 

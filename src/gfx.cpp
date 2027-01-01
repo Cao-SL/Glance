@@ -250,7 +250,7 @@ void Canvas::Icon(wchar_t glyph, float cx, float cy, D2D1_COLOR_F c, gfx::Role r
   rt->DrawText(&glyph, 1, gfx::Fmt(role), D2D1::RectF(cx - s, cy - s / 2, cx + s, cy + s / 2), B(c));
 }
 void Canvas::PushClip(float x, float y, float w, float h) {
-  if (rec) rec->clips.push_back({x, y, x + w, y + h});
+  if (rec) rec->Clip(x, y, w, h);
   rt->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
 }
 void Canvas::PopClip() {

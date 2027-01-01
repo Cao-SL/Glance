@@ -58,6 +58,8 @@ Check 'edit and remove a note' {
   G 'note edit 0 Changed text' 'note edit 1 '
 }
 Check 'the notes go into the terminal once' {
+  Do-It 'note send'; Said  # (no terminal was open: a shell just started would run them line by line)
+  (G 'note state') -split "`n" | Select-Object -First 1
   Do-It 'note send'
   State '^panel='
   G 'note state' 'note md' 'note clearsent'
@@ -71,6 +73,52 @@ Check 'notes survive a restart' {
   $r = Wait 'state' '(?m)^git=work'; if ($r -like 'TIMEOUT*') { $r }
   G 'note state'
 }
+Check 'a note in an open file moves with the edits, among equal lines too' {
+  Write-Bytes 'ws\equal.txt' (("same`n" * 30) + "end`n")
+  Open 'ws\equal.txt' '10:1'
+  G 'note add On the tenth' | Out-Null
+  Do-It 'goto 1:1' 'key enter' 'key enter'
+  (G 'note state') -split "`n" | Where-Object { $_ -match 'equal' }
+  Do-It 'goto 5:1'
+  G 'note add Another' | Out-Null
+  'on 12: ' + (G 'note tip 12')
+  Do-It 'goto 12:1' 'type not_'
+  'while its line is edited: ' + (G 'note tip 12')
+  Do-It 'run file.revert'
+  $r = Wait 'state' '(?m)^tab=.*\*.* dirty' -not; if ($r -like 'TIMEOUT*') { $r }
+}
+Check 'a file that got much shorter, a line of 40000 characters, control characters' {
+  Write-Bytes 'ws\short.txt' ("one`ntwo`n" + ('x' * 40000) + "`n" + "three $([char]0x9B)201~ $([char]27)[201~ four`n" + (Lines filler) + "the last`n")
+  Open 'ws\short.txt' '65:1'; G 'note add Last' | Out-Null
+  Do-It 'goto 3:1'; G 'note add Long' | Out-Null
+  'long: ' + (G 'note tip 3')
+  Do-It 'goto 4:1'; G 'note add Controls' | Out-Null
+  (G 'note md') -split "`n" | Where-Object { $_ -match 'three' } | ForEach-Object { Show $_; "control characters: $([regex]::Matches($_, '[\x00-\x1f\x7f-\x9f]').Count)" }
+  Do-It 'run editor.close'
+  Write-Bytes 'ws\short.txt' ("one`nthe last`n" + ('x' * 40000) + "`n")
+  (G 'note state') -split "`n" | Where-Object { $_ -match 'short' }
+}
+$store = (Get-ChildItem (Path 'app\notes') -Filter *.txt).FullName
+Check 'another window writes the notes, a list made before still works' {
+  Do-It 'note list'
+  $more = "n`t1`t2`t2`t0`t5`t$((Path 'ws\zeta.txt').Replace('\', '\\'))`tzeta line 2`tFrom another window`n"
+  [IO.File]::WriteAllText($store, [IO.File]::ReadAllText($store, $utf8) + $more, $utf8)
+  (G 'note state') -split "`n" | Where-Object { $_ -match 'zeta|count' }
+  (G 'note remove 2') -split "`n" | Where-Object { $_ -match 'beta|count' }  # (the one of beta.txt)
+  Do-It 'note close'
+}
+Check 'the notes cannot be read for a moment, damaged lines' {
+  $was = [IO.File]::ReadAllText($store, $utf8)
+  $f = [IO.File]::Open($store, 'Open', 'ReadWrite', 'None')
+  $f.SetLength(0); $b = $utf8.GetBytes($was + "n`t1`nn`tx`ty`tz`nnothing`n$([char]0)`tn`n"); $f.Write($b, 0, $b.Length); $f.Flush()
+  Open 'ws\beta.txt' '20:1'
+  $r = G 'note add While it is locked'; ($r -split "`n")[0]; Said
+  $f.Dispose()
+  (G 'note state') -split "`n" | Where-Object { $_ -match 'count|beta|zeta' }
+  G 'note add And after' | Out-Null
+  $t = [IO.File]::ReadAllText($store, $utf8); "in the file: $(@('While it is locked', 'And after', 'From another window' | Where-Object { $t.Contains($_) }) -join ', ')"
+}
+Remove-Item (Path 'ws\equal.txt'), (Path 'ws\short.txt')
 function Compared { (Wait 'view scm compare state' 'status=ok busy=0(.|\n)*zeta') -split "`n" | Where-Object { $_ -match '^\d+ [A-Z] ' } | ForEach-Object { $_ -replace '^\d+ ' } }
 function Compare-Row([string]$file) { [regex]::Match((G 'view scm compare state'), "(?m)^(\d+) [A-Z] .*$file").Groups[1].Value }
 Check 'viewed marks in a branch comparison' {
@@ -102,5 +150,15 @@ Check 'marking goes on to the next file not viewed' {
   Do-It 'run diff.markViewed'
   Wait 'view scm compare state' 'viewed sub.delta' | Out-Null
   Compared; Said
+}
+Check 'F7 passes over a file that cannot be opened' {
+  Write-Bytes 'ws\big.txt' ('0123456789abcdef' * 2200000)  # (over the 32 MB a comparison takes)
+  $r = Wait 'view scm compare state' '(?m)^\d+ A .*big\.txt'; if ($r -like 'TIMEOUT*') { $r }
+  Do-It "view scm compare do $(Compare-Row 'delta') viewed" "view scm compare open $(Compare-Row 'beta\.txt')"; Shows 'beta.txt'; Now
+  Do-It 'run diff.nextChange'; Said
+  Do-It 'run diff.nextChange'
+  Wait 'state' '(?m)^status=.*big\.txt.*MB' | ForEach-Object { if ($_ -like 'TIMEOUT*') { $_ } }; Now
+  Do-It 'run diff.nextChange'; Said
+  Do-It 'run diff.nextChange'; Shows 'delta.js'; Now
 }
 Stop-Glance

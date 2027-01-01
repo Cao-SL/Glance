@@ -118,9 +118,9 @@ struct Doc {
   // bmKey: the file they were stored under (follows a rename); bmAny: the text may carry some
   bool bmApplied = false, bmAny = false;
   wstring bmKey;
-  // review notes (notes.h): the state of the notes the text's markers were put for; whether there are any
+  // review notes (notes.h): the state of the notes the text's markers were put for; the markers (note, handle)
   uint64_t notesStamp = 0;
-  bool notesAny = false;
+  std::vector<std::pair<int, int>> notesAt;
   // change markers: the file's text in the git index (UTF-8); gitBaseState 0 unknown, 1 loading, 2 ready, 3 none
   string gitBase;
   int gitBaseState = 0;

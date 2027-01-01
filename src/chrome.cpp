@@ -170,7 +170,7 @@ void StatusBar::Paint(Canvas& c) {
       c.Icon(it.icon, tx + 7, H() / 2, col, gfx::Role::IconSmall);
       tx += 16 + 3;
     }
-    if (!it.text.empty()) c.Text(it.text, tx, 0, it.w, H(), col, f);
+    if (!it.text.empty()) c.Text(it.text, tx, 0, it.x + it.w - tx, H(), col, f);  // (not into the next item: uia.h)
     else c.Said(it.tip, it.x, 0, it.w, H());
   };
   for (auto& it : left) draw(it);

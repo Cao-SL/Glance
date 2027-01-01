@@ -25,6 +25,7 @@ void GoOn(Doc* d, int dir);
 bool Go(Doc* d, int dir);
 // For a comparison shown for the first time or again: where to start: 1 its first change, -1 its last, 0 as usual.
 int Landing(const Doc* d);
+void Shown(const Doc* d);  // a tab came up: if it is what was gone to, that one did open
 void Install();  // the header buttons of a branch comparison (viewed) and of the change review (accept)
 
 // Helper for the lists: the entry of `items` (their lower-case paths, in the order shown) next to `cur`; when `cur` is

@@ -76,6 +76,8 @@
   alpha.txt:3 old | Changed text
   sub\delta.js:20 gone | Use one declaration
 ## the notes go into the terminal once
+  status=批注没有发送：终端刚刚打开，请先在里面启动助手，再发送一次。
+  count=2 new=2
   panel=on terminals=1
   count=2 new=0
   alpha.txt:3 old sent | Changed text
@@ -88,6 +90,28 @@
   ended: 0
   count=1 new=1
   beta.txt:10 | Kept
+## a note in an open file moves with the edits, among equal lines too
+  equal.txt:12 | On the tenth
+  on 12: 批注: On the tenth
+  while its line is edited: 批注: On the tenth
+## a file that got much shorter, a line of 40000 characters, control characters
+  long: 批注: Long
+  three 201~ [201~ four
+  control characters: 0
+  short.txt:3 | Long
+  short.txt:4 gone | Controls
+  short.txt:2 | Last
+## another window writes the notes, a list made before still works
+  count=7 new=7
+  zeta.txt:2 | From another window
+  count=6 new=6
+## the notes cannot be read for a moment, damaged lines
+  count=7 new=7
+  status=批注没有存到磁盘，关闭窗口后会丢失: 原有的批注文件无法读取
+  count=7 new=7
+  beta.txt:20 | While it is locked
+  zeta.txt:2 | From another window
+  in the file: While it is locked, And after, From another window
 ## viewed marks in a branch comparison
   ok
   M +4 -2 alpha.txt
@@ -132,3 +156,9 @@
   M +1 -1 viewed sub\delta.js
   M +1 -1 viewed zeta.txt
   status=这是列表中的最后一个文件。
+## F7 passes over a file that cannot be opened
+  beta.txt (main ↔ 工作区) hunks=1 cur=0
+  status=已是最后一处更改，再按 F7 转到下一个文件: big.txt (2/3)
+  beta.txt (main ↔ 工作区) hunks=1 cur=0
+  status=已是最后一处更改，再按 F7 转到下一个文件: delta.js (2/2)
+  (preview)delta.js (main ↔ 工作区) hunks=1 cur=0

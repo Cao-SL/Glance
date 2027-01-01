@@ -20,6 +20,7 @@ struct Armed {  // the first press at an end
 wstring g_landKey;  // the comparison being opened, and the end to start at
 int g_landDir = 0;
 wstring g_lastKey, g_lastPath;  // the file last gone to
+std::vector<wstring> g_missed;  // those gone to that never came up (too large, deleted meanwhile)
 
 bool InReview(const Doc* d) { return d->diffReview || (d->kind == DocKind::ImageCmp && imgcmp::Key(d).starts_with(L"img:review:")); }
 // The file a review's tab is about
@@ -65,8 +66,18 @@ bool Find(const wstring& key, int dir, Step& out) {
   return g_wb->scm->NearDiff(key, dir, out);
 }
 
+// The same, past the files that could not be opened a moment ago: going to them again would never lead on
+bool Next(const wstring& key, int dir, Step& out) {
+  if (!Find(key, dir, out)) return false;
+  auto missed = [](const wstring& k) { return k == g_landKey || std::find(g_missed.begin(), g_missed.end(), k) != g_missed.end(); };
+  for (int n = out.total; missed(out.key); n--)
+    if (!n || !Find(wstring(out.key), dir, out)) return false;
+  return true;
+}
+
 void Open(const Step& s, int dir) {
   g_armed = {};
+  if (!g_landKey.empty()) g_missed.push_back(g_landKey);
   g_landKey = s.key, g_landDir = dir;
   g_lastKey = s.key, g_lastPath = s.path;
   // (posted: opening replaces the tab whose view is running this)
@@ -79,7 +90,7 @@ wstring KeyText(int dir) { return dir > 0 ? L"F7" : L"Shift+F7"; }
 bool AtEnd(Doc* d, uint64_t version, int dir, bool now) {
   if (!d) return false;
   Step s;
-  if (!Find(KeyOf(d), dir, s)) {
+  if (!Next(KeyOf(d), dir, s)) {
     Step other;
     if (Find(KeyOf(d), -dir, other))  // (one of several files: say why it starts over)
       g_wb->Notify(dir > 0 ? L"已是最后一个文件，回到此文件的第一处更改。" : L"已是第一个文件，回到此文件的最后一处更改。");
@@ -100,6 +111,16 @@ bool Go(Doc* d, int dir) {
   return true;
 }
 
+// (git's own text of a binary file has no path, only its title)
+static bool OfLast(const Doc* d) {
+  return !g_lastPath.empty() && (IEq(d->path, g_lastPath) || IEq(d->diffPath, g_lastPath) || (d->path.empty() && d->diffPath.empty() && IStarts(d->title, PathName(g_lastPath))));
+}
+
+void Shown(const Doc* d) {
+  if (!d || g_landKey.empty() || (d->kind == DocKind::Diff && d->sideBySide)) return;  // (Landing)
+  if (d->kind == DocKind::ImageCmp ? KeyOf(d) == g_landKey : OfLast(d)) g_landKey.clear(), g_missed.clear();
+}
+
 bool Reached(const Doc* d) {
   if (d && d->kind == DocKind::ImageCmp) {
     Step s;
@@ -107,20 +128,19 @@ bool Reached(const Doc* d) {
     return Find(key, 1, s) || Find(key, -1, s);
   }
   if (!d || g_lastKey.empty() || (d->kind == DocKind::Text && !d->path.empty())) return false;
-  // (git's own text of a binary file has no path, only its title)
-  return IEq(d->path, g_lastPath) || IEq(d->diffPath, g_lastPath) || (d->path.empty() && d->diffPath.empty() && IStarts(d->title, PathName(g_lastPath)));
+  return OfLast(d);
 }
 
 void GoOn(Doc* d, int dir) {
   if (!Reached(d)) return;
   Step s;
-  if (Find(d->kind == DocKind::ImageCmp ? KeyOf(d) : g_lastKey, dir, s)) Open(s, dir);
+  if (Next(d->kind == DocKind::ImageCmp ? KeyOf(d) : g_lastKey, dir, s)) Open(s, dir);
   else g_wb->Notify(dir > 0 ? L"已是最后一个文件。" : L"已是第一个文件。");
 }
 
 int Landing(const Doc* d) {
   if (!d || g_landKey.empty() || d->diffLoading || d->diffKey != g_landKey) return 0;
-  g_landKey.clear();
+  g_landKey.clear(), g_missed.clear();
   return g_landDir;
 }
 
@@ -177,8 +197,10 @@ void Install() {
     if (!d || !(g->DiffActive() || d->kind == DocKind::ImageCmp)) return;
     Step s;
     const wstring key = KeyOf(d);
-    bool more = Find(key, 1, s);  // (before it leaves the list)
-    auto next = [more, s] {
+    bool more = Next(key, 1, s);  // (before it leaves the list)
+    auto next = [more, s, key] {
+      EditorGroup* g = g_wb->ActiveGroup();
+      if (!g || KeyOf(g->Current()) != key) return;  // (another tab was gone to while git was asked)
       if (more) Open(s, 1);
       else g_wb->Notify(L"这是列表中的最后一个文件。");
     };

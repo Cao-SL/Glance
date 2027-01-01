@@ -24,6 +24,8 @@ std::vector<Note> g_notes;  // by path, then line
 wstring g_root;
 bool g_loaded = false;
 uint64_t g_stamp = 1, g_fileTime = 0;
+constexpr uint64_t kUnread = ~0ull;  // (g_fileTime) the file is there but could not be read: tried again at the next use
+bool g_unsaved = false;  // some of g_notes may not be in the file
 int g_nextId = 1;
 int g_owner;  // (its address says that the list is ours)
 
@@ -63,14 +65,27 @@ void Sort() {
   });
 }
 
-void Load() {
-  g_notes.clear();
-  g_loaded = true;
-  g_stamp++;
+// The views that show notes: markers, comparisons
+void Refresh() {
+  if (!g_wb) return;
+  for (int i = 0; i < g_wb->GroupCount(); i++)
+    if (auto* g = g_wb->Group(i)) g->NotesChanged();
+}
+
+// `again`: the folder is the one g_notes is of
+void Load(bool again) {
   wstring f = StoreFile();
   g_fileTime = FileTime(f);
   string data;
-  if (!ReadAll(f, data, 16u << 20)) return;
+  const bool was = std::exchange(g_loaded, true);
+  if (!ReadAll(f, data, 64u << 20) && g_fileTime) {  // (in use by another program for a moment: not "no notes")
+    if (!again) g_notes.clear(), g_unsaved = false, g_stamp++;
+    g_fileTime = kUnread;
+    return;
+  }
+  std::vector<Note> before = std::exchange(g_notes, {});
+  if (!again) before.clear(), g_unsaved = false;
+  g_stamp++;
   for (size_t i = 0; i < data.size() && g_notes.size() < kMaxNotes;) {
     size_t e = data.find('\n', i);
     if (e == string::npos) e = data.size();
@@ -87,46 +102,55 @@ void Load() {
     Note n;
     n.id = g_nextId++;
     n.side = p[1] == "0" ? 0 : 1;
-    n.line = std::max(1, atoi(p[2].c_str())), n.end = std::max(n.line, atoi(p[3].c_str()));
+    n.line = std::clamp(atoi(p[2].c_str()), 1, 1 << 28), n.end = std::clamp(atoi(p[3].c_str()), n.line, 1 << 29);
     n.sent = p[4] == "1";
     n.time = strtoull(p[5].c_str(), nullptr, 10);
     n.path = Widen(Unescape(p[6]));
     n.code = Unescape(p[7]);
     n.text = Widen(Unescape(p[8]));
-    if (!n.path.empty() && !n.text.empty()) g_notes.push_back(std::move(n));
+    if (n.path.empty() || n.text.empty()) continue;
+    // (a note known already keeps its id: a list, a dialog or a marker made before still means it)
+    auto old = std::find_if(before.begin(), before.end(), [&](const Note& b) { return b.time == n.time && b.side == n.side && b.code == n.code && IEq(b.path, n.path); });
+    if (old != before.end()) n.id = old->id, before.erase(old);
+    g_notes.push_back(std::move(n));
   }
+  if (g_unsaved)  // (what could not be written is still only here)
+    for (auto& n : before) g_notes.push_back(std::move(n));
   Sort();
+  if (was) RunOnUI([] { Refresh(); });  // (posted: this may run while a view paints)
 }
 
-// The store of the open folder as it is now: another window on the folder may have written it. (Ids are this window's
-// own: a list or tip asked for before finds nothing then, rather than another note.)
+// The store of the open folder as it is now: another window on the folder may have written it.
 void Ensure() {
   const wstring& root = g_wb ? g_wb->root : g_root;
-  if (g_loaded && IEq(root, g_root) && FileTime(StoreFile()) == g_fileTime) return;
+  const bool same = g_loaded && IEq(root, g_root);
+  if (same && FileTime(StoreFile()) == g_fileTime) return;
   g_root = root;
-  Load();
+  Load(same);
 }
 
 void Changed() {
   g_stamp++;
   Sort();
-  wstring f = StoreFile();
-  if (g_notes.empty()) DeleteFileW(f.c_str());
-  else {
+  wstring f = StoreFile(), err;
+  bool ok = true;
+  if (g_fileTime == kUnread) ok = false, err = L"原有的批注文件无法读取";  // (never written over unseen)
+  else if (g_notes.empty()) {
+    if (!DeleteFileW(f.c_str()))
+      if (const DWORD e = GetLastError(); e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) ok = false, err = LastErrorText(e);
+  } else {
     string s = "glance-notes 1\n";
     for (auto& n : g_notes)
       s += Narrow(Format(L"n\t%d\t%d\t%d\t%d\t%llu\t", n.side, n.line, n.end, (int)n.sent, (unsigned long long)n.time)) + Escape(Narrow(n.path)) +
            "\t" + Escape(n.code) + "\t" + Escape(Narrow(n.text)) + "\n";
     CreateDirectoryW(PathParent(f).c_str(), nullptr);
-    wstring err;
-    if (!WriteAtomic(f, s, &err) && g_wb) g_wb->Notify(L"批注没有存到磁盘，关闭窗口后会丢失: " + err, 2);
+    ok = WriteAtomic(f, s, &err);
   }
-  g_fileTime = FileTime(f);
-  if (g_wb) {
-    for (int i = 0; i < g_wb->GroupCount(); i++)
-      if (auto* g = g_wb->Group(i)) g->NotesChanged();
-    g_wb->UpdateStatus();
-  }
+  g_unsaved = !ok;
+  if (!ok && g_wb) g_wb->Notify(L"批注没有存到磁盘，关闭窗口后会丢失: " + err, 2);
+  if (g_fileTime != kUnread) g_fileTime = FileTime(f);
+  Refresh();
+  if (g_wb) g_wb->UpdateStatus();
   if (onChanged) onChanged();
 }
 
@@ -154,20 +178,24 @@ std::vector<std::string_view> SplitText(std::string_view t) {
   }
 }
 
-// Where the note's lines are (0-based), nearest to where they were; -1 when they are gone. Compared without the space
-// around them: a formatter may have re-indented them. Lines without any text are only taken where they were.
-int Locate(const Note& n, const std::vector<std::string_view>& lines) {
+// Where the note's lines are (0-based), nearest to `at`; -1 when they are gone. Compared without the space around
+// them: a formatter may have re-indented them. Lines without any text are only taken at `at`. `only`: nowhere else.
+int Locate(const Note& n, const std::vector<std::string_view>& lines, int at, bool only = false) {
   auto code = SplitText(n.code);
   for (auto& c : code) c = Trimmed(c);
-  int cnt = (int)code.size(), last = (int)lines.size() - cnt, at = n.line - 1;
+  int cnt = (int)code.size(), last = (int)lines.size() - cnt;
+  const bool cut = cnt == 1 && n.code.size() > kMaxCode - 4;  // (Create keeps the start of a line this long)
   auto same = [&](int i) {
+    if (cut) return Trimmed(lines[i]).starts_with(code[0]);
     for (int k = 0; k < cnt; k++)
       if (Trimmed(lines[i + k]) != code[k]) return false;
     return true;
   };
   if (at >= 0 && at <= last && same(at)) return at;
-  if (std::all_of(code.begin(), code.end(), [](std::string_view s) { return s.empty(); })) return -1;
-  for (int d = 1; d <= (int)lines.size(); d++) {
+  if (only || last < 0 || std::all_of(code.begin(), code.end(), [](std::string_view s) { return s.empty(); })) return -1;
+  at = std::clamp(at, 0, last);  // (the file may be much shorter now)
+  if (same(at)) return at;
+  for (int d = 1; d <= last; d++) {
     if (at - d >= 0 && at - d <= last && same(at - d)) return at - d;
     if (at + d >= 0 && at + d <= last && same(at + d)) return at + d;
   }
@@ -176,6 +204,22 @@ int Locate(const Note& n, const std::vector<std::string_view>& lines) {
 
 // The lines a note is about are those of its text; more of them than are kept: the first ones find it.
 int Length(const Note& n) { return n.end - n.line + 1; }
+
+// In an open document the markers moved with the edits, so they tell which of several equal lines a note is on. A
+// marker whose line says something else now tells nothing (Locate searches then).
+void FollowMarkers(Doc* d, const std::vector<std::string_view>& lines) {
+  if (d->notesAt.empty() || !d->sdoc) return;
+  Sci& h = HelperSci();
+  h(SCI_SETDOCPOINTER, 0, d->sdoc);
+  for (auto& [id, handle] : d->notesAt) {
+    Note* n = Find(id);
+    int at = n ? (int)h(SCI_MARKERLINEFROMHANDLE, handle) : -1;
+    if (at < 0 || Locate(*n, lines, at, true) < 0) continue;
+    const int len = Length(*n);
+    n->line = at + 1, n->end = at + len;
+  }
+  h(SCI_SETDOCPOINTER, 0, 0);
+}
 
 wstring Shown(const wstring& path) {
   wstring root = g_wb ? g_wb->root : L"";
@@ -207,7 +251,7 @@ void Follow(std::function<void(const Gone&)> then, DWORD waitMs = 150) {
       Asked a;
       a.path = n.path;
       if (DocPtr d = g_wb ? g_wb->FindDoc(n.path) : nullptr; d && d->kind == DocKind::Text && d->sdoc && !d->loading && !d->binary)
-        a.text = DocText(d.get()), a.ok = a.read = true;
+        a.text = DocText(d.get()), a.ok = a.read = true, FollowMarkers(d.get(), SplitText(a.text));
       asked->push_back(std::move(a));
     }
     asked->back().notes.push_back({n, -1});
@@ -229,9 +273,10 @@ void Follow(std::function<void(const Gone&)> then, DWORD waitMs = 150) {
       if (!a.read) {
         string raw;
         a.ok = ReadAll(a.path, raw, 32u << 20) && DecodeText(raw, a.text);
+        LoneCrToLf(a.text);  // (the lines are the editor's)
       }
       auto lines = a.ok ? SplitText(a.text) : std::vector<std::string_view>{};
-      for (auto& [n, at] : a.notes) at = a.ok ? Locate(n, lines) : -1;
+      for (auto& [n, at] : a.notes) at = a.ok ? Locate(n, lines, n.line - 1) : -1;
       a.text = {};
     }
   }, done, [] { TellNoMemory(L"无法查找批注的位置"); }, waitMs);
@@ -241,16 +286,21 @@ bool Ask(const wstring& where, wstring& text) {
   return PromptText(L"审阅批注", where + L"\n写下要怎么改，稍后可以把全部批注一起发给终端里的助手 (清空则删除这条批注):", text);
 }
 
-wstring Clean(const wstring& s) {
+// Without what a terminal would take for a control sequence (it could end a paste there): also the 8-bit ones
+wstring Printable(const wstring& s) {
   wstring o;
   for (wchar_t c : s)
     if (c == L'\n' || c == L'\t' || c >= 0x20 && c != 0x7F && !(c >= 0x80 && c < 0xA0)) o += c;
-  o = Trim(o);
-  if (o.size() > kMaxText) o.resize(kMaxText);
+  return o;
+}
+wstring Clean(const wstring& s) {
+  wstring o = Trim(Printable(s));
+  if (o.size() > kMaxText) o.resize(kMaxText - (IS_HIGH_SURROGATE(o[kMaxText - 1]) ? 1 : 0));
   return o;
 }
 
 void Remove(int id) {
+  Ensure();
   std::erase_if(g_notes, [&](const Note& n) { return n.id == id; });
   Changed();
 }
@@ -258,6 +308,7 @@ void Remove(int id) {
 void SetText(int id, const wstring& raw) {
   wstring t = Clean(raw);
   if (t.empty()) return Remove(id);
+  Ensure();
   Note* n = Find(id);
   if (!n || n->text == t) return;
   n->text = t;
@@ -278,10 +329,15 @@ void Jump(int id) {
   });
 }
 
+bool Full() {
+  if (g_notes.size() < kMaxNotes) return false;
+  g_wb->Notify(Format(L"批注已达 %d 条，请先清除一些。", (int)kMaxNotes), 1);
+  return true;
+}
+
 void Create(const wstring& path, int side, const std::vector<std::string_view>& lines, int first, int last, const wstring& raw) {
   wstring text = Clean(raw);
-  if (text.empty()) return;
-  if (g_notes.size() >= kMaxNotes) return g_wb->Notify(Format(L"批注已达 %d 条，请先清除一些。", (int)kMaxNotes), 1);
+  if (text.empty() || Full()) return;
   Note n;
   n.id = g_nextId++;
   n.path = path, n.side = side, n.line = first + 1, n.end = last + 1;
@@ -300,6 +356,7 @@ void Create(const wstring& path, int side, const std::vector<std::string_view>& 
   FILETIME ft;
   GetSystemTimeAsFileTime(&ft);
   n.time = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000;
+  while (std::any_of(g_notes.begin(), g_notes.end(), [&](const Note& o) { return o.time == n.time; })) n.time++;  // (Load knows it by this)
   g_notes.push_back(std::move(n));
   Changed();
 }
@@ -329,6 +386,7 @@ bool ActiveSpot(Spot& s, wstring& why) {
   s.first = a - 1, s.last = b - 1;
   string text = DocText(d);
   for (auto l : SplitText(text)) s.lines.emplace_back(l);
+  FollowMarkers(d, s.Views());
   s.last = std::min(s.last, (int)s.lines.size() - 1);
   return s.first <= s.last;
 }
@@ -346,7 +404,7 @@ std::vector<Placed> Place(const wstring& path, int side, const std::vector<std::
   Ensure();
   for (auto& n : g_notes) {
     if (n.side != side || !IEq(n.path, path)) continue;
-    int at = Locate(n, lines);
+    int at = Locate(n, lines, n.line - 1);
     if (at >= 0) v.push_back({n.id, at, std::min(at + Length(n), (int)lines.size()) - 1, n.sent});
   }
   return v;
@@ -363,14 +421,19 @@ void EditOne(int id) {
   Ensure();
   Note* n = Find(id);
   if (!n) return;
-  wstring v = n->text;
-  if (Ask(PathName(n->path) + L" 第 " + LinesText(*n) + L" 行", v)) SetText(id, v);
+  const Note was = *n;
+  wstring v = was.text;
+  if (!Ask(PathName(was.path) + L" 第 " + LinesText(was) + L" 行", v)) return;
+  Ensure();  // (the dialog ran messages: another window may have written the notes)
+  if (!Find(id) && v != was.text) g_notes.push_back(was);  // (removed there: what was typed here is not lost)
+  SetText(id, v);
 }
 
 void AddFor(const wstring& path, int side, const std::vector<std::string_view>& lines, int first, int last) {
   if (path.empty() || first < 0 || last < first || last >= (int)lines.size()) return;
   for (auto& p : Place(path, side, lines))
     if (p.line == first && p.end == last) return EditOne(p.id);
+  if (Full()) return;  // (said before anything is typed)
   std::vector<string> own(lines.begin(), lines.end());  // (the dialog runs messages: the caller's text may be replaced)
   wstring v, file = path;
   wstring where = PathName(path) + (last > first ? Format(L" 第 %d-%d 行", first + 1, last + 1) : Format(L" 第 %d 行", first + 1)) +
@@ -386,33 +449,39 @@ void ApplyMarkers(Doc* d) {
   Ensure();
   d->notesStamp = g_stamp;
   bool any = std::any_of(g_notes.begin(), g_notes.end(), [&](const Note& n) { return n.side == 1 && IEq(n.path, d->path); });
-  if (!any && !d->notesAny) return;
+  if (!any && d->notesAt.empty()) return;
   string text = any ? DocText(d) : string();
-  auto placed = any ? Place(d->path, 1, SplitText(text)) : std::vector<Placed>{};
+  auto lines = SplitText(text);
+  if (any) FollowMarkers(d, lines);
+  auto placed = any ? Place(d->path, 1, lines) : std::vector<Placed>{};
+  d->notesAt.clear();
   Sci& h = HelperSci();
   h(SCI_SETDOCPOINTER, 0, d->sdoc);
   h(SCI_MARKERDELETEALL, kMarker);
-  for (auto& p : placed) h(SCI_MARKERADD, p.line, kMarker);
+  for (auto& p : placed) d->notesAt.push_back({p.id, (int)h(SCI_MARKERADD, p.line, kMarker)});
   h(SCI_SETDOCPOINTER, 0, 0);
-  d->notesAny = !placed.empty();
 }
 
 void TextReplaced(Doc* d) {
-  if (!d || !g_loaded || g_notes.empty()) return;
+  if (!d) return;
+  d->notesAt.clear();
+  if (!g_loaded || g_notes.empty()) return;
   d->notesStamp = 0;
   ApplyMarkers(d);
   for (int i = 0; g_wb && i < g_wb->GroupCount(); i++)
     if (auto* g = g_wb->Group(i); g && g->Attached() == d) g->UpdateDiagMargin();
 }
 
-bool Has(const Doc* d) { return d && d->notesAny; }
+bool Has(const Doc* d) { return d && !d->notesAt.empty(); }
 
 static std::vector<int> IdsAt(Doc* d, int line) {
   std::vector<int> ids;
   if (!Has(d) || !d->sdoc) return ids;
-  string text = DocText(d);
-  for (auto& p : Place(d->path, 1, SplitText(text)))
-    if (p.line == line) ids.push_back(p.id);
+  Sci& h = HelperSci();  // (by the markers: one stays on its line while that is edited, and its note with it)
+  h(SCI_SETDOCPOINTER, 0, d->sdoc);
+  for (auto& [id, handle] : d->notesAt)
+    if (h(SCI_MARKERLINEFROMHANDLE, handle) == line && Find(id)) ids.push_back(id);
+  h(SCI_SETDOCPOINTER, 0, 0);
   return ids;
 }
 wstring TipAt(Doc* d, int line) { return Tip(IdsAt(d, line)); }
@@ -434,19 +503,16 @@ static string Markdown(bool onlyNew, const Gone& gone) {
   for (auto& n : g_notes) {
     if (onlyNew && n.sent) continue;
     count++;
-    string head = Narrow(Shown(n.path));
+    string head = Narrow(Printable(Shown(n.path)));
     std::replace(head.begin(), head.end(), '\\', '/');
     head += ":" + Narrow(LinesText(n));
     if (n.side == 0) head += " (修改前的版本)";
     else if (gone.count(n.id)) head += " (写批注时的行号，这段代码之后已改动)";
-    // the code as it was, without what a terminal would take for a control sequence (it could end the paste there)
     string code;
     int lines = 0, total = Length(n);
     for (auto l : SplitText(n.code)) {
       if (lines++ >= kMaxShownLines) break;
-      for (char c : l)
-        if ((unsigned char)c >= 0x20 && c != 0x7F || c == '\t') code += c;
-      code += '\n';
+      code += Narrow(Printable(Widen(l))) + '\n';
     }
     if (total > kMaxShownLines) code += Narrow(Format(L"… (共 %d 行)\n", total));
     code = ctx::NormalizeText(code);
@@ -480,6 +546,10 @@ static const wchar_t* const kNone = L"还没有批注。在差异或编辑器里
 void Send() {
   Ensure();
   if (!NewCount()) return g_wb->Notify(g_notes.empty() ? kNone : L"没有新的批注：都已发送过。");
+  if (!g_wb->terminal->HasSessions()) {  // (a shell just started would run the text line by line)
+    g_wb->ShowPanel(true, true);
+    return g_wb->Notify(L"批注没有发送：终端刚刚打开，请先在里面启动助手，再发送一次。", 1);
+  }
   Follow([](const Gone& gone) {
     int n = NewCount();
     string md = Markdown(true, gone);
@@ -499,7 +569,7 @@ void Copy() {
     int fresh = NewCount(), n = fresh ? fresh : (int)g_notes.size();
     string md = Markdown(fresh > 0, gone);
     if (md.empty()) return;
-    SetClipboardText(g_wb->hwnd, ctx::ClipboardText(md));
+    if (!SetClipboardText(g_wb->hwnd, ctx::ClipboardText(md))) return g_wb->Notify(L"无法写入剪贴板，批注没有复制。", 2);
     MarkSent();
     g_wb->Notify(Format(L"已复制 %d 条批注，可直接粘贴到对话中。", n));
   });
