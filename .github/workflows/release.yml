@@ -1,0 +1,74 @@
+# Started by hand (Actions > release > Run workflow) for a tag that is pushed already. Builds the tag in an empty
+# folder, runs the checks on that build, and makes a draft release with the installer. Nobody sees a draft: publishing
+# it is a step of its own on the web page, and only then do installed copies offer the update (src/update.cpp, which
+# takes the file by the name Glance-Setup.exe and the SHA-256 that GitHub computes).
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag, e.g. v0.11.0
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write   # (the draft)
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4          # the checks and the notes: from the branch this was started on
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4          # what is released
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: tagged
+          persist-credentials: false
+      - name: The tag is the version in the source
+        shell: pwsh
+        run: |
+          if ($env:TAG -cnotmatch '^v\d+\.\d+\.\d+$') { throw "not a version tag: $env:TAG" }
+          $version = [regex]::Match((Get-Content tagged/res/version.h -Raw), 'GLANCE_VER_STR "([^"]+)"').Groups[1].Value
+          if ("v$version" -cne $env:TAG) { throw "the source says $version" }
+          if (-not (Test-Path "docs/releases/$env:TAG.md")) { throw "no docs/releases/$env:TAG.md" }
+      - name: Build
+        shell: cmd
+        run: call tagged\build.cmd Release
+      - name: No local path in what is given away
+        shell: pwsh
+        run: |
+          $text = [Text.Encoding]::Latin1
+          foreach ($f in 'glance.exe', 'glance-setup-stub.exe') {
+            $s = $text.GetString([IO.File]::ReadAllBytes("$PWD/tagged/build/Release/$f"))
+            foreach ($p in "$PWD", $env:USERPROFILE) {
+              foreach ($form in $p, $p.Replace('\', '/'), $text.GetString([Text.Encoding]::Unicode.GetBytes($p))) {
+                if ($s.Contains($form, [StringComparison]::OrdinalIgnoreCase)) { throw "$f contains the path $p" }
+              }
+            }
+          }
+      - name: Regression checks
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force   # (1024 x 768 is too small for two versions side by side)
+          $groups = 'notes,diffopts,review,images,commitsearch,terminal,changes,conflict,history,gitdetails,modules,search,session,docs,data,preview,rename-files'
+          if (Test-Path tagged/src/update.cpp) { $groups += ',update' }
+          ./tools/regress/run.ps1 -exe tagged/build/Release/glance.exe -jobs 2 -slow 4 -only $groups
+          exit $LASTEXITCODE
+      - name: Draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = 'tagged/build/Release/Glance-Setup.exe'
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $notes = (Get-Content "docs/releases/$env:TAG.md" -Raw).TrimEnd() + "`n`n``Glance-Setup.exe`` SHA-256: ``$hash```n"
+          [IO.File]::WriteAllText("$PWD/notes.md", $notes)
+          gh release create $env:TAG $setup --repo $env:GITHUB_REPOSITORY --draft --verify-tag --title "Glance $($env:TAG.Substring(1))" --notes-file notes.md
+          exit $LASTEXITCODE
