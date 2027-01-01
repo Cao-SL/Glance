@@ -9,6 +9,10 @@ class Pane {
  public:
   HWND hwnd = nullptr;
   float dpi = 96.f;
+  const wchar_t* uiaName = nullptr;  // what a screen reader calls the view (uia.h)
+  // A line of text is one element (a list); false: each text on it is (tabs, the status bar)
+  virtual bool UiaByLine() const { return true; }
+  virtual const wchar_t* UiaIcon(wchar_t) const { return nullptr; }  // what it means here, if not what it does elsewhere; "": it is not a button
 
   virtual ~Pane();
   bool Create(HWND parent, DWORD style = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, DWORD exStyle = 0);
@@ -37,6 +41,12 @@ class Pane {
   // a derived pane does that itself, with Target().)
   virtual void TargetGone(ID2D1RenderTarget* rt) {}
   ID2D1RenderTarget* Target() const { return rt_.Get(); }
+  // For a view with large bitmaps that gets hidden: Direct2D frees a bitmap with the target's next drawing, and there is
+  // none to come. Made again when the window is painted.
+  void DropTarget() {
+    if (rt_) TargetGone(rt_.Get());
+    rt_.Reset();
+  }
   virtual void Resized() {}
   virtual void MouseMove(float x, float y, unsigned mods) {}
   virtual void MouseDown(float x, float y, int button, unsigned mods, bool dbl) {}  // button: 0 L, 1 R, 2 M

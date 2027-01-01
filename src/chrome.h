@@ -29,6 +29,8 @@ void HideTip();
 
 class ActivityBar : public Pane {
  public:
+  bool UiaByLine() const override { return false; }
+  const wchar_t* UiaIcon(wchar_t g) const override { return g == 0xEB86 ? L"大纲" : g == 0xEAE1 ? L"比较文件夹" : g == 0xEB36 ? L"引用与层次" : nullptr; }
   int selected = 0;
   bool sidebarVisible = true;
   int scmBadge = 0, reviewBadge = 0;
@@ -71,6 +73,8 @@ class StatusBar : public Pane {
   uint64_t messageUntil = 0;
   bool noFolder = false;
   void SetMessage(const wstring& m, int level, int ms = 6000);
+  bool UiaByLine() const override { return false; }
+  const wchar_t* UiaIcon(wchar_t) const override { return L""; }
 
  protected:
   void Paint(Canvas& c) override;

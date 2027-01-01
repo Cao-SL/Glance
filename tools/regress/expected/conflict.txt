@@ -18,14 +18,14 @@
   line=22
 ## blame beside the conflicts
   on=1 state=ready lines=36 doclines=37 runs=18 commits=6 error=
-  line 1: hash=8667a76c1cccaa4b9239fdaf938d9990421ad899 author=Bob Stone date=2024-03-03 09:00 summary=Circles have a name file=shape.py prev=shape.py entry=1
-  line 6: hash=4aa96a733a9448f95fc583b5abcfb473330dddfd author=Ann Lee date=2024-03-02 09:00 summary=Shapes: circle and biggest file=shape.py prev= entry=2
-  line 9: hash=4aa96a733a9448f95fc583b5abcfb473330dddfd author=Ann Lee date=2024-03-02 09:00 summary=Shapes: circle and biggest file=shape.py prev= entry=9
-  line 12: hash=5cdf1288506e1faf7fef89d5113c02b06b121204 author=Ann Lee date=2024-03-05 09:00 summary=Use math.pi, accept any iterable file=shape.py prev=shape.py entry=12
+  line 1: hash=8667a76c1cccaa4b9239fdaf938d9990421ad899 author=Bob Stone date=<local time> summary=Circles have a name file=shape.py prev=shape.py entry=1
+  line 6: hash=4aa96a733a9448f95fc583b5abcfb473330dddfd author=Ann Lee date=<local time> summary=Shapes: circle and biggest file=shape.py prev= entry=2
+  line 9: hash=4aa96a733a9448f95fc583b5abcfb473330dddfd author=Ann Lee date=<local time> summary=Shapes: circle and biggest file=shape.py prev= entry=9
+  line 12: hash=5cdf1288506e1faf7fef89d5113c02b06b121204 author=Ann Lee date=<local time> summary=Use math.pi, accept any iterable file=shape.py prev=shape.py entry=12
   line 13: hash=0000000000000000000000000000000000000000 author=(uncommitted) date=- summary=Version of shape.py from shape.py file=shape.py prev=shape.py entry=13
-  line 14: hash=1063a6d919ac57548591595aec077c5cdbd09336 author=Bob Stone date=2024-03-06 09:00 summary=Round areas, biggest of nothing is None file=shape.py prev=shape.py entry=14
-  line 25: hash=1063a6d919ac57548591595aec077c5cdbd09336 author=Bob Stone date=2024-03-06 09:00 summary=Round areas, biggest of nothing is None file=shape.py prev=shape.py entry=25
-  line 36: hash=7a88b2d854302b4ea89be251ee8725c0cb1f47cd author=王五 date=2024-03-04 09:00 summary=求总面积 file=shape.py prev=shape.py entry=33
+  line 14: hash=1063a6d919ac57548591595aec077c5cdbd09336 author=Bob Stone date=<local time> summary=Round areas, biggest of nothing is None file=shape.py prev=shape.py entry=14
+  line 25: hash=1063a6d919ac57548591595aec077c5cdbd09336 author=Bob Stone date=<local time> summary=Round areas, biggest of nothing is None file=shape.py prev=shape.py entry=25
+  line 36: hash=7a88b2d854302b4ea89be251ee8725c0cb1f47cd author=王五 date=<local time> summary=求总面积 file=shape.py prev=shape.py entry=33
   count=2 at=2 [11 sep=13 end=15 deco=1b+actions] [22 sep=24 end=28 deco=1b+actions]
 ## blame opens the commit of a line
   ok line=9 hash=4aa96a733a9448f95fc583b5abcfb473330dddfd

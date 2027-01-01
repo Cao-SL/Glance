@@ -67,16 +67,17 @@ bool DiffView::AtCaret(At& at) const {
 bool DiffView::AtPoint(float x, float y, At& at) {
   at = {};
   if (rows_.empty() || y < BodyTop() || y >= BodyTop() + BodyH() || x < 0 || x >= ContentW()) return false;
-  const int row = (int)std::floor((y - BodyTop() + scrollY_) / lineH_), side = inline_ || x < ColW() ? 0 : 1;
+  const double ay = y - BodyTop() + scrollY_;
+  const int row = RowAtY(ay), side = inline_ || x < ColW() ? 0 : 1;
   if (row < 0 || row >= (int)rows_.size() || x < TextX(side)) return false;
   int line, ver;
   if (!LineOf(rows_[row], side, &line, &ver)) return false;
   LineLayout* ll = Layout(ver, line);
-  if (!ll->layout) return false;
-  BOOL trailing = FALSE, inside = FALSE;
-  DWRITE_HIT_TEST_METRICS m{};
-  ll->layout->HitTestPoint(x - TextX(side) + (float)scrollX_, lineH_ / 2, &trailing, &inside, &m);
-  if (!inside || !Locate(row, side, (int)m.textPosition, at)) return false;
+  const float ty = (float)(ay - RowY(row));
+  if (!ll->layout || ty >= ll->lines * lineH_) return false;
+  bool trailing, inside;
+  const int col = ColOfPoint(ll, x - TextX(side) + (float)scrollX_, ty, &inside, &trailing);
+  if (!inside || !Locate(row, side, col, at)) return false;
   if (at.col16 >= at.b) at.a = at.b = at.col16;  // (on what follows a name, not on the name)
   return true;
 }
@@ -286,15 +287,24 @@ void DiffView::GoToPlace(int ver, int line, int col, int len) {
   ClearHover();
   pendingFirst_ = false;
   selSide_ = inline_ ? 0 : ver;
-  const int n = RowLen(row, selSide_), a = std::clamp(col - 1, 0, n), b = std::clamp(a + len, a, n);
+  int i, v;
+  const bool shown = LineOf(rows_[row], selSide_, &i, &v);
+  col--;
+  if (int end = col + len; shown && v != ver) {  // inline: an unchanged line is there once, as the new version has it
+    const wstring from = Widen(L_[line]), to = Widen(R_[i]);
+    if (from != to) col = MapSpaceCol(from, to, col), len = std::max(0, MapSpaceCol(from, to, end) - col);
+  }
+  const int n = RowLen(row, selSide_), a = std::clamp(col, 0, n), b = std::clamp(a + len, a, n);
   anchor_ = {row, a}, caret_ = {row, b};
   SetCurHunkFromRow(row);
-  const double y = row * (double)lineH_;
-  if (y < scrollY_ + lineH_ || y + 2 * lineH_ > scrollY_ + BodyH()) ScrollToY((row - VisibleRows() / 2) * (double)lineH_);
-  int i, v;
-  if (LineOf(rows_[row], selSide_, &i, &v)) {
+  float xa = 0, xb = 0, ya = 0, yb = 0;
+  if (shown) {
     LineLayout* ll = Layout(v, i);
-    const float xa = XOfCol(ll, a), xb = XOfCol(ll, b);
+    PointOfCol(ll, a, xa, ya), PointOfCol(ll, b, xb, yb);
+  }
+  const double y = RowY(row) + ya;
+  if (y < scrollY_ + lineH_ || y + 2 * lineH_ > scrollY_ + BodyH()) Place(row, VisibleRows() / 2 * (double)lineH_ - ya);
+  if (shown) {
     if (xa < scrollX_ || xb > scrollX_ + TextW() - charW_) ScrollToX(xb < TextW() - charW_ * 2 ? 0 : xa - TextW() / 3);
   }
   Invalidate();
@@ -389,8 +399,10 @@ void DiffView::NameTip(const At& at) {
 
 void DiffView::PutTip(const At& at, int col16, const string& text) {
   if (text.empty() || !Visible()) return;
-  const float x = std::clamp(TextX(at.side) + XOfCol(Layout(at.ver, at.line), col16) - (float)scrollX_, TextX(at.side), ContentW());
-  const float y = BodyTop() + (float)(at.row * (double)lineH_ - scrollY_);
+  float tx, ty;
+  PointOfCol(Layout(at.ver, at.line), col16, tx, ty);
+  const float x = std::clamp(TextX(at.side) + tx - (float)scrollX_, TextX(at.side), ContentW());
+  const float y = BodyTop() + (float)(RowY(at.row) - scrollY_) + ty;
   POINT p{Px(x), Px(y)};
   ClientToScreen(hwnd, &p);
   HideTip();  // (a button's)
@@ -416,8 +428,10 @@ wstring DiffView::NavRemote(const wstring& op, const wstring& arg) {
       At at;
       if (!AtCaret(at)) return L"error: no text there";
       LineLayout* ll = Layout(at.ver, at.line);
-      const float x = TextX(at.side) - (float)scrollX_ + (XOfCol(ll, at.col16) + XOfCol(ll, at.col16 + 1)) / 2;
-      const float y = BodyTop() + (float)(at.row * (double)lineH_ - scrollY_) + lineH_ / 2;
+      float x0, x1, y0, y1;
+      PointOfCol(ll, at.col16, x0, y0), PointOfCol(ll, at.col16 + 1, x1, y1);
+      const float x = TextX(at.side) - (float)scrollX_ + (y0 == y1 ? (x0 + x1) / 2 : x0 + charW_ / 2);
+      const float y = BodyTop() + (float)(RowY(at.row) - scrollY_) + y0 + lineH_ / 2;
       POINT q{Px(x), Px(y)};
       MapWindowPoints(hwnd, g_mainHwnd, &q, 1);
       return Format(L"%.1f %.1f | %d %d", x, y, q.x, q.y);
@@ -430,7 +444,7 @@ wstring DiffView::NavRemote(const wstring& op, const wstring& arg) {
     AtCaret(at);
     return Format(L"%s %d:%d word=[%s] name=%d sel=[%s] row=%d top=%d visible=%d inline=%d", ver < 0 ? L"-" : ver ? L"R" : L"L", line, col,
                   at.b > at.a ? Word(at).c_str() : L"", (int)IsName(at), SelectedText().c_str(), caret_.row, TopRow(),
-                  (int)(caret_.row >= TopRow() && caret_.row < TopRow() + VisibleRows()), (int)inline_);
+                  (int)(caret_.row >= TopRow() && caret_.row < EndRow()), (int)inline_);
   }
   if (op == L"diff.link")  // the name underlined for Ctrl+click
     return link_.row < 0 ? L"none" : Format(L"%s %d:%d [%s]", link_.ver ? L"R" : L"L", link_.line + 1, link_.a + 1, Word(link_).c_str());

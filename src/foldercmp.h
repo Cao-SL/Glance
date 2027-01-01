@@ -52,6 +52,10 @@ void Install();  // commands
 wstring Remote(const wstring& arg);
 }  // namespace foldercmp
 
+namespace diffseq {
+struct Step;
+}
+
 class FolderCompareView : public Pane {
  public:
   FolderCompareView();
@@ -65,6 +69,7 @@ class FolderCompareView : public Pane {
   bool Copying() const { return copying_; }  // files are being copied (the window waits for it before closing)
   void FocusList();
   wstring Remote(const wstring& op, const wstring& arg);
+  bool NearDiff(const wstring& key, int dir, diffseq::Step& out);  // the differing file next to that one (diffseq.h)
 
   struct Row;
   struct Prog;

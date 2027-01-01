@@ -308,7 +308,7 @@ void GitAsync(const wstring& cwd, const wstring& args, std::function<void(ProcRe
 }
 
 ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std::atomic<bool>& cancel,
-                          std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs) {
+                          std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs, bool keepOut) {
   ProcResult res;
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   Handles own;
@@ -353,7 +353,7 @@ ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std:
       std::lock_guard lk(mu);
       if (lost) continue;  // (read and dropped)
       if (!job::Try([&] {
-            out->append(buf, n);
+            if (err || keepOut) out->append(buf, n);
             if (onOutput) onOutput(buf, n, err);
           }))
         lost = true;

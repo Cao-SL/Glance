@@ -3,9 +3,12 @@
 #include "proc.h"
 #include "quickpick.h"
 #include "chrome.h"
+#include "commitsearch.h"
 #include "conflict.h"
 #include "workbench.h"
 #include "files.h"
+#include "imagecmp.h"
+#include "imageview.h"
 #include "localhistory.h"
 #include "netio.h"
 #include "settings.h"
@@ -899,14 +902,14 @@ ScmView::Panes ScmView::Layout() const {
   if (!p.histOpen) {  // history collapsed: only its header, docked at the bottom
     p.topH = std::max(0.f, avail - kSashGap - rh);
   } else {
-    float minTop = rh * 2, minHist = rh * 4;  // history: header + 3 commits
+    float minTop = rh * 2, minHist = rh * 4 + SearchH();  // history: header + 3 commits
     float want = topH_ > 0 ? topH_ : std::round(avail * 0.4f);
     float maxTop = std::max(minTop, avail - kSashGap - minHist);
     p.topH = std::clamp(want, std::min(minTop, maxTop), maxTop);
   }
   p.sashY = p.listTop + p.topH;
   p.headY = p.sashY + kSashGap;
-  p.histTop = p.headY + rh;
+  p.histTop = p.headY + rh + SearchH();
   return p;
 }
 
@@ -925,6 +928,7 @@ void ScmView::ClampScroll() {
   scroll_ = std::clamp(scroll_, 0.f, std::max(0.f, topRows * rh - p.topH));
   float histRows = (float)std::max(0, (int)rows_.size() - histStart_ - 1);
   histScroll_ = std::clamp(histScroll_, 0.f, std::max(0.f, histRows * rh - (H() - p.histTop)));
+  PlaceSearch();
 }
 
 void ScmView::EnsureRowVisible(int i) {
@@ -1214,6 +1218,7 @@ void ScmView::LoadLog() {
     unpushed_ = std::move(u);
     Invalidate();
   });
+  if (srch_) return void(logBusy_ = false);  // (its place is taken by the commits found; read again when that is closed)
   auto q = std::make_shared<LogReq>();
   q->top = state_->top;
   q->limit = logLimit_;
@@ -1254,6 +1259,18 @@ void ScmView::RunLog(std::shared_ptr<LogReq> q) {
   });
 }
 
+bool ScmView::ParseLogLine(const wstring& line, LogCommit& c) {
+  auto f = Split(line, L'\t');
+  if (f.size() < 7 || f[0].empty()) return false;
+  c.hash = f[0], c.abbrev = f[2], c.date = f[3], c.author = f[4], c.subject = f[6];
+  for (auto& p : Split(Trim(f[1]), L' '))
+    if (!p.empty()) c.parents.push_back(p);
+  for (size_t i = 7; i < f.size(); i++) c.subject += L" " + f[i];  // tabs inside the subject
+  ParseRefs(f[5], c.refList, c.head);
+  for (auto& rf : c.refList) c.refs += (c.refs.empty() ? L"" : L", ") + (rf.kind == kRefCurrent ? L"HEAD -> " + rf.name : rf.kind == kRefTag ? L"tag: " + rf.name : rf.name);
+  return true;
+}
+
 void ScmView::ApplyLog(const LogReq& q, const ProcResult& r) {
   ULONGLONG t0 = GetTickCount64();
   bool wasLoaded = logLoaded_;
@@ -1276,15 +1293,8 @@ void ScmView::ApplyLog(const LogReq& q, const ProcResult& r) {
   log_.clear();
   if (r.ok()) {
     for (auto& line : Split(Widen(r.out), L'\n')) {
-      auto f = Split(line, L'\t');
-      if (f.size() < 7 || f[0].empty()) continue;
       LogCommit c;
-      c.hash = f[0], c.abbrev = f[2], c.date = f[3], c.author = f[4], c.subject = f[6];
-      for (auto& p : Split(Trim(f[1]), L' '))
-        if (!p.empty()) c.parents.push_back(p);
-      for (size_t i = 7; i < f.size(); i++) c.subject += L" " + f[i];  // tabs inside the subject
-      ParseRefs(f[5], c.refList, c.head);
-      for (auto& rf : c.refList) c.refs += (c.refs.empty() ? L"" : L", ") + (rf.kind == kRefCurrent ? L"HEAD -> " + rf.name : rf.kind == kRefTag ? L"tag: " + rf.name : rf.name);
+      if (!ParseLogLine(line, c)) continue;
       c.flow = outgoing.count(c.hash) ? 1 : incoming.count(c.hash) ? -1 : 0;
       if (auto it = old.find(c.hash); it != old.end()) {  // keep what was expanded across refreshes
         LogCommit& o = *it->second;
@@ -1376,6 +1386,7 @@ void ScmView::SetAllBranches(bool all) {
   logGen_++;  // a load in flight shows the other selection
   logRaw_.clear();
   histScroll_ = 0;
+  if (srch_ && srch_->status != Search::Idle && srch_->code.empty()) RunSearch();
   LoadLog();
   Invalidate();
 }
@@ -1535,6 +1546,7 @@ wstring ScmView::CommitTip(const LogCommit& lc) const {
 }
 
 void ScmView::Timer(UINT_PTR id) {
+  if (id == kSearchTimer) return SearchTick();
   if (id != kTipTimer) return;
   KillTimer(hwnd, kTipTimer);
   int r = hover_;
@@ -1551,6 +1563,7 @@ void ScmView::HistoryHeaderMenu() {
   AppendMenuW(m, MF_STRING | (tree_ ? 0 : MF_CHECKED), 4, L"以列表形式查看");
   AppendMenuW(m, MF_STRING | (tree_ ? MF_CHECKED : 0), 5, L"以树形式查看");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, 6, srch_ ? L"关闭搜索" : L"搜索提交...");
   AppendMenuW(m, MF_STRING, 3, L"刷新");
   POINT p;
   GetCursorPos(&p);
@@ -1558,6 +1571,7 @@ void ScmView::HistoryHeaderMenu() {
   DestroyMenu(m);
   if (cmd == 1 || cmd == 2) SetAllBranches(cmd == 2);
   if (cmd == 3) git::Refresh(g_wb->root);
+  if (cmd == 6) srch_ ? CloseSearch(true) : OpenSearch();
   if (cmd == 4 || cmd == 5) SetTreeMode(cmd == 5);
 }
 
@@ -1635,6 +1649,7 @@ void ScmView::OpenCommitFile(const LogCommit& c, const LogFile& f) {
     std::replace(p.begin(), p.end(), L'\\', L'/');
     return p;
   };
+  if (imgcmp::OpenCommitFile(state_->top, c.hash, c.abbrev, slash(f.path), slash(f.orig), false)) return;
   wstring args = L"show --diff-merges=first-parent --format= -M " + c.hash + L" -- " + QuoteArg(slash(f.path));
   if (!f.orig.empty()) args += L" " + QuoteArg(slash(f.orig));
   wstring title = git::RenameTitle(f.orig, f.path) + L" @ " + c.abbrev;
@@ -1713,6 +1728,7 @@ ScmView::CommitRefs ScmView::RefsOf(const LogCommit& c) const {
 // Whether a loaded commit is already part of HEAD. With --topo-order no commit is listed before its
 // descendants, so every commit between HEAD and a loaded commit is loaded too: the walk below is exact.
 int ScmView::InHead(int ci) const {
+  if (srch_) return -1;  // (commits found by a search: not the whole line of history)
   int h = -1;
   for (int i = 0; i < (int)log_.size() && h < 0; i++)
     if (log_[i].head) h = i;
@@ -2153,6 +2169,7 @@ void ScmView::SetTreeMode(bool tree) {
 void ScmView::Update() {
   auto prev = state_;
   state_ = git::Current();
+  if (srch_ && prev && !IEq(prev->top, state_->top)) CloseSearch(false);  // (its commits are the other repository's)
   if (msg_ && prev && !IEq(prev->top, state_->top)) {  // switched repository: keep a draft message per repo
     if (prev->repo) drafts_[Lower(prev->top)] = msg_->Text();
     msg_->SetText(drafts_[Lower(state_->top)]);
@@ -2210,10 +2227,11 @@ void ScmView::RowActions(const Row& r, std::vector<wchar_t>& icons) const {
   }
   if (r.kind >= kCompare) {  // a comparison, not the index: no stage / discard here
     if (r.kind == kCompare) icons = {ic::Filter, ic::Close};
-    if (r.kind == kCompareFile) icons = {ic::GoToFile};
+    if (r.kind == kCompareFile) icons = {ic::GoToFile, ic::Check};
     return;
   }
-  if (r.kind == kHistory) icons = {ic::Filter, ic::Refresh};
+  if (r.kind == kHistory && srch_) icons = {ic::Close};
+  else if (r.kind == kHistory) icons = {ic::Search, ic::Filter, ic::Refresh};
   if (r.kind == kCommit) icons = {ic::Diff};
   if (r.kind == kCommitFile) icons = {ic::GoToFile};
   if (r.kind == kHistory || r.kind == kCommit || r.kind == kCommitFile || r.kind == kCommitFolder || r.kind == kMore) return;
@@ -2365,9 +2383,10 @@ void ScmView::Paint(Canvas& c) {
       if (nx + nw + 8 < lim) c.Text(note, nx + nw + 6, y, lim - (nx + nw + 6), rh, t.fgMuted, gfx::Fmt(gfx::Role::UISmall));
     } else if (r.kind == kGroup || r.kind == kFolder || r.kind == kHistory) {
       wstring text = r.kind == kFolder ? r.label : wstring(kGroupNames[r.group]);
+      if (r.kind == kHistory && srch_) text = L"搜索提交";
       if (r.kind == kHistory && Multi()) text += L" · " + git::RepoName(s);
-      if (r.kind == kHistory && allBranches_) text += L" · 所有分支";
-      c.Text(text, x0 + 16, y, std::max(0.f, W() - x0 - 16 - 60), rh, t.fg,
+      if (r.kind == kHistory && allBranches_ && !srch_) text += L" · 所有分支";
+      c.Text(text, x0 + 16, y, std::max(0.f, W() - x0 - 16 - (r.kind == kHistory && showActions && !srch_ ? 82 : 60)), rh, t.fg,
              gfx::Fmt(r.kind == kFolder ? gfx::Role::UI : gfx::Role::UIBold));
     } else if (r.kind == kCommit) {
       const LogCommit& lc = log_[r.change];
@@ -2478,13 +2497,14 @@ void ScmView::Paint(Canvas& c) {
   paintRow(histStart_);
   c.PopClip();
   if (!lp.histOpen) return;
+  if (srch_) PaintSearch(c, lp.headY + rh);
   float histH = std::max(0.f, H() - lp.histTop);
   c.PushClip(0, lp.histTop, W(), histH);
   for (int i = histStart_ + 1; i < n; i++) {
     float y = RowY(i);
     if (y + rh >= lp.histTop && y <= H()) paintRow(i);
   }
-  if (n == histStart_ + 1 && logLoaded_ && !logBusy_ && log_.empty())
+  if (n == histStart_ + 1 && logLoaded_ && !logBusy_ && log_.empty() && !srch_)
     c.Text(L"还没有提交。", 25, lp.histTop + 2, std::max(0.f, W() - 40), rh, t.fgMuted, gfx::Fmt(gfx::Role::UI));
   c.PopClip();
   histBar_.total = (n - histStart_ - 1) * rh;
@@ -2561,6 +2581,16 @@ void ScmView::MouseMove(float x, float y, unsigned) {
     Invalidate();
   }
   int h = sh ? -1 : HitRow(y), a = HitAction(h, x), hh = HitHeaderAction(x, y);
+  if (int sr = sh ? -1 : HitSearch(x, y); srch_ && (sr != srch_->hover || sr >= 0)) {
+    if (sr != srch_->hover) Invalidate();
+    srch_->hover = sr;
+    if (sr >= 0) {
+      hover_ = hoverAction_ = hoverHeader_ = -1;
+      tipRow_ = 0;
+      return ShowTip(hwnd, SearchTip(sr));
+    }
+    HideTip();
+  }
   if (state_ && state_->repo) {
     float by = InputTop() + inputH_ + 8;
     if (y >= by && y < by + 28 && x >= 8 && x < W() - 8) h = x >= W() - 8 - kSplitW ? -105 : -101;
@@ -2580,6 +2610,8 @@ void ScmView::MouseMove(float x, float y, unsigned) {
         ShowTip(hwnd, g == ic::Close ? L"关闭比较"
                       : cmp_.committed ? L"包含未提交的更改 (与工作区比较)"
                                        : L"仅比较已提交的更改 (合并基础..HEAD)");
+      else if (rows_[h].kind == kCompareFile && g == ic::Check)
+        ShowTip(hwnd, cmp_.files[rows_[h].change].viewed == 1 ? L"取消已看过 (空格)" : L"标记为已看过 (空格)");
       else if (g == kIconSubRepo)
         ShowTip(hwnd, L"在源代码管理中打开子模块的仓库");
       else if (g == kIconInit)
@@ -2595,6 +2627,8 @@ void ScmView::MouseMove(float x, float y, unsigned) {
                     : g == ic::Diff    ? L"查看提交的全部更改"
                     : g == ic::Filter  ? (allBranches_ ? L"仅显示当前分支及其上游" : L"显示所有分支")
                     : g == ic::Refresh ? L"刷新"
+                    : g == ic::Search  ? L"搜索提交..."
+                    : g == ic::Close   ? L"关闭搜索 (Esc)"
                                        : L"取消暂存");
     } else if ((h == -102 || h == -103 || h == -104) && !state_->opSplit.empty()) {
       wstring a = state_->opSplit.substr(0, 7);
@@ -2641,6 +2675,7 @@ void ScmView::MouseMove(float x, float y, unsigned) {
 
 void ScmView::MouseLeave() {
   hover_ = hoverAction_ = hoverHeader_ = -1;
+  if (srch_) srch_->hover = -1;
   tipRow_ = 0;
   KillTimer(hwnd, kTipTimer);
   if (!sashDrag_) sashHot_ = false;
@@ -2691,6 +2726,7 @@ void ScmView::MouseDown(float x, float y, int b, unsigned, bool dbl) {
     return;
   }
   Focus();
+  if (int sr = HitSearch(x, y); sr >= 0) return b == 0 ? SearchClick(sr) : void();
   int hh = HitHeaderAction(x, y);
   if (hh == 0) return SetTreeMode(!tree_);
   if (hh == 1) return Commit();
@@ -2767,6 +2803,7 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
     }
     return s.empty() ? L"(no rows)" : s;
   }
+  if (op.rfind(L"search", 0) == 0) return SearchRemote(op, arg);
   if (op == L"open") {
     int r = _wtoi(arg.c_str());
     if (r < 0 || r >= (int)rows_.size()) return L"error: no such row";
@@ -2997,6 +3034,7 @@ wstring ScmView::Remote(const wstring& op, const wstring& arg) {
     return L"ok";
   }
   return L"error: view scm state | graph | allbranches [0|1] | limit <n> | open <row> | stage <row> | unstage <row> | op | continue | abort | remotes | fetchprune"
+         L" | search <text>|searchstate|searchopt case|regex on|off|searchstop|searchdelay <ms>|searchclose|searchkey enter|esc"
          L" | submodules | submodule init|update|sync|status|cancel|open [path]"
          L" | message [text] | commitbox | commitmenu | commitwith <key> | commitopt <key> [on|off]"
          L" | menu <row> | commit <row> <action> [text] | compare <ref>|ref <ref>|off|state|mode worktree|committed|open <row>|menu <row>|do <row> <key>|pick|more";
@@ -3020,7 +3058,8 @@ void ScmView::OpenRow(int r, bool pin) {
   const git::Change& ch = RS(row).changes[row.change];
   if (ch.sub) return OpenSubmoduleChange(row);  // (a folder: the commits it moved by, not a file diff)
   if (row.group == 0 || (row.group == 2 && ch.x == L'?') || ch.y == L'D' && row.group == 2) {
-    if (ch.y == L'D' || ch.x == L'D') g_wb->OpenDiff(ch.path, row.group == 1);
+    if (ch.y == L'D' || ch.x == L'D' || (row.group == 0 && IsImagePath(ch.path)))  // (no markers in a picture: ours and theirs)
+      g_wb->OpenDiff(ch.path, row.group == 1);
     else g_wb->OpenFile(ch.path, -1, -1, -1, pin);
     return;
   }
@@ -3067,12 +3106,14 @@ void ScmView::DoAction(int r, int a) {
   if (a < 0 || a >= (int)icons.size()) return;
   if (row.kind == kHistory) {
     if (icons[a] == ic::Filter) SetAllBranches(!allBranches_);
+    else if (icons[a] == ic::Search) OpenSearch();
+    else if (icons[a] == ic::Close) CloseSearch(true);
     else git::Refresh(g_wb->root);
     return;
   }
   if (row.kind == kCommit) return OpenCommit(log_[row.change]);
   if (row.kind == kCompare) return icons[a] == ic::Close ? CloseCompare() : SetCompareMode(!cmp_.committed);
-  if (row.kind == kCompareFile) return RunCompareItem(r, 2);  // open the file
+  if (row.kind == kCompareFile) return RunCompareItem(r, icons[a] == ic::Check ? 5 : 2);  // viewed / open the file
   if (row.kind >= kCompare) return;
   if (row.kind == kCommitFile) {
     wstring abs = PathJoin(state_->top, log_[row.change].files[row.file].path);
@@ -3737,6 +3778,7 @@ void ScmView::MoreMenu(POINT at, bool fromHeader) {
   AppendMenuW(m, MF_STRING | f, 11, L"合并分支...");
   AppendMenuW(m, MF_STRING | f, 12, L"删除分支...");
   AppendMenuW(m, MF_STRING | f, 5, L"提交历史...");
+  AppendMenuW(m, MF_STRING | f, 28, L"搜索提交...");
   AppendMenuW(m, MF_STRING | f, 22, L"比较当前分支与...");
   if (CompareActive()) AppendMenuW(m, MF_STRING, 23, (L"关闭与 " + cmp_.ref + L" 的比较").c_str());
   AppendMenuW(m, MF_STRING | f, 24, L"工作树...");
@@ -3795,10 +3837,12 @@ void ScmView::MoreMenu(POINT at, bool fromHeader) {
     case 25: SubmoduleUpdate(true); break;
     case 26: SubmoduleUpdate(false); break;
     case 27: SubmoduleSync(); break;
+    case 28: OpenSearch(); break;
   }
 }
 
 bool ScmView::KeyDown(UINT vk, unsigned mods) {
+  if (vk == VK_ESCAPE && srch_) return SearchEscape(), true;
   if (rows_.empty()) return false;
   switch (vk) {
     case VK_UP: sel_ = std::max(0, sel_ - 1); break;
@@ -3811,6 +3855,7 @@ bool ScmView::KeyDown(UINT vk, unsigned mods) {
     case VK_SPACE:
       if (sel_ >= 0) {
         if (Collapsible(rows_[sel_])) Toggle(sel_);
+        else if (vk == VK_SPACE && rows_[sel_].kind == kCompareFile) RunCompareItem(sel_, 5);  // viewed
         else OpenRow(sel_, vk == VK_RETURN);
       }
       break;
@@ -5002,6 +5047,9 @@ int SwapTree(const wstring& top, const RawCommit& lower, const RawCommit& upper,
   return 0;
 }
 }  // namespace
+
+// The same dialog for others (the review notes)
+bool PromptText(const wstring& title, const wstring& label, wstring& value) { return PromptMessage(title, label, value); }
 
 struct ScmView::TidyPlan {
   int kind = 0;                  // 0 reword, 1 squash into the parent, 2 drop, 3 move up, 4 move down, 5 split

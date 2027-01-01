@@ -1,5 +1,6 @@
 # TypeScript and Python: definitions, hover, completion, references, the index. Their libraries come with Glance.
-Start-Glance '' "[layout]`nside=0"
+# (without an installed Python, whose own library would answer instead)
+Start-Glance '' "[layout]`nside=0" -more @{ GLANCE_TEST_NO_PYTHON = '1' }
 
 Check 'TypeScript: parsing and index' { Open-Sample ts; Parses ts; (G 'lang index state') -split "`n" | Select-Object -First 1 | ForEach-Object { Pick $_ @('files', 'decls') } }
 Check 'TypeScript: go to definition' { Question 'goToDefinition' 'main.ts' @('1:pick', '2:Item', '3:pick', '4:one', '4:label', '4:toUpperCase', '5:addEventListener', '5:log', '6:map') }

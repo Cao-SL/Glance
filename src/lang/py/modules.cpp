@@ -59,6 +59,7 @@ wstring Installed() {
   static std::once_flag once;
   static wstring found;
   std::call_once(once, [] {
+    if (GetEnvironmentVariableW(L"GLANCE_TEST_NO_PYTHON", nullptr, 0)) return;  // (the regression tests: the same everywhere)
     int best = 0;
     auto take = [&](const wstring& home, int version) {
       if (version > best && version >= 3000 && HasLib(home)) best = version, found = NormPath(home);

@@ -1,0 +1,253 @@
+## a program asks for the user: nothing to do while it is looked at
+  front=1 flashing=0 flashes=0
+  *0 mark=0 []
+  status=<title>: looking at it
+## the window is behind another: the taskbar button flashes once, the tab is marked, the message comes again
+  front=0 flashing=1 flashes=1
+  *0 mark=1 []
+  front=0 flashing=1 flashes=1
+  *0 mark=1 [Build finished]
+  status=<title>: Build finished
+  front=1 flashing=0 flashes=1
+  *0 mark=0 []
+  status=<title>: Build finished
+## another tab, and the panel hidden
+  front=1 flashing=0 flashes=1
+   0 mark=1 [Agent: waits for an answer]
+  *1 mark=0 []
+  front=1 flashing=0 flashes=1
+  *0 mark=0 []
+   1 mark=0 []
+  panel=off
+  front=1 flashing=0 flashes=1
+  *0 mark=1 [hidden]
+   1 mark=0 []
+  status bar: 终端有提醒 | hidden
+  点击显示终端
+  status=<title>: hidden
+  panel=on terminals=2
+  front=1 flashing=0 flashes=1
+  *0 mark=0 []
+   1 mark=0 []
+## what is a message and what is not
+  9;4;1;50 -> *0 mark=0 []
+  9;9;C:\\work -> *0 mark=0 []
+  9;12 -> *0 mark=0 []
+  9;4 -> *0 mark=0 []
+  9;123 tests passed -> *0 mark=1 [123 tests passed]
+  9;xxxxxxxxxx... (302) -> *0 mark=1 [xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…]
+  9;yyyyyyyyyy... (9002) -> *0 mark=0 []
+  9;two\tlines<right to left>turned -> *0 mark=1 [twolines�turned]
+  9; -> *0 mark=0 []
+  777;notify;Title;Body -> *0 mark=1 [Title: Body]
+  777;notify;only a title -> *0 mark=1 [only a title]
+  777;precmd -> *0 mark=0 []
+  99;;plain -> *0 mark=1 [plain]
+  99;i=1:d=0;Head -> *0 mark=0 []
+  99;i=1:p=body;and body -> *0 mark=1 [Head: and body]
+  99;p=?; -> *0 mark=0 []
+  99;e=1;aGVsbG8= -> *0 mark=1 []
+  99;broken -> *0 mark=0 []
+## tasks that end
+  front=0 flashing=1 flashes=10
+   0 mark=0 []
+   1 mark=0 []
+  *2 mark=1 [✓ 任务“good”完成 (<time>)]
+  front=0 flashing=1 flashes=11
+   0 mark=0 []
+   1 mark=0 []
+   2 mark=0 []
+  *3 mark=1 [✗ 任务“bad”失败，退出代码 3 (<time>)]
+  front=0 flashing=0 flashes=11
+   0 mark=0 []
+   1 mark=0 []
+   2 mark=0 []
+   3 mark=0 []
+  *4 mark=0 []
+## turned off
+  front=0 flashing=0 flashes=11
+   0 mark=0 []
+  *1 mark=0 []
+## many tabs in a narrow window
+  tabs=7 order=1 all=1 active=1
+  tabs=7 order=1 all=0 active=1
+  tabs=7 order=1 all=0 active=1
+  tabs=7 order=1 all=1 active=1
+  2
+## find: next, previous, around the end, options
+  query=[beta] bad=0 total=3 cur=3 capped=0 rows=1 col=20 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[beta] bad=0 total=3 cur=1 capped=0 rows=1 col=19 shown=1
+    row=[row 40 alpha Alpha beta]
+  query=[beta] bad=0 total=3 cur=3 capped=0 rows=1 col=20 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[alpha] bad=0 total=120 cur=120 capped=0 rows=1 col=8 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[Alpha] bad=0 total=3 cur=3 capped=0 rows=1 col=14 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[alph] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
+  query=[row (4|8)0\b] bad=0 total=2 cur=2 capped=0 rows=1 col=0 shown=1
+    row=[row 80 alpha Alpha beta]
+  query=[row \d+ alpha A] bad=0 total=3 cur=3 capped=0 rows=1 col=0 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[(] bad=1 total=0 cur=0 capped=0 rows=? col=? shown=?
+  query=[not there] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
+  query=[x*] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
+## find: the keyboard
+  query=[beta] bad=0 total=3 cur=3 capped=0 rows=1 col=20 shown=1
+    row=[row 120 alpha Alpha beta]
+  query=[beta] bad=0 total=3 cur=1 capped=0 rows=1 col=19 shown=1
+    row=[row 40 alpha Alpha beta]
+  focus=Edit
+  open=0
+## find: text that was wrapped, wide characters, an emoji
+  query=[needle] bad=0 total=4 cur=4 capped=0 rows=1 col=. shown=1
+  query=[needle] bad=0 total=4 cur=3 capped=0 rows=1 col=5 shown=1
+  query=[needle] bad=0 total=4 cur=2 capped=0 rows=1 col=. shown=1
+  query=[needle] bad=0 total=4 cur=1 capped=0 rows=2 col=three before the end shown=1
+  query=[c中文] bad=0 total=1 cur=1 capped=0 rows=2 col=. shown=1
+  query=[中文 needle] bad=0 total=1 cur=1 capped=0 rows=1 col=0 shown=1
+  query=[needleb] bad=0 total=1 cur=1 capped=0 rows=2 col=. shown=1
+  query=[c中文] bad=0 total=1 cur=1 capped=0 rows=2 col=. shown=1
+## find: the output goes on, and more of it than is kept
+  query=[100 first] bad=0 total=1 cur=1 capped=0 rows=1 col=0 shown=1
+  query=[100 first] bad=0 total=1 cur=1 capped=0 rows=1 col=0 shown=0
+    row=[100 first]
+  query=[second] bad=0 total=100 cur=1 capped=0 rows=1 col=2 shown=1
+    row=[1 second]
+  query=[second] bad=0 total=130 cur=1 capped=0 rows=1 col=2 shown=1
+    row=[1 second]
+  query=[100 first] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
+  query=[50 many] bad=0 total=50 cur=1 capped=0 rows=1 col=2 shown=1
+    row=[1050 many]
+  query=[50 many] bad=0 total=50 cur=1 capped=0 rows=1 col=2 shown=1
+    row=[1050 many]
+## find: a pattern that takes for ever does not
+  query=[(a+)+b] bad=0 total=1 cur=1 rows=1 col=5 shown=1
+    row=[last ab]
+  query=[!] bad=0 total=300 cur=300 capped=0 rows=1 col=40 shown=1
+    row=[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!]
+## find: without memory it says so, and works afterwards
+  query=[needle] bad=0 total=0 cur=0 capped=0 rows=? col=? shown=?
+  status=查找没有完成: 内存不足
+  query=[needle] bad=0 total=2 cur=2 capped=0 rows=1 col=4 shown=1
+    row=[two needles]
+## marked links: where they are, colours in between, over the end of a row
+  rows=1 cells=1-9 [https://example.com/a]
+  rows=1 cells=1-9 [https://example.com/a]
+  none
+  none
+  rows=2 cells=<4 before the end>-8 [https://example.com/long]
+  rows=2 cells=<4 before the end>-8 [https://example.com/long]
+  none
+  rows=1 cells=1-4 [https://example.com/w]
+  rows=1 cells=1-4 [https://example.com/w]
+  none
+## marked links: the tip shows the address, output takes it away
+  cells=1-9 osc=1
+  https://example.com/a
+  Ctrl+单击打开
+  none
+  tip=[]
+  cells=1-9 osc=1
+  none
+  none
+  cells=5-23 osc=0
+## marked links: what is not one
+  none
+  none
+  none
+  none
+  none
+## marked links: in the scrollback, after a resize, thousands of them
+  https://example.com/kept
+  https://example.com/kept
+  https://example.com/kept
+  https://example.com/kept
+  none
+  none
+  within the bound: True
+  https://example.com/kept
+  https://example.net/1
+  none
+## addresses: what is opened, and as what
+  https://example.com/a?b=1#c -> web [https://example.com/a?b=1#c] line=-1 col=-1
+  HTTP://example.com -> web [http://example.com] line=-1 col=-1
+  mailto:someone@example.com -> web [mailto:someone@example.com] line=-1 col=-1
+  https://example.com/a"b c -> web [https://example.com/a%22b%20c] line=-1 col=-1
+  https: -> other [] line=-1 col=-1
+  ftp://example.com/x -> other [] line=-1 col=-1
+  javascript:alert(1) -> other [] line=-1 col=-1
+  ms-settings:display -> other [] line=-1 col=-1
+  cmd.exe -> other [] line=-1 col=-1
+  file:///C:/dir/a.c -> file [C:\dir\a.c] line=-1 col=-1
+  file:///C:/dir/a.c#L12 -> file [C:\dir\a.c] line=12 col=-1
+  file:///C:/dir/a.c#L12,5 -> file [C:\dir\a.c] line=12 col=5
+  file:///C:/dir/a.c#L12C5-L20C1 -> file [C:\dir\a.c] line=12 col=5
+  file:///C:/dir/a.c#12:5 -> file [C:\dir\a.c] line=12 col=5
+  file:///C:/dir/a.c:12:5 -> file [C:\dir\a.c] line=12 col=5
+  file:///C:/dir/a.c:12 -> file [C:\dir\a.c] line=12 col=-1
+  file://localhost/C:/a%20b.c -> file [C:\a b.c] line=-1 col=-1
+  file://<this computer>/C:/a.c -> file [C:\a.c] line=-1 col=-1
+  file:///c/dir/a.c -> file [c:\dir\a.c] line=-1 col=-1
+  file:/C:/a.c -> file [C:\a.c] line=-1 col=-1
+  file:///C:/C%23/x.cs -> file [C:\C#\x.cs] line=-1 col=-1
+  file:///C:/C#/x.cs -> file [C:\C#\x.cs] line=-1 col=-1
+  file:///C:/%E4%B8%AD.txt -> file [C:\中.txt] line=-1 col=-1
+  file:///C:/a.c:stream -> other [] line=-1 col=-1
+  file:///C:/a.c%00.txt -> other [] line=-1 col=-1
+  file://server/share/a.c -> remote [\\server\share\a.c] line=-1 col=-1
+  file:////server/share/a.c -> remote [\\server\share\a.c] line=-1 col=-1
+  file:///usr/bin/x -> other [] line=-1 col=-1
+  file://./C:/a -> other [] line=-1 col=-1
+  file:/// -> other [] line=-1 col=-1
+   -> other [] line=-1 col=-1
+## marked links: opening a file at its line, and what is not opened
+  tab=0.0 *a.c kind=text lang=c enc=UTF-8 eol=LF
+  cursor=0: line=12 col=1 sel=0
+  tab=0.1 *with space 中.txt kind=text lang=plaintext enc=UTF-8 eol=LF
+  cursor=0: line=2 col=3 sel=0
+  status=文件不存在: <run>\work\none.c
+  status=链接指向文件夹，没有打开: <run>\work\src
+  status=没有打开其他计算机上的文件: \\server\share\x.c
+  status=不支持打开这种链接: calc:
+  calc:
+  不支持打开这种链接
+## the mouse without a program that asks for it: selection
+  held=0 sel=[elect]
+  held=0 sel=[elect]
+## the modes a program sets
+  ?1000h -> mouse=1
+  ?1002h -> mouse=2
+  ?1003h -> mouse=3
+  ?1003l -> mouse=0
+  ?1000h -> mouse=1
+  ?1000l -> mouse=0
+## marked links through a pseudo console
+  https://example.com/through
+  none
+## the mouse of a program (node)
+  held=0
+  held=0 sel=[<text>]
+  0;5;3M
+  32;6;3M
+  32;7;4M
+  0;7;4m
+  2;2;2M
+  2;2;2m
+  1;2;2M
+  1;2;2m
+  16;3;3M
+  16;3;3m
+  64;4;4M
+  65;4;4M
+  65;4;4M
+  64;4;4M
+  0;6;6M
+  0;6;6m
+  0;<last>;<last>M
+  0;<last>;<last>m
+  35;8;8M
+  held=0 sel=[]
+## the end
+  ended: 0

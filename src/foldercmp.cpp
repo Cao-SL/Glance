@@ -1,4 +1,5 @@
 #include "foldercmp.h"
+#include "diffseq.h"
 
 #include <shlwapi.h>
 #include <shobjidl.h>
@@ -7,6 +8,8 @@
 #include "commands.h"
 #include "files.h"
 #include "fswatch.h"
+#include "imagecmp.h"
+#include "imageview.h"
 #include "localhistory.h"
 #include "netio.h"
 #include "settings.h"
@@ -1148,6 +1151,14 @@ void FolderCompareView::Open(int row, bool pin) {
   bool full = ln.empty() || rn.empty() || IEq(ln, rn);
   wstring ll = full ? lp : Join(ln, e.rel), rl = full ? rp : Join(rn, e.rel);
   wstring title = PathName(e.rel) + L" (左 ↔ 右)", key = L"foldercmp:" + Lower(lp) + L"|" + Lower(rp);
+  if (IsImagePath(e.rel)) {
+    imgcmp::Spec s;
+    s.title = title, s.leftLabel = ll, s.rightLabel = rl, s.key = L"img:" + key;
+    s.watch = {lp, rp};
+    s.left = imgcmp::FileReader(lp), s.right = imgcmp::FileReader(rp);
+    s.focus = pin, s.preview = !pin;
+    return void(imgcmp::Open(std::move(s)));
+  }
   auto reload = [lp, rp](string& a, string& b) {
     netio::TestDelay(IsNetworkPath(lp) ? lp : rp);
     return ReadText(lp, a) && ReadText(rp, b);
@@ -1172,6 +1183,31 @@ void FolderCompareView::Open(int row, bool pin) {
   string l, rt;
   if (!ReadText(lp, l) || !ReadText(rp, rt)) return failed(!IsFile(lp) || !IsFile(rp));
   setUp(g_wb->OpenCompare(title, l, rt, ll, rl, key, rp, pin, !pin));
+}
+
+// (the files that differ, as the list shows them: of the binary ones only images can be compared)
+bool FolderCompareView::NearDiff(const wstring& key, int dir, diffseq::Step& out) {
+  if (!res_) return false;
+  auto keyOf = [&](const Entry& e) { return L"foldercmp:" + Lower(Join(left_, e.rel)) + L"|" + Lower(Join(right_, e.rel)); };
+  std::vector<int> items;
+  int at = -1;
+  for (auto& r : rows_) {
+    if (r.entry < 0 || r.entry >= (int)res_->entries.size()) continue;
+    const Entry& e = res_->entries[r.entry];
+    if (e.kind != kDiff || (e.binary && !imgcmp::Comparable(e.rel)) || e.error) continue;
+    if (keyOf(e) == key) at = (int)items.size();
+    items.push_back(r.entry);
+  }
+  if (at < 0 || at + dir < 0 || at + dir >= (int)items.size()) return false;
+  const Entry& e = res_->entries[items[at + dir]];
+  out.name = PathName(e.rel), out.path = Join(right_, e.rel), out.key = keyOf(e);
+  out.index = at + dir + 1, out.total = (int)items.size();
+  out.open = [this, key = out.key] {  // (the list may have been made again meanwhile)
+    for (int i = 0; i < (int)rows_.size(); i++)
+      if (int k = rows_[i].entry; k >= 0 && res_ && L"foldercmp:" + Lower(Join(left_, res_->entries[k].rel)) + L"|" + Lower(Join(right_, res_->entries[k].rel)) == key)
+        return Open(i, false);
+  };
+  return true;
 }
 
 void FolderCompareView::OpenSide(int entry, bool right) {

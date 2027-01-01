@@ -1,10 +1,13 @@
 #include "diffview.h"
+#include "diffseq.h"
 
 #include <ILexer.h>
 
+#include <bit>
 #include <regex>
 
 #include "chrome.h"
+#include "commands.h"
 #include "files.h"
 #include "hunk.h"
 #include "lang/service.h"
@@ -21,6 +24,10 @@ enum { TIMER_AUTOSCROLL = 1, TIMER_HOVER = 2 };  // (2: diffnav.cpp)
 constexpr size_t kMaxLayoutChars = 10000;
 // Below this width (DIPs) two columns are too cramped: the view switches to inline automatically.
 constexpr float kNarrowW = 600;
+constexpr float kSpaceBtnW = 380;  // narrower than this, the header has no button for ignoring white space
+constexpr wchar_t kSpaceIcon = 0xEB7D;  // codicon "whitespace"
+// Pairing the lines of replaced blocks by likeness: at most this many pairs of lines are compared for one comparison.
+constexpr int64_t kMaxPairs = 1000000;
 // Syntax colouring: a side larger than this stays plain (the editor's kLexLimit); up to kSynSyncBytes of text to
 // lex is done right away (no flash of plain text while typing in a "compare with saved"), more in the background.
 constexpr size_t kSynMaxBytes = 8u << 20;
@@ -31,7 +38,11 @@ constexpr uint64_t kFindBudgetMs = 250;
 
 std::function<std::vector<DiffExtraAction>(const Doc*)> g_diffExtraActions;
 
-DiffView::DiffView() { inlinePref_ = settings::GetBool(L"diff", L"inline", false); }
+DiffView::DiffView() {
+  inlinePref_ = settings::GetBool(L"diff", L"inline", false);
+  ignoreSpace_ = settings::GetBool(L"diff", L"ignoreWhitespace", false);
+  wrap_ = settings::GetBool(L"diff", L"wordWrap", false);
+}
 
 // (posted: an action may replace or close the comparison this view shows)
 void DiffView::RunExtra(int i) {
@@ -101,7 +112,8 @@ static void AddRange(std::vector<std::pair<int, int>>& out, int a, int b) {
 
 // Changed character ranges of two paired lines: token LCS (common token prefix/suffix trimmed first). Returns
 // nothing when the lines have too little in common for highlighting to help (the line tint says enough).
-static void IntraDiff(const wstring& a, const wstring& b, std::vector<std::pair<int, int>>& ra,
+// ignoreSpace: only as much white space instead of other is no difference, nor is any at the ends of the lines.
+static void IntraDiff(const wstring& a, const wstring& b, bool ignoreSpace, std::vector<std::pair<int, int>>& ra,
                       std::vector<std::pair<int, int>>& rb) {
   ra.clear(), rb.clear();
   if (a == b) return;
@@ -111,27 +123,38 @@ static void IntraDiff(const wstring& a, const wstring& b, std::vector<std::pair<
   int na = (int)ta.size() - 1, nb = (int)tb.size() - 1;
   auto tokA = [&](int i) { return std::wstring_view(a).substr(ta[i], ta[i + 1] - ta[i]); };
   auto tokB = [&](int i) { return std::wstring_view(b).substr(tb[i], tb[i + 1] - tb[i]); };
+  auto same = [&](int i, int j) {
+    return tokA(i) == tokB(j) || (ignoreSpace && TokClass(a[ta[i]]) == 1 && TokClass(b[tb[j]]) == 1);
+  };
   int pre = 0;
-  while (pre < na && pre < nb && tokA(pre) == tokB(pre)) pre++;
+  while (pre < na && pre < nb && same(pre, pre)) pre++;
   int suf = 0;
-  while (suf < na - pre && suf < nb - pre && tokA(na - 1 - suf) == tokB(nb - 1 - suf)) suf++;
+  while (suf < na - pre && suf < nb - pre && same(na - 1 - suf, nb - 1 - suf)) suf++;
   int ma = na - pre - suf, mb = nb - pre - suf;
   std::vector<char> keepA(na, 1), keepB(nb, 1);  // 1: token is common to both lines
   for (int i = pre; i < pre + ma; i++) keepA[i] = 0;
   for (int i = pre; i < pre + mb; i++) keepB[i] = 0;
+  auto ends = [&] {
+    if (!ignoreSpace) return;
+    if (na && TokClass(a[ta[0]]) == 1) keepA[0] = 1;
+    if (na && TokClass(a[ta[na - 1]]) == 1) keepA[na - 1] = 1;
+    if (nb && TokClass(b[tb[0]]) == 1) keepB[0] = 1;
+    if (nb && TokClass(b[tb[nb - 1]]) == 1) keepB[nb - 1] = 1;
+  };
   if (ma > 0 && mb > 0 && (int64_t)ma * mb <= 250000) {
     // LCS over the middle tokens; lengths fit in 16 bits because min(ma, mb) <= 500
     std::vector<uint16_t> dp((size_t)(ma + 1) * (mb + 1), 0);
     auto D = [&](int i, int j) -> uint16_t& { return dp[(size_t)i * (mb + 1) + j]; };
     for (int i = ma - 1; i >= 0; i--)
       for (int j = mb - 1; j >= 0; j--)
-        D(i, j) = tokA(pre + i) == tokB(pre + j) ? D(i + 1, j + 1) + 1 : std::max(D(i + 1, j), D(i, j + 1));
+        D(i, j) = same(pre + i, pre + j) ? D(i + 1, j + 1) + 1 : std::max(D(i + 1, j), D(i, j + 1));
     for (int i = 0, j = 0; i < ma && j < mb;) {
-      if (tokA(pre + i) == tokB(pre + j)) keepA[pre + i] = keepB[pre + j] = 1, i++, j++;
+      if (same(pre + i, pre + j)) keepA[pre + i] = keepB[pre + j] = 1, i++, j++;
       else if (D(i + 1, j) >= D(i, j + 1)) i++;
       else j++;
     }
   }
+  ends();
   // too little in common (ignoring whitespace): no intra-line highlight
   auto common = [](const wstring& s, const std::vector<int>& t, const std::vector<char>& keep, int& total) {
     int c = 0;
@@ -186,8 +209,20 @@ static wstring Elide(const wstring& s, float w, IDWriteTextFormat* f) {
   return L"…" + s.substr(s.size() - lo);
 }
 
-static std::vector<std::pair<int, int>> AlignHunk(const std::vector<std::string_view>& L,
-                                                  const std::vector<std::string_view>& R, const linediff::Hunk& h);
+int DiffView::MapSpaceCol(const wstring& a, const wstring& b, int col) {
+  auto space = [](wchar_t c) { return c == L' ' || (c >= L'\t' && c <= L'\r'); };
+  col = std::clamp(col, 0, (int)a.size());
+  int n = 0;
+  for (int i = 0; i < col; i++) n += !space(a[i]);
+  size_t j = 0;
+  for (; j < b.size() && n > 0; j++) n -= !space(b[j]);
+  if (col < (int)a.size() && !space(a[col]))
+    while (j < b.size() && space(b[j])) j++;
+  return (int)j;
+}
+
+static std::vector<std::pair<int, int>> AlignHunk(const std::vector<std::string_view>& L, const std::vector<std::string_view>& R,
+                                                  const linediff::Hunk& h, int64_t& pairs);
 
 // ---------------------------------------------------------------- model
 void DiffView::SetDoc(DocPtr d) {
@@ -195,7 +230,7 @@ void DiffView::SetDoc(DocPtr d) {
     if (doc_ && doc_->diffVersion != version_) Refresh();
     return;
   }
-  if (doc_) saved_[doc_.get()] = {scrollY_, scrollX_, curHunk_, selSide_, anchor_.row, anchor_.col, caret_.row, caret_.col};
+  if (doc_) saved_[doc_.get()] = {TopRow(), scrollY_ - RowY(TopRow()), scrollX_, curHunk_, selSide_, anchor_.row, anchor_.col, caret_.row, caret_.col};
   doc_ = std::move(d);
   anchor_ = caret_ = {};
   selSide_ = 1;
@@ -212,6 +247,8 @@ void DiffView::SetDoc(DocPtr d) {
     for (int s = 0; s < 2; s++) fm_[s].clear(), fmIdx_[s].clear();
     matches_.clear();
     curMatch_ = -1;
+    spaceRows_ = 0;
+    SizeRows();
     ClearCaches();
     ClearHover();
     syms_[0].reset(), syms_[1].reset();
@@ -227,7 +264,7 @@ void DiffView::SetDoc(DocPtr d) {
   if (it != saved_.end()) {
     curHunk_ = std::min(it->second.hunk, (int)hunks_.size() - 1);
     if (curHunk_ < 0 && !hunks_.empty()) curHunk_ = 0;
-    ScrollToY(it->second.scrollY);
+    Keep({it->second.topRow, it->second.topOff});
     ScrollToX(it->second.scrollX);
     int last = std::max(0, (int)rows_.size() - 1);  // the texts may have changed meanwhile
     selSide_ = it->second.side;
@@ -240,12 +277,23 @@ void DiffView::SetDoc(DocPtr d) {
     if (BodyH() >= lineH_) Reveal(hunkRows_[0].first, hunkRows_[0].second);
     else pendingFirst_ = true;
   }
+  Land();
   if (findOn_) {
     SyncCurMatch();
     ReportFind();
   }
   Invalidate();
   Changed();
+}
+
+// Opened by going on from another file: at the end that was come from, also when it was seen before
+void DiffView::Land() {
+  int at = diffseq::Landing(doc_.get());
+  if (!at || hunks_.empty()) return;
+  curHunk_ = at > 0 ? 0 : (int)hunks_.size() - 1;
+  anchor_ = caret_ = {hunkRows_[curHunk_].first, 0};
+  if (BodyH() >= lineH_) Reveal(hunkRows_[curHunk_].first, hunkRows_[curHunk_].second);
+  else pendingFirst_ = at > 0;
 }
 
 void DiffView::Forget(Doc* d) {
@@ -255,7 +303,8 @@ void DiffView::Forget(Doc* d) {
 
 void DiffView::Refresh() {
   if (!doc_) return;
-  double sy = scrollY_, sx = scrollX_;
+  const Top top = TopNow();
+  double sx = scrollX_;
   // the current change follows its position in the new version (changes may have appeared above it)
   int oldB0 = curHunk_ >= 0 && curHunk_ < (int)hunks_.size() ? hunks_[curHunk_].b0 : -1;
   Pos a = anchor_, c = caret_;
@@ -268,7 +317,7 @@ void DiffView::Refresh() {
   a.row = std::min(a.row, last), c.row = std::min(c.row, last);
   // keep the selection only when it still fits the rows (columns are clamped when used)
   anchor_ = a, caret_ = c;
-  ScrollToY(sy);
+  Keep(top);
   ScrollToX(sx);
   if (pendingDoc_ == doc_.get() && pendingB0_ >= 0) {
     // after a hunk action: the change that followed the one acted on becomes current (the last one at the end)
@@ -279,11 +328,11 @@ void DiffView::Refresh() {
     if (curHunk_ >= 0) {
       auto [r0, r1] = hunkRows_[curHunk_];
       anchor_ = caret_ = {r0, 0};
-      int top = TopRow(), vis = VisibleRows();
-      if (r0 < top || r0 >= top + vis - 1) Reveal(r0, r1);
+      if (r0 < TopRow() || r0 >= EndRow() - 1) Reveal(r0, r1);
     }
     pendingDoc_ = nullptr;
   }
+  Land();  // (the same tab taken for another file)
   hoverHunk_ = hoverAct_ = -1;
   if (findOn_) {
     SyncCurMatch();
@@ -317,23 +366,43 @@ void DiffView::Rebuild() {
   R_ = split(rightText_);
   crlfL_ = leftText_.find("\r\n") != string::npos;
   crlfR_ = rightText_.find("\r\n") != string::npos;
-  hunks_ = linediff::Hunks(L_, R_, 2000);
-  align_.clear();
-  for (auto& h : hunks_) align_.push_back(AlignHunk(L_, R_, h));
-  added_ = removed_ = 0;
-  for (auto& h : hunks_) added_ += h.b1 - h.b0, removed_ += h.a1 - h.a0;
-  identical_ = hunks_.empty();
-  eolOnly_ = identical_ && leftText_ != rightText_;
   tabWidth_ = std::clamp(doc_->tabWidth, 1, 16);
   if (fmt_) fmt_->SetIncrementalTabStop(charW_ * tabWidth_);
   maxCols_ = 0;
   for (auto& l : L_) maxCols_ = std::max(maxCols_, DisplayCols(l, tabWidth_));
   for (auto& l : R_) maxCols_ = std::max(maxCols_, DisplayCols(l, tabWidth_));
-  ClearCaches();
+  cols_[0].clear(), cols_[1].clear();
+  Compare();
   diffMs_ = (int)(NowMs() - t0);
   StartSyntax(&oldL, &oldR);
   if (findOn_) SearchTexts();
   BuildRows();
+}
+
+void DiffView::Compare() {
+  if (ignoreSpace_) {
+    string storeL, storeR;
+    hunks_ = linediff::Hunks(linediff::SqueezeSpace(L_, storeL), linediff::SqueezeSpace(R_, storeR));
+  } else {
+    hunks_ = linediff::Hunks(L_, R_);
+  }
+  align_.clear();
+  int64_t pairs = kMaxPairs;
+  for (auto& h : hunks_) align_.push_back(AlignHunk(L_, R_, h, pairs));
+  added_ = removed_ = 0;
+  for (auto& h : hunks_) added_ += h.b1 - h.b0, removed_ += h.a1 - h.a0;
+  identical_ = hunks_.empty();
+  spaceRows_ = 0;
+  if (ignoreSpace_) {
+    int i = 0, j = 0;
+    auto same = [&](int a1) {
+      for (; i < a1; i++, j++) spaceRows_ += L_[i] != R_[j];
+    };
+    for (auto& h : hunks_) same(h.a0), i = h.a1, j = h.b1;
+    same((int)L_.size());
+  }
+  eolOnly_ = identical_ && !spaceRows_ && leftText_ != rightText_;
+  ClearCaches();
 }
 
 void DiffView::ClearCaches() {
@@ -366,12 +435,14 @@ static float Similarity(const std::vector<uint16_t>& a, const std::vector<uint16
 
 // Pairs the lines of a replaced block for display: similar lines (e.g. an edited line after some removed ones) end
 // up on the same row; the rest of each stretch between such pairs is paired in order, extra lines stand alone.
-// Returns (old, new) line pairs in display order, -1 for "no line".
-static std::vector<std::pair<int, int>> AlignHunk(const std::vector<std::string_view>& L,
-                                                  const std::vector<std::string_view>& R, const linediff::Hunk& h) {
+// Returns (old, new) line pairs in display order, -1 for "no line". `pairs`: how many more lines may be compared with
+// each other (a rewritten file has thousands of blocks); once they are used up, blocks are paired in order.
+static std::vector<std::pair<int, int>> AlignHunk(const std::vector<std::string_view>& L, const std::vector<std::string_view>& R,
+                                                  const linediff::Hunk& h, int64_t& pairs) {
   int n = h.a1 - h.a0, m = h.b1 - h.b0;
   std::vector<std::pair<int, int>> anchors;  // matched (old, new) pairs, increasing
-  if (n > 0 && m > 0 && n != m && (int64_t)n * m <= 40000) {
+  if (n > 0 && m > 0 && n != m && (int64_t)n * m <= std::min<int64_t>(40000, pairs)) {
+    pairs -= (int64_t)n * m;
     std::vector<std::vector<uint16_t>> ba(n), bb(m);
     for (int i = 0; i < n; i++) ba[i] = Bigrams(L[h.a0 + i]);
     for (int j = 0; j < m; j++) bb[j] = Bigrams(R[h.b0 + j]);
@@ -436,6 +507,7 @@ void DiffView::BuildRows() {
     li = h.a1, ri = h.b1;
   }
   same((int)L_.size());
+  SizeRows();
   if (findOn_) BuildMatchRows();
 }
 
@@ -447,6 +519,13 @@ bool DiffView::UpdateMode() {
 }
 
 void DiffView::ChangeMode(bool inl) {
+  Relayout([&] {
+    inline_ = inl;
+    BuildRows();
+  });
+}
+
+void DiffView::Relayout(const std::function<void()>& change) {
   // keep the line at the top of the view in place
   int side = 1, line = -1;
   double within = 0;
@@ -455,7 +534,7 @@ void DiffView::ChangeMode(bool inl) {
     const Row& r = rows_[top];
     if (r.r >= 0) line = r.r;
     else side = 0, line = r.l;
-    within = scrollY_ - top * (double)lineH_;
+    within = scrollY_ - RowY(top);
   }
   // the current find match stays current (and selected) in the other layout
   int mSide = -1, mLine = -1, mA = 0, mB = 0;
@@ -463,23 +542,23 @@ void DiffView::ChangeMode(bool inl) {
     const RMatch& m = matches_[curMatch_];
     if (LineOf(rows_[m.row], m.col, &mLine, &mSide)) mA = m.a, mB = m.b;
   }
-  inline_ = inl;
-  BuildRows();
+  change();
   anchor_ = caret_ = {};
   selSide_ = 1;
-  if (line >= 0) {
-    int row = RowForLine(side, line);
-    scrollY_ = row * (double)lineH_ + within;
-  }
-  ScrollToY(scrollY_);
+  if (line >= 0) Keep({RowForLine(side, line), within});
+  else ScrollToY(scrollY_);
   curMatch_ = -1;
   if (findOn_ && mSide >= 0) {
     // the row showing that line: side-by-side it is in its own column; inline, an unchanged old line is shown
-    // as its (identical) new line
-    for (int ri = RowForLine(mSide, mLine); ri >= 0 && ri < (int)rows_.size(); ri++) {
-      const Row& r = rows_[ri];
-      if ((mSide == 0 ? r.l : r.r) != mLine) break;
-      int col = inline_ ? 0 : mSide;
+    // as its new line (the same but for white space, when that is ignored)
+    const int ri = RowForLine(mSide, mLine);
+    if (ri < (int)rows_.size() && (mSide == 0 ? rows_[ri].l : rows_[ri].r) == mLine) {
+      int col = inline_ ? 0 : mSide, i = -1, s = mSide;
+      LineOf(rows_[ri], col, &i, &s);
+      if (s != mSide && L_[mLine] != R_[i]) {
+        const wstring from = Widen(L_[mLine]), to = Widen(R_[i]);
+        mA = MapSpaceCol(from, to, mA), mB = MapSpaceCol(from, to, mB);
+      }
       for (int j = MatchAt(ri, col); j < (int)matches_.size() && matches_[j].row == ri && matches_[j].col == col; j++)
         if (matches_[j].a == mA && matches_[j].b == mB) {
           selSide_ = col;
@@ -487,12 +566,56 @@ void DiffView::ChangeMode(bool inl) {
           caret_ = {ri, mB};
           curMatch_ = j;
         }
-      break;
     }
   }
   if (findOn_) ReportFind();
   Invalidate();
   Changed();
+}
+
+void DiffView::SetIgnoreSpace(bool on) {
+  if (ignoreSpace_ == on) return;
+  settings::SetBool(L"diff", L"ignoreWhitespace", on);
+  if (!doc_) {
+    ignoreSpace_ = on;
+    return;
+  }
+  // the change that is current afterwards is the one nearest to the one before, and the caret stays in its line
+  const int oldB0 = curHunk_ >= 0 && curHunk_ < (int)hunks_.size() ? hunks_[curHunk_].b0 : 0;
+  int side = -1, line = 0, col = 0;
+  CaretPlace(side, line, col);
+  hoverHunk_ = hoverAct_ = -1;
+  Relayout([&] {
+    ignoreSpace_ = on;
+    curHunk_ = -1;
+    Compare();
+    BuildRows();
+  });
+  for (int k = 0; k < (int)hunks_.size(); k++)
+    if (curHunk_ < 0 || std::abs(hunks_[k].b0 - oldB0) < std::abs(hunks_[curHunk_].b0 - oldB0)) curHunk_ = k;
+  if (side >= 0 && curMatch_ < 0) {
+    selSide_ = inline_ ? 0 : side;
+    anchor_ = caret_ = {RowForLine(side, line - 1), 0};
+  }
+  if (g_wb)
+    g_wb->Notify(!on          ? wstring(L"已显示空白差异")
+                 : spaceRows_ ? Format(L"已忽略空白差异：%d 行仅空白不同，按未更改显示", spaceRows_)
+                              : wstring(L"已忽略空白差异：没有仅空白不同的行"));
+  Changed();
+}
+
+void DiffView::SetWrap(bool on) {
+  if (wrap_ == on) return;
+  settings::SetBool(L"diff", L"wordWrap", on);
+  const Top top = TopNow();
+  wrap_ = on;
+  if (!doc_) return;
+  ClearCaches();
+  ClearHover();
+  SizeRows();
+  Keep(top);
+  ScrollToX(0);
+  Invalidate();
 }
 
 void DiffView::SetInline(bool on) {
@@ -506,6 +629,7 @@ void DiffView::SetInline(bool on) {
 
 void DiffView::ApplyZoom(int zoom) {
   float oldH = lineH_;
+  const Top top = TopNow();
   fontSize_ = 14.f * std::clamp(10.5f + zoom, 6.f, 40.f) / 10.5f;
   auto make = [&] {
     auto f = gfx::MakeFormat(gfx::MonoFont(), fontSize_, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, true);
@@ -531,8 +655,8 @@ void DiffView::ApplyZoom(int zoom) {
   fmt_->SetIncrementalTabStop(charW_ * tabWidth_);
   ClearCaches();
   ClearHover();
-  if (oldH > 0) scrollY_ = scrollY_ / oldH * lineH_;
-  ScrollToY(scrollY_);
+  SizeRows();
+  Keep({top.row, oldH > 0 ? top.off / oldH * lineH_ : 0});
   ScrollToX(scrollX_);
   Invalidate();
 }
@@ -552,8 +676,112 @@ float DiffView::ActW() const {
   return n ? std::round(6 + n * BtnW() + (n - 1) * 2 + 4) : 0.f;
 }
 
+double DiffView::RowY(int row) const {
+  if (rowLines_.empty()) return row * (double)lineH_;
+  int64_t n = 0;
+  for (int i = std::clamp(row, 0, (int)rowLines_.size()); i > 0; i -= i & -i) n += rowSums_[i];
+  return n * (double)lineH_;
+}
+
+float DiffView::RowH(int row) const {
+  return row >= 0 && row < (int)rowLines_.size() ? rowLines_[row] * lineH_ : lineH_;
+}
+
+int DiffView::RowAtY(double y) const {
+  const int n = (int)rows_.size();
+  if (y < 0) return -1;
+  int64_t line = (int64_t)std::floor(y / lineH_);
+  if (rowLines_.empty()) return (int)std::min<int64_t>(line, n);
+  int row = 0;  // the most rows that take up no more than `line` lines
+  for (int step = (int)std::bit_floor((unsigned)n); step; step >>= 1)
+    if (row + step <= n && rowSums_[row + step] <= line) row += step, line -= rowSums_[row];
+  return row;
+}
+
+int DiffView::TopRow() const { return rowLines_.empty() ? (int)(scrollY_ / lineH_) : std::clamp(RowAtY(scrollY_), 0, (int)rows_.size() - 1); }
+
+int DiffView::EndRow() const {
+  if (rowLines_.empty()) return TopRow() + VisibleRows();
+  return std::max(TopRow() + 1, std::min(RowAtY(scrollY_ + BodyH() - lineH_) + 1, (int)rows_.size()));
+}
+
+float DiffView::WrapW() const { return std::max(charW_ * 10, std::floor(TextW() - charW_)); }
+
+void DiffView::SizeRows() {
+  if (!wrap_ || rows_.empty()) {
+    rowLines_ = {}, rowSums_ = {}, cols_[0] = {}, cols_[1] = {};
+    wrapW_ = 0;
+    return;
+  }
+  if (const float w = WrapW(); w != wrapW_) layouts_.clear(), wrapW_ = w;
+  for (int s = 0; s < 2; s++) {
+    auto& lines = s ? R_ : L_;
+    if (cols_[s].size() == lines.size()) continue;
+    cols_[s].resize(lines.size());
+    for (size_t i = 0; i < lines.size(); i++) cols_[s][i] = std::min(DisplayCols(lines[i], tabWidth_), (int)kMaxLayoutChars * 2);
+  }
+  // lines break between words: a few columns stay empty at the end of each
+  const int per = (int)(wrapW_ / charW_ + 0.01f), full = std::max(1, per - 3);
+  auto need = [&](int s, int line) {
+    const int c = line < 0 ? 0 : cols_[s][line];
+    return c <= per ? 1 : (c + full - 1) / full;
+  };
+  const int n = (int)rows_.size();
+  rowLines_.resize(n), rowSums_.assign(n + 1, 0);
+  for (int i = 0; i < n; i++) {
+    const Row& r = rows_[i];
+    rowLines_[i] = !inline_ ? std::max(need(0, r.l), need(1, r.r)) : r.kind == Del ? need(0, r.l) : need(1, r.r);
+    rowSums_[i + 1] = rowLines_[i];
+  }
+  for (int i = 1; i <= n; i++)
+    if (const int up = i + (i & -i); up <= n) rowSums_[up] += rowSums_[i];
+}
+
+bool DiffView::MeasureRow(int row) {
+  int lines = 1;
+  for (int side = 0; side < (inline_ ? 1 : 2); side++) {
+    int line, s;
+    if (!LineOf(rows_[row], side, &line, &s)) continue;
+    LineLayout* ll = Layout(s, line);
+    if (ll->synStamp != synStamp_ && !synBrush_.empty()) StyleLayout(ll, s, line);  // (bold may be wider)
+    lines = std::max(lines, ll->lines);
+  }
+  const int more = lines - rowLines_[row];
+  if (!more) return false;
+  rowLines_[row] = lines;
+  for (int i = row + 1; i < (int)rowSums_.size(); i += i & -i) rowSums_[i] += more;
+  return true;
+}
+
+// Wrapping: the rows that come into view are measured, and when some are not as tall as thought, the view is placed
+// again: the row stays where it was asked for, what is above and below it gives way.
+void DiffView::Place(int row, double pos, bool end) {
+  if (rows_.empty()) return SetScrollY(0);
+  double y = 0;
+  for (int i = 0; i < 100; i++) {
+    y = std::clamp(end ? MaxScrollY() : RowY(row) - pos, 0.0, MaxScrollY());
+    if (rowLines_.empty()) break;
+    bool changed = false;
+    const int last = std::min(RowAtY(y + BodyH()), (int)rows_.size() - 1);
+    for (int r = std::max(0, RowAtY(y)); r <= last; r++) changed |= MeasureRow(r);
+    if (!changed) break;
+  }
+  SetScrollY(y);
+}
+
+void DiffView::Keep(const Top& t) {
+  const double h = RowH(t.row);
+  Place(t.row, t.off < h ? -t.off : 1 - h);  // (a row that is lower now: its last line)
+}
+
 void DiffView::ScrollToY(double y) {
-  y = std::clamp(y, 0.0, MaxScrollY());
+  // a step from here is measured from the row at the top, a jump from the row it leads to: rows above that turn out
+  // taller or lower than thought do not move the text on screen
+  int row = rows_.empty() ? 0 : std::abs(y - scrollY_) <= 2 * BodyH() ? TopRow() : std::clamp(RowAtY(y), 0, (int)rows_.size() - 1);
+  Place(row, RowY(row) - y);
+}
+
+void DiffView::SetScrollY(double y) {
   // whole device pixels: text drawn at fractional offsets looks blurry while scrolling
   double px = dpi / 96.0;
   y = std::round(y * px) / px;
@@ -577,13 +805,18 @@ void DiffView::ScrollToX(double x) {
 
 void DiffView::Reveal(int row0, int row1) {
   int vis = VisibleRows();
-  int h = std::max(1, row1 - row0);
+  int h = std::max(1, (int)std::lround((RowY(row1) - RowY(row0)) / lineH_));  // in lines
   int context = h + 6 <= vis ? std::max(3, (vis - h) / 3) : 3;
-  ScrollToY((row0 - context) * (double)lineH_);
+  Place(row0, context * (double)lineH_);
 }
 
 void DiffView::Resized() {
   UpdateMode();
+  if (wrap_ && WrapW() != wrapW_) {
+    const Top top = TopNow();
+    SizeRows();
+    Keep(top);
+  }
   if (pendingFirst_ && BodyH() >= lineH_ && !hunkRows_.empty()) {
     pendingFirst_ = false;
     int h = std::max(0, curHunk_);
@@ -622,7 +855,18 @@ DiffView::LineLayout* DiffView::Layout(int side, int line) {
     ll.text.resize(n);
     ll.truncated = true;
   }
-  gfx::DW()->CreateTextLayout(ll.text.c_str(), (UINT32)ll.text.size(), fmt_.Get(), 1e6f, lineH_, &ll.layout);
+  if (wrap_) {
+    int skip = 0, cols = 0;
+    for (; skip < (int)ll.text.size() && (ll.text[skip] == L' ' || ll.text[skip] == L'\t'); skip++)
+      cols += ll.text[skip] == L'\t' ? tabWidth_ - cols % tabWidth_ : 1;
+    // (deep indentation in a narrow column would leave no room; white space alone does not wrap)
+    // Tabs further on stand where they do in the whole line, so the indentation must end at a tab stop then.
+    const bool stops = cols % tabWidth_ == 0 || ll.text.find(L'\t', skip) == wstring::npos;
+    if (stops && cols * charW_ <= wrapW_ * 0.6f && skip < (int)ll.text.size()) ll.skip = skip, ll.indent = cols * charW_;
+  }
+  gfx::DW()->CreateTextLayout(ll.text.c_str() + ll.skip, (UINT32)ll.text.size() - ll.skip, fmt_.Get(),
+                              wrap_ ? wrapW_ - ll.indent : 1e6f, lineH_, &ll.layout);
+  if (wrap_ && ll.layout) ll.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
   LineLayout* p = &layouts_.emplace(key, std::move(ll)).first->second;
   // colours need brushes of the render target: before the first paint the layout is styled when drawn
   if (!synBrush_.empty()) StyleLayout(p, side, line);
@@ -630,6 +874,7 @@ DiffView::LineLayout* DiffView::Layout(int side, int line) {
     DWRITE_TEXT_METRICS m{};
     p->layout->GetMetrics(&m);
     p->width = m.widthIncludingTrailingWhitespace;
+    p->lines = wrap_ ? std::max(1, (int)m.lineCount) : 1;
     maxLineW_ = std::max(maxLineW_, p->width);
   }
   return p;
@@ -832,7 +1077,7 @@ bool DiffView::SynRuns(int side, int line, size_t units, bool truncated, std::ve
 void DiffView::StyleLayout(LineLayout* ll, int side, int line) {
   ll->synStamp = synStamp_;
   if (!ll->layout) return;
-  UINT32 n = (UINT32)ll->text.size();
+  UINT32 n = (UINT32)ll->text.size(), skip = (UINT32)ll->skip;
   bool was = ll->styled;
   if (was) {
     ll->layout->SetDrawingEffect(nullptr, {0, n});
@@ -844,8 +1089,9 @@ void DiffView::StyleLayout(LineLayout* ll, int side, int line) {
   if (!synBrush_.empty() && SynRuns(side, line, n, ll->truncated, runs)) {
     for (auto& r : runs) {
       const SynColor& p = pal_[r.style];
-      if (!p.on || r.b <= r.a) continue;
-      DWRITE_TEXT_RANGE tr{r.a, r.b - r.a};
+      if (!p.on || r.b <= std::max(r.a, skip)) continue;
+      const uint32_t from = std::max(r.a, skip);
+      DWRITE_TEXT_RANGE tr{from - skip, r.b - from};
       if (synBrush_[r.style]) ll->layout->SetDrawingEffect(synBrush_[r.style].Get(), tr);
       if (p.bold) ll->layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, tr);
       if (p.italic) ll->layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, tr);
@@ -856,6 +1102,7 @@ void DiffView::StyleLayout(LineLayout* ll, int side, int line) {
     DWRITE_TEXT_METRICS m{};
     ll->layout->GetMetrics(&m);
     ll->width = m.widthIncludingTrailingWhitespace;
+    ll->lines = wrap_ ? std::max(1, (int)m.lineCount) : 1;
     maxLineW_ = std::max(maxLineW_, ll->width);
   }
 }
@@ -868,19 +1115,81 @@ const DiffView::Intra& DiffView::IntraFor(int l, int r) {
   Intra in;
   std::vector<std::pair<int, int>> ra, rb;
   wstring a = Widen(L_[l]), b = Widen(R_[r]);
-  if (a.size() <= 20000 && b.size() <= 20000) IntraDiff(a, b, ra, rb);
+  if (a.size() <= 20000 && b.size() <= 20000) IntraDiff(a, b, ignoreSpace_, ra, rb);
   for (auto& p : ra) in.left.push_back({p.first, p.second});
   for (auto& p : rb) in.right.push_back({p.first, p.second});
   return intra_.emplace(key, std::move(in)).first->second;
 }
 
-float DiffView::XOfCol(LineLayout* ll, int col) const {
-  if (!ll || !ll->layout || col <= 0) return 0;
-  if (col >= (int)ll->text.size()) return ll->width;
-  FLOAT x = 0, y = 0;
+void DiffView::PointOfCol(LineLayout* ll, int col, float& x, float& y) const {
+  x = y = 0;
+  if (!ll || !ll->layout || col <= 0) return;
+  const int n = (int)ll->text.size();
+  if (col < ll->skip) {  // in the indentation, which only spaces and tabs are
+    int cols = 0;
+    for (int i = 0; i < col; i++) cols += ll->text[i] == L'\t' ? tabWidth_ - cols % tabWidth_ : 1;
+    x = cols * charW_;
+    return;
+  }
+  if (!wrap_ && col >= n) return void(x = ll->width);
+  FLOAT fx = 0, fy = 0;
   DWRITE_HIT_TEST_METRICS m{};
-  ll->layout->HitTestTextPosition((UINT32)col, FALSE, &x, &y, &m);
-  return x;
+  if (col >= n) ll->layout->HitTestTextPosition((UINT32)(n - ll->skip - 1), TRUE, &fx, &fy, &m);
+  else ll->layout->HitTestTextPosition((UINT32)(col - ll->skip), FALSE, &fx, &fy, &m);
+  x = ll->indent + fx;
+  if (wrap_) y = std::round(fy / lineH_) * lineH_;
+}
+
+int DiffView::ColOfPoint(LineLayout* ll, float x, float y, bool* inside, bool* trailing) const {
+  if (inside) *inside = false;
+  if (trailing) *trailing = false;
+  if (!ll || !ll->layout) return 0;
+  y = std::clamp(y, 0.f, ll->lines * lineH_ - 1);
+  if (x < ll->indent && y < lineH_) {  // the indentation (below it: the start of the line there)
+    int cols = 0;
+    for (int i = 0; i < ll->skip; i++) {
+      const int w = ll->text[i] == L'\t' ? tabWidth_ - cols % tabWidth_ : 1;
+      if (x < (cols + w) * charW_) {
+        const bool t = x >= (cols + w * 0.5f) * charW_;
+        if (inside) *inside = x >= 0;
+        if (trailing) return *trailing = t, i;
+        return i + t;
+      }
+      cols += w;
+    }
+  }
+  BOOL tr = FALSE, in = FALSE;
+  DWRITE_HIT_TEST_METRICS m{};
+  ll->layout->HitTestPoint(x - ll->indent, (std::floor(y / lineH_) + 0.5f) * lineH_, &tr, &in, &m);
+  if (inside) *inside = in;
+  const int col = ll->skip + (int)m.textPosition;
+  if (trailing) return *trailing = tr, std::min(col, (int)ll->text.size());
+  return std::clamp(col + (tr ? (int)m.length : 0), 0, (int)ll->text.size());
+}
+
+void DiffView::Rects(LineLayout* ll, int a, int b, const std::function<void(float, float, float)>& f) const {
+  float xa, ya, xb, yb;
+  PointOfCol(ll, a, xa, ya), PointOfCol(ll, b, xb, yb);
+  if (!wrap_ || ll->lines == 1 || b <= a) return f(xa, xb, ya);
+  a = std::max(a, ll->skip);
+  b = std::min(b, (int)ll->text.size());
+  if (b <= a) return f(xa, xb, ya);  // (within the indentation, or beyond the text)
+  std::vector<DWRITE_HIT_TEST_METRICS> m(ll->lines + 4);
+  UINT32 n = 0;
+  HRESULT hr = ll->layout->HitTestTextRange(a - ll->skip, b - a, 0, 0, m.data(), (UINT32)m.size(), &n);
+  if (hr == E_NOT_SUFFICIENT_BUFFER) {
+    m.resize(n);
+    hr = ll->layout->HitTestTextRange(a - ll->skip, b - a, 0, 0, m.data(), n, &n);
+  }
+  if (FAILED(hr)) return;
+  // one per line (runs of other fonts and directions come apart)
+  for (UINT32 i = 0; i < n;) {
+    const float y = std::round(m[i].top / lineH_) * lineH_;
+    float x0 = m[i].left, x1 = m[i].left + m[i].width;
+    for (i++; i < n && std::round(m[i].top / lineH_) * lineH_ == y; i++)
+      x0 = std::min(x0, m[i].left), x1 = std::max(x1, m[i].left + m[i].width);
+    f(y == ya ? std::min(xa, ll->indent + x0) : ll->indent + x0, ll->indent + x1, y);
+  }
 }
 
 int DiffView::RowLen(int row, int side) const {
@@ -892,27 +1201,19 @@ int DiffView::RowLen(int row, int side) const {
   return (int)self->Layout(s, line)->text.size();
 }
 
-int DiffView::ColAt(int row, int side, float x) {
+int DiffView::ColAt(int row, int side, float x, float y) {
   int line, s;
-  if (row < 0 || row >= (int)rows_.size()) return 0;
-  const std::string_view* t = LineOf(rows_[row], side, &line, &s);
-  if (!t) return 0;
-  LineLayout* ll = Layout(s, line);
-  if (!ll->layout) return 0;
-  BOOL trailing = FALSE, inside = FALSE;
-  DWRITE_HIT_TEST_METRICS m{};
-  ll->layout->HitTestPoint(x - TextX(side) + (float)scrollX_, lineH_ / 2, &trailing, &inside, &m);
-  int col = (int)m.textPosition + (trailing ? (int)m.length : 0);
-  return std::clamp(col, 0, (int)ll->text.size());
+  if (row < 0 || row >= (int)rows_.size() || !LineOf(rows_[row], side, &line, &s)) return 0;
+  return ColOfPoint(Layout(s, line), x - TextX(side) + (float)scrollX_, y);
 }
 
 bool DiffView::HitTest(float x, float y, int& side, Pos& p, bool keepSide) {
   if (rows_.empty()) return false;
   double ay = y - BodyTop() + scrollY_;
-  p.row = std::clamp((int)std::floor(ay / lineH_), 0, (int)rows_.size() - 1);
+  p.row = std::clamp(RowAtY(ay), 0, (int)rows_.size() - 1);
   side = inline_ ? 0 : keepSide ? selSide_ : (x >= ColW() ? 1 : 0);
   if (!inline_ && keepSide) x = std::clamp(x, side * ColW() + GutterW(side), side * ColW() + ColW());
-  p.col = ColAt(p.row, side, x);
+  p.col = ColAt(p.row, side, x, (float)(ay - RowY(p.row)));
   return true;
 }
 
@@ -953,8 +1254,8 @@ void DiffView::Changed() {
 // ---------------------------------------------------------------- navigation & commands
 void DiffView::NextChange(int dir) {
   int n = (int)hunks_.size();
-  if (!n) return;
-  int top = TopRow(), bottom = top + VisibleRows();
+  if (!n) return void(diffseq::AtEnd(doc_.get(), version_, dir, true));
+  int top = TopRow(), bottom = EndRow();
   bool curVisible = curHunk_ >= 0 && curHunk_ < n && hunkRows_[curHunk_].first < bottom && hunkRows_[curHunk_].second > top;
   int h;
   if (curVisible) {
@@ -974,6 +1275,7 @@ void DiffView::NextChange(int dir) {
         break;
       }
   }
+  if ((h < 0 || h >= n) && diffseq::AtEnd(doc_.get(), version_, dir, false)) return;  // on to the next file
   h = ((h % n) + n) % n;  // wraps around at either end, like VS Code
   curHunk_ = h;
   anchor_ = caret_ = {hunkRows_[h].first, 0};
@@ -1044,8 +1346,7 @@ void DiffView::GotoLine(int line) {
   selSide_ = inline_ ? 0 : 1;
   anchor_ = caret_ = {row, 0};
   SetCurHunkFromRow(row);
-  int vis = VisibleRows();
-  ScrollToY((row - vis / 2) * (double)lineH_);
+  Place(row, VisibleRows() / 2 * (double)lineH_);
   ScrollToX(0);
   Invalidate();
   Changed();
@@ -1106,6 +1407,9 @@ void DiffView::ShowMenu(int hunk, const At& at) {
   AppendMenuW(m, MF_STRING | (hunks_.empty() ? MF_GRAYED : 0), 3, L"下一处更改\tF7");
   AppendMenuW(m, MF_STRING | (hunks_.empty() ? MF_GRAYED : 0), 4, L"上一处更改\tShift+F7");
   AppendMenuW(m, MF_STRING | (inline_ ? MF_CHECKED : 0) | (W() < kNarrowW ? MF_GRAYED : 0), 5, L"内联视图");
+  AppendMenuW(m, MF_STRING | (wrap_ ? MF_CHECKED : 0), 7, L"自动换行\tAlt+Z");
+  AppendMenuW(m, MF_STRING | (ignoreSpace_ ? MF_CHECKED : 0), 8,
+              (L"忽略空白差异" + (spaceRows_ ? Format(L"（%d 行仅空白不同）", spaceRows_) : wstring())).c_str());
   // actions on the change under the mouse (greyed when the click was not on one)
   HunkAct acts[2];
   int n = HunkSlots(acts);
@@ -1130,6 +1434,7 @@ void DiffView::ShowMenu(int hunk, const At& at) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 6, L"在此行打开文件\tEnter");
   }
+  if (doc_ && !doc_->diffPath.empty() && !rows_.empty()) AppendMenuW(m, MF_STRING, 9, L"添加审阅批注...\tCtrl+Alt+N");
   std::vector<DiffExtraAction> extra = g_diffExtraActions && doc_ ? g_diffExtraActions(doc_.get()) : std::vector<DiffExtraAction>{};
   if (!extra.empty()) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1148,6 +1453,9 @@ void DiffView::ShowMenu(int hunk, const At& at) {
     case 4: NextChange(-1); break;
     case 5: SetInline(!inline_); break;
     case 6: OpenAtCaret(); break;
+    case 9: cmds::Run(L"notes.add"); break;
+    case 7: SetWrap(!wrap_); break;
+    case 8: SetIgnoreSpace(!ignoreSpace_); break;
     case 10: case 11:
       // the menu loop may have let the comparison refresh: act only on the change that was clicked
       if (doc_.get() == doc && version_ == ver) RunHunk(acts[cmd - 10], hunk);
@@ -1188,23 +1496,27 @@ void DiffView::PaintHeader(Canvas& c) {
   c.Fill(0, 0, W(), hh, t.tabActiveBg);
   c.Line(0, hh - 0.5f, W(), hh - 0.5f, t.border);
   auto* f = gfx::Fmt(gfx::Role::UI);
-  // buttons (right): previous, next, inline toggle
+  // buttons (right): previous, next, ignore white space, inline toggle
   float bw = 24, by = (hh - bw) / 2;
   float x = W() - 8 - bw;
   btn_[2] = {x, by, bw, bw};
+  btn_[3] = {};
+  if (W() >= kSpaceBtnW) btn_[3] = {x -= bw + 2, by, bw, bw};
   btn_[1] = {x - bw - 2, by, bw, bw};
   btn_[0] = {x - 2 * bw - 4, by, bw, bw};
   bool narrow = W() < kNarrowW;
-  const wchar_t glyph[3] = {ic::ArrowUp, ic::ArrowDown, inline_ ? ic::Split : ic::ListFlat};
-  for (int i = 0; i < 3; i++) {
+  const wchar_t glyph[4] = {ic::ArrowUp, ic::ArrowDown, inline_ ? ic::Split : ic::ListFlat, kSpaceIcon};
+  for (int i = 0; i < 4; i++) {
+    if (btn_[i].w <= 0) continue;
     bool disabled = (i < 2 && hunks_.empty()) || (i == 2 && narrow);
-    if (hoverBtn_ == i && !disabled) c.FillRound(btn_[i].x, btn_[i].y, bw, bw, 4, t.hover);
+    if (i == 3 && ignoreSpace_) c.FillRound(btn_[i].x, btn_[i].y, bw, bw, 4, Alpha(t.accent, 0.35f));  // (as the find bar's)
+    else if (hoverBtn_ == i && !disabled) c.FillRound(btn_[i].x, btn_[i].y, bw, bw, 4, t.hover);
     c.Icon(glyph[i], btn_[i].x + bw / 2, btn_[i].y + bw / 2, disabled ? t.fgDisabled : t.fg);
   }
   // counts: "+N −M  ·  2 / 5"
   float rx = btn_[0].x - 10;
   wstring nav = doc_->diffLoading ? L"正在读取…"
-                : identical_ ? L"无更改"
+                : identical_ ? (spaceRows_ ? L"仅空白不同" : L"无更改")
                 : curHunk_ >= 0 ? Format(L"%d / %d", curHunk_ + 1, (int)hunks_.size())
                                 : Format(L"%d 处更改", (int)hunks_.size());
   float nw = gfx::TextWidth(nav, f);
@@ -1217,6 +1529,16 @@ void DiffView::PaintHeader(Canvas& c) {
     rx -= dw + 8;
     c.Text(add, rx - aw, 0, aw + 2, hh, t.gitAdded, f);
     rx -= aw + 14;
+    // what is not shown as changed, where the labels leave room (the button's tip and the menu say it as well)
+    if (spaceRows_) {
+      wstring more = Format(L"另有 %d 行仅空白不同", spaceRows_);
+      float mw = gfx::TextWidth(more, f), lw = gfx::TextWidth(doc_->diffRightLabel, f) + 24;
+      if (inline_) lw = 2 * std::max(lw, gfx::TextWidth(doc_->diffLeftLabel, f) + 24) + 14;  // (each has half of the room)
+      if (rx - mw - 14 > (inline_ ? 0 : ColW()) + lw) {
+        c.Text(more, rx - mw, 0, mw + 2, hh, t.fgMuted, f);
+        rx -= mw + 14;
+      }
+    }
   }
   // labels: old over the left column, new over the right one (inline: both halves of the free space)
   float mid = inline_ ? std::floor((8 + rx) / 2) : ColW();
@@ -1255,17 +1577,20 @@ void DiffView::PaintOverview(Canvas& c) {
   float tx = W() - 14, ty = BodyTop(), th = BodyH();
   vbar_.w = 14;
   vbar_.SetTrack(tx, ty, th);
-  vbar_.total = rows_.size() * (double)lineH_;
+  vbar_.total = ContentH();
   vbar_.page = th;
   vbar_.pos = scrollY_;
   c.Line(tx + 0.5f, ty, tx + 0.5f, ty + th + HBarH(), Alpha(t.border, 0.6f));
   if (!rows_.empty() && th > 0) {
-    double scale = th / (double)rows_.size();
+    double scale = th / ContentH();
+    float drawn = ty;  // (a rewritten file has more changes than the bar has pixels)
     for (int k = 0; k < (int)hunks_.size(); k++) {
       auto& h = hunks_[k];
       D2D1_COLOR_F col = h.a0 == h.a1 ? t.gitAdded : h.b0 == h.b1 ? t.gitDeleted : t.gitModified;
-      float y0 = ty + (float)(hunkRows_[k].first * scale), y1 = ty + (float)(hunkRows_[k].second * scale);
+      float y0 = ty + (float)(RowY(hunkRows_[k].first) * scale), y1 = ty + (float)(RowY(hunkRows_[k].second) * scale);
       if (y1 - y0 < 2) y1 = y0 + 2;
+      if (k != curHunk_ && y1 < drawn + 0.5f) continue;
+      drawn = std::max(drawn, y1);
       c.Fill(tx + 3, y0, 8, y1 - y0, Alpha(col, k == curHunk_ ? 1.f : 0.75f));
     }
   }
@@ -1298,6 +1623,12 @@ void DiffView::Paint(Canvas& c) {
   if ((doc_->lang && doc_->lang->lexer ? doc_->lang : nullptr) != synLang_) StartSyntax(&leftText_, &rightText_);
   EnsurePalette();
   EnsureBrushes(c);
+  if (wrap_) {  // the rows in view as they are now (colours came in, the gutter grew)
+    const Top at = TopNow();
+    if (WrapW() != wrapW_) SizeRows();
+    Keep(at);
+  }
+  PlaceNotes();
   PaintHeader(c);
   if (identical_) {
     float y = HeaderH();
@@ -1306,7 +1637,9 @@ void DiffView::Paint(Canvas& c) {
     bool loading = doc_->diffLoading;  // (OpenCompareSoon: the texts are being read from a network path)
     c.Icon(loading ? ic::Sync : ic::Info, 20, y + BannerH() / 2, t.accent, gfx::Role::IconSmall);
     wstring msg = loading ? L"正在读取…（网络位置）"
-                  : rows_.empty() ? L"两个版本都是空的" : eolOnly_ ? L"两个版本内容相同（仅行尾序列不同）" : L"两个版本内容相同";
+                  : rows_.empty() ? L"两个版本都是空的"
+                  : spaceRows_    ? Format(L"两个版本只有空白不同（%d 行），已忽略。点击此处显示差异", spaceRows_)
+                  : eolOnly_ ? L"两个版本内容相同（仅行尾序列不同）" : L"两个版本内容相同";
     c.Text(msg, 34, y, W() - 40, BannerH(), t.fg);
   }
   float top = BodyTop(), bh = BodyH(), colW = ColW();
@@ -1325,24 +1658,24 @@ void DiffView::Paint(Canvas& c) {
   bool hasSel = HasSelection();
   c.PushClip(0, top, ContentW(), bh);
   if (!rows_.empty()) {
-    int first = std::max(0, (int)(scrollY_ / lineH_));
-    int last = std::min((int)rows_.size() - 1, (int)((scrollY_ + bh) / lineH_));
+    int first = std::max(0, RowAtY(scrollY_));
+    int last = std::min((int)rows_.size() - 1, RowAtY(scrollY_ + bh));
     for (int ri = first; ri <= last; ri++) {
       const Row& row = rows_[ri];
-      float y = top + (float)(ri * (double)lineH_ - scrollY_);
+      float y = top + (float)(RowY(ri) - scrollY_), rowH = RowH(ri);
       int cols = inline_ ? 1 : 2;
       for (int side = 0; side < cols; side++) {
         float x0 = side * colW, gw = GutterW(side), strip = StripW(side);
         int line = -1, s = 0;
         const std::string_view* text = LineOf(row, side, &line, &s);
         if (!text) {
-          PaintHatch(c, x0, y, colW, lineH_, ri * (double)lineH_);
+          PaintHatch(c, x0, y, colW, rowH, RowY(ri));
           continue;
         }
         bool removed = row.kind != Same && s == 0, addedL = row.kind != Same && s == 1;
-        if (removed) c.Fill(x0, y, colW, lineH_, delBg);
-        else if (addedL) c.Fill(x0, y, colW, lineH_, addBg);
-        if (row.hunk >= 0 && row.hunk == curHunk_) c.Fill(x0, y, 3, lineH_, t.accent);
+        if (removed) c.Fill(x0, y, colW, rowH, delBg);
+        else if (addedL) c.Fill(x0, y, colW, rowH, addBg);
+        if (row.hunk >= 0 && row.hunk == curHunk_) c.Fill(x0, y, 3, rowH, t.accent);
         // line numbers (inline: old and new) and the +/- sign
         auto num = [&](int n, float nx, bool active) {
           if (n < 0) return;
@@ -1351,9 +1684,9 @@ void DiffView::Paint(Canvas& c) {
         };
         bool caretRow = ri == caret_.row && (inline_ || side == selSide_) && HasFocus();
         if (inline_) {
-          num(row.l, x0 + strip, caretRow);
-          num(row.r, x0 + strip + numW, caretRow);
-        } else {
+          if (!PaintNote(c, 0, row.l, x0 + strip, y, numW, rowH)) num(row.l, x0 + strip, caretRow);
+          if (!PaintNote(c, 1, row.r, x0 + strip + numW, y, numW, rowH)) num(row.r, x0 + strip + numW, caretRow);
+        } else if (!PaintNote(c, side, line, x0 + strip, y, numW, rowH)) {
           num(line, x0 + strip, caretRow);
         }
         if (removed || addedL) {
@@ -1363,8 +1696,9 @@ void DiffView::Paint(Canvas& c) {
         }
         // text area
         float tx = x0 + gw;
-        c.PushClip(tx, y, colW - gw, lineH_);
+        c.PushClip(tx, y, colW - gw, rowH);
         LineLayout* ll = Layout(s, line);
+        if (c.rec) c.Said((removed ? L"删除: " : addedL ? L"添加: " : L"") + ll->text, tx, y, colW - gw, rowH);
         if (ll->synStamp != synStamp_) StyleLayout(ll, s, line);
         float ox = tx - (float)scrollX_;
         int pl = -1, pr = -1;  // intra-line pair
@@ -1373,8 +1707,9 @@ void DiffView::Paint(Canvas& c) {
         if (pl >= 0 && pr >= 0) {
           const Intra& in = IntraFor(pl, pr);
           for (auto& r : s == 0 ? in.left : in.right) {
-            float xa = XOfCol(ll, r.a), xb = XOfCol(ll, r.b);
-            c.Fill(ox + xa, y, std::max(1.f, xb - xa), lineH_, s == 0 ? delStrong : addStrong);
+            Rects(ll, r.a, r.b, [&](float xa, float xb, float ly) {
+              c.Fill(ox + xa, y + ly, std::max(1.f, xb - xa), lineH_, s == 0 ? delStrong : addStrong);
+            });
           }
         }
         // find matches (the current one is drawn over the selection, which it normally is)
@@ -1383,26 +1718,32 @@ void DiffView::Paint(Canvas& c) {
         for (int j = m0; j < m1; j++) {
           const RMatch& m = matches_[j];
           if (j == curMatch_ || m.a >= (int)ll->text.size()) continue;
-          float xa = XOfCol(ll, m.a), xb = XOfCol(ll, m.b);
-          c.Fill(ox + xa, y, std::max(2.f, xb - xa), lineH_, findCol);
+          Rects(ll, m.a, m.b, [&](float xa, float xb, float ly) { c.Fill(ox + xa, y + ly, std::max(2.f, xb - xa), lineH_, findCol); });
         }
         if (hasSel && (inline_ || side == selSide_) && ri >= sa.row && ri <= sb.row) {
           int ca = ri == sa.row ? sa.col : 0;
           int cb = ri == sb.row ? sb.col : (int)ll->text.size();
-          float xa = XOfCol(ll, ca), xb = XOfCol(ll, cb) + (ri != sb.row ? charW_ * 0.6f : 0);
-          if (xb > xa) c.Fill(ox + xa, y, xb - xa, lineH_, selCol);
+          float ex = 0, ey = 0;
+          PointOfCol(ll, cb, ex, ey);
+          Rects(ll, ca, cb, [&](float xa, float xb, float ly) {
+            if (ri != sb.row && ly == ey) xb = std::max(xb, ex) + charW_ * 0.6f;  // the line end is selected too
+            if (xb > xa) c.Fill(ox + xa, y + ly, xb - xa, lineH_, selCol);
+          });
         }
         if (curMatch_ >= m0 && curMatch_ < m1 && matches_[curMatch_].a < (int)ll->text.size()) {
           const RMatch& m = matches_[curMatch_];
-          float xa = XOfCol(ll, m.a), xb = XOfCol(ll, m.b), w = std::max(2.f, xb - xa);
-          c.Fill(ox + xa, y, w, lineH_, curFindCol);
-          c.Stroke(ox + xa + 0.5f, y + 0.5f, w - 1, lineH_ - 1, curFindLine);
+          Rects(ll, m.a, m.b, [&](float xa, float xb, float ly) {
+            const float w = std::max(2.f, xb - xa);
+            c.Fill(ox + xa, y + ly, w, lineH_, curFindCol);
+            c.Stroke(ox + xa + 0.5f, y + ly + 0.5f, w - 1, lineH_ - 1, curFindLine);
+          });
         }
         if (link_.row == ri && link_.side == side) {  // (as the editor's: a line just below the baseline)
-          float xa = XOfCol(ll, link_.a), xb = XOfCol(ll, link_.b), ly = y + std::round(lineH_ * 0.8f) + 2;
-          c.Fill(ox + xa, ly, xb - xa, 1, Hex(t.synLink));
+          Rects(ll, link_.a, link_.b, [&](float xa, float xb, float ly) {
+            c.Fill(ox + xa, y + ly + std::round(lineH_ * 0.8f) + 2, xb - xa, 1, Hex(t.synLink));
+          });
         }
-        if (ll->layout) c.rt->DrawTextLayout({ox, y}, ll->layout.Get(), fg.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        if (ll->layout) c.rt->DrawTextLayout({ox + ll->indent, y}, ll->layout.Get(), fg.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         c.PopClip();
       }
     }
@@ -1429,6 +1770,7 @@ void DiffView::Paint(Canvas& c) {
 
 // ---------------------------------------------------------------- input
 HCURSOR DiffView::CursorAt(float x, float y) {
+  if (spaceRows_ && identical_ && y >= HeaderH() && y < BodyTop()) return LoadCursor(nullptr, IDC_HAND);
   if (vbar_.Hit(x, y) || y < BodyTop() || y >= BodyTop() + BodyH()) return LoadCursor(nullptr, IDC_ARROW);
   int k, slot;
   if (HitHunkBtn(x, y, k, slot) || link_.row >= 0) return LoadCursor(nullptr, IDC_HAND);
@@ -1492,16 +1834,19 @@ void DiffView::MouseDown(float x, float y, int b, unsigned mods, bool dbl) {
       Invalidate();
       return RunExtra(0);
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
       auto& r = btn_[i];
       if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
         if (i == 0) NextChange(-1);
         else if (i == 1) NextChange(1);
+        else if (i == 3) return SetIgnoreSpace(!ignoreSpace_);
         else if (W() >= kNarrowW) SetInline(!inline_);
       }
     }
     return;
   }
+  if (y < BodyTop() && identical_ && spaceRows_) return SetIgnoreSpace(false);  // (the banner says so)
+  if (NoteClick(x, y)) return;
   if (vbar_.Down(x, y)) {
     ScrollToY(vbar_.pos);
     Capture(true);
@@ -1561,7 +1906,10 @@ void DiffView::MouseMove(float x, float y, unsigned mods) {
   lastX_ = x, lastY_ = y;
   HoverMove(x, y, mods);
   if (vbar_.dragging) {
-    if (vbar_.Move(x, y)) ScrollToY(vbar_.pos);
+    if (vbar_.Move(x, y)) {
+      if (vbar_.pos >= vbar_.Max() - 0.5) Place(0, 0, true);  // (the end, however tall the rows there turn out)
+      else ScrollToY(vbar_.pos);
+    }
     return;
   }
   if (hdrag_) {
@@ -1584,7 +1932,7 @@ void DiffView::MouseMove(float x, float y, unsigned mods) {
   }
   int hb = -1;
   if (y < HeaderH())
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
       if (x >= btn_[i].x && x < btn_[i].x + btn_[i].w && y >= btn_[i].y && y < btn_[i].y + btn_[i].h) hb = i;
   bool xh = xbtn_.w > 0 && y < HeaderH() && x >= xbtn_.x && x < xbtn_.x + xbtn_.w && y >= xbtn_.y && y < xbtn_.y + xbtn_.h;
   if (xh != xhot_) {
@@ -1598,7 +1946,9 @@ void DiffView::MouseMove(float x, float y, unsigned mods) {
     hoverBtn_ = hb;
     Invalidate();
     static const wchar_t* tips[] = {L"上一处更改 (Shift+F7)", L"下一处更改 (F7)", nullptr};
-    if (hb == 2) {
+    if (hb == 3) {
+      ShowTip(hwnd, !ignoreSpace_ ? wstring(L"忽略空白差异") : spaceRows_ ? Format(L"显示空白差异（已忽略：%d 行仅空白不同）", spaceRows_) : wstring(L"显示空白差异（没有仅空白不同的行）"));
+    } else if (hb == 2) {
       ShowTip(hwnd, W() < kNarrowW ? L"窗口较窄，已自动使用内联视图" : inline_ ? L"并排显示" : L"内联显示");
     } else if (hb >= 0) {
       ShowTip(hwnd, tips[hb]);
@@ -1606,6 +1956,7 @@ void DiffView::MouseMove(float x, float y, unsigned mods) {
       HideTip();
     }
   }
+  NoteHover(x, y);
   // hunk under the mouse (shows its action buttons) and the action button under it
   if (!selecting_ && !vbar_.dragging) {
     int hk = y >= BodyTop() && y < BodyTop() + BodyH() && x < ContentW() ? HunkAtY(y) : -1;
@@ -1708,7 +2059,7 @@ bool DiffView::KeyDown(UINT vk, unsigned mods) {
       ScrollToX(0);
       return true;
     case VK_END:
-      if (ctrl) ScrollToY(MaxScrollY());
+      if (ctrl) Place(0, 0, true);
       else ScrollToX(MaxScrollX());
       return true;
     case VK_F7: NextChange(shift ? -1 : 1); return true;
@@ -1812,17 +2163,22 @@ wstring DiffView::HunkLabel(HunkAct a, bool tip, bool lines) const {
   return {};
 }
 
+bool DiffView::RowUnder(float y, int& row) const {
+  if (y < BodyTop() || y >= BodyTop() + BodyH()) return false;
+  row = RowAtY(y - BodyTop() + scrollY_);
+  return row >= 0 && row < (int)rows_.size();
+}
+
 int DiffView::HunkAtY(float y) const {
   if (rows_.empty()) return -1;
-  double ay = y - BodyTop() + scrollY_;
-  int row = (int)std::floor(ay / lineH_);
+  int row = RowAtY(y - BodyTop() + scrollY_);
   return row >= 0 && row < (int)rows_.size() ? rows_[row].hunk : -1;
 }
 
 bool DiffView::HunkBtnRect(int k, int slot, float& x, float& y, float& w, float& h) const {
   if (k < 0 || k >= (int)hunkRows_.size() || ActW() <= 0) return false;
   w = BtnW(), h = BtnH();
-  float rowY = BodyTop() + (float)(hunkRows_[k].first * (double)lineH_ - scrollY_);
+  float rowY = BodyTop() + (float)(RowY(hunkRows_[k].first) - scrollY_);
   x = (inline_ ? 0 : ColW()) + 6 + slot * (w + 2);
   y = rowY + std::floor((lineH_ - h) / 2);
   return true;
@@ -2255,12 +2611,17 @@ void DiffView::GoToMatch(int i) {
   anchor_ = {m.row, m.a};
   caret_ = {m.row, m.b};
   SetCurHunkFromRow(m.row);
-  double rowY = m.row * (double)lineH_;
-  if (rowY < scrollY_ || rowY + lineH_ > scrollY_ + BodyH()) ScrollToY((m.row - VisibleRows() / 2) * (double)lineH_);
   int line, s;
-  if (LineOf(rows_[m.row], m.col, &line, &s)) {
+  float xa = 0, xb = 0, ya = 0, yb = 0;
+  const bool shown = LineOf(rows_[m.row], m.col, &line, &s);
+  if (shown) {
     LineLayout* ll = Layout(s, line);
-    float xa = XOfCol(ll, m.a), xb = XOfCol(ll, m.b), tw = std::max(1.f, ColW() - GutterW(m.col) - 4);
+    PointOfCol(ll, m.a, xa, ya), PointOfCol(ll, m.b, xb, yb);
+  }
+  double rowY = RowY(m.row) + ya;
+  if (rowY < scrollY_ || rowY + lineH_ > scrollY_ + BodyH()) Place(m.row, VisibleRows() / 2 * (double)lineH_ - ya);
+  if (shown) {
+    float tw = std::max(1.f, ColW() - GutterW(m.col) - 4);
     if (xa < scrollX_ || xb > scrollX_ + tw) ScrollToX(xb - xa < tw * 0.6f ? xa - tw / 3 : xa - charW_ * 2);
   }
   Invalidate();
@@ -2330,11 +2691,11 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     CaretInfo(line, col, sc, sl);
     return Format(L"rows=%d hunks=%d cur=%d added=%d removed=%d identical=%d eolOnly=%d inline=%d pref=%d top=%d "
                   L"scrollY=%.0f scrollX=%.0f maxX=%.0f lineH=%.0f side=%d caret=%d:%d anchor=%d:%d line=%lld sel=%lld "
-                  L"layouts=%d diffMs=%d paintMs=%d w=%.0f loading=%d",
+                  L"layouts=%d diffMs=%d paintMs=%d w=%.0f loading=%d wrap=%d space=%d spaceRows=%d maxY=%.0f",
                   (int)rows_.size(), (int)hunks_.size(), curHunk_, added_, removed_, identical_, eolOnly_, inline_,
                   inlinePref_, TopRow(), scrollY_, scrollX_, MaxScrollX(), lineH_, selSide_, caret_.row, caret_.col,
                   anchor_.row, anchor_.col, (long long)line, (long long)sc, (int)layouts_.size(), diffMs_, paintMs_, W(),
-                  (int)(doc_ && doc_->diffLoading));
+                  (int)(doc_ && doc_->diffLoading), wrap_, ignoreSpace_, spaceRows_, MaxScrollY());
   };
   auto nums = [&] {
     std::vector<float> v;
@@ -2357,10 +2718,11 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
       wstring t = m.b <= (int)w.size() ? w.substr(m.a, m.b - m.a) : L"";
       s += Format(L" row=%d colside=%d side=%d line=%d col=%d len=%d text=[%s] sel=%d:%d-%d:%d top=%d visible=%d", m.row,
                   m.col, sd, line + 1, m.a + 1, m.b - m.a, t.c_str(), anchor_.row, anchor_.col, caret_.row, caret_.col,
-                  TopRow(), m.row >= TopRow() && m.row < TopRow() + VisibleRows());
+                  TopRow(), m.row >= TopRow() && m.row < EndRow());
     }
     return s;
   };
+  if (op == L"diff.notes") return NotesText();
   if (op == L"diff.find") {  // diff.find <text>: opens the find bar with that query (find only)
     if (!findBar) return L"error: no find bar";
     findBar->SetCanReplace(false);
@@ -2441,6 +2803,26 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     else if (arg == L"side") SetInline(false);
     else SetInline(!inline_);
     return info();
+  }
+  if (op == L"diff.wrap" || op == L"diff.space") {  // diff.wrap on|off: word wrap; diff.space on|off: ignore white space
+    if (op == L"diff.wrap") SetWrap(arg == L"on");
+    else SetIgnoreSpace(arg == L"on");
+    return info();
+  }
+  if (op == L"diff.selftest") return linediff::SelfTest();
+  if (op == L"diff.rows") {  // diff.rows <row0> <row1>: kind, lines of each side, how many lines tall (measured) and top
+    auto v = nums();
+    const Top at = TopNow();
+    wstring out;
+    for (int i = v.size() < 2 ? 0 : (int)v[0]; v.size() > 1 && i <= (int)v[1] && i < (int)rows_.size(); i++) {
+      if (!rowLines_.empty()) MeasureRow(i);
+      const Row& r = rows_[i];
+      out += Format(L"%d %s %d/%d lines=%.0f y=%.0f%s\n", i, r.kind == Same ? L"=" : r.kind == Del ? L"-" : r.kind == Add ? L"+" : L"~",
+                    r.l + 1, r.r + 1, RowH(i) / lineH_, RowY(i) / lineH_,
+                    r.kind == Same && L_[r.l] != R_[r.r] ? L" space" : L"");
+    }
+    Keep(at);
+    return out;
   }
   if (op == L"diff.click") {  // diff.click x y [dbl] [shift] [ctrl] [right] (DIPs, relative to the view)
     auto v = nums();
@@ -2549,8 +2931,7 @@ wstring DiffView::Remote(const wstring& op, const wstring& arg) {
     if (k < 0 || k >= (int)hunks_.size()) return L"error: no hunk " + p[0];
     int slot = (int)(std::find(acts, acts + n, a) - acts);
     if (slot >= n) return L"error: no such button";
-    int top = TopRow();
-    if (hunkRows_[k].first < top || hunkRows_[k].first >= top + VisibleRows() - 1) Reveal(hunkRows_[k].first, hunkRows_[k].second);
+    if (hunkRows_[k].first < TopRow() || hunkRows_[k].first >= EndRow() - 1) Reveal(hunkRows_[k].first, hunkRows_[k].second);
     float x, y, w, h;
     if (!HunkBtnRect(k, slot, x, y, w, h)) return L"error: no buttons";
     float cx = x + w / 2, cy = y + h / 2;

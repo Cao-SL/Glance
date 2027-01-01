@@ -18,6 +18,9 @@ class DiffView;
 class Breadcrumbs;
 class StickyScroll;
 class CsvView;
+namespace imgcmp {
+class View;
+}
 struct Lang;
 
 // Size thresholds
@@ -64,6 +67,7 @@ bool Locate(const wstring& path, const wstring& owner, const Diagnostic& p, int&
 
 class EditorGroup : public Pane {
  public:
+  bool UiaByLine() const override { return false; }
   EditorGroup();
   ~EditorGroup();
   bool CreateGroup(HWND parent);
@@ -82,6 +86,7 @@ class EditorGroup : public Pane {
   std::unique_ptr<Breadcrumbs> crumbs;  // the bar under the tabs (breadcrumbs.h)
   std::unique_ptr<StickyScroll> sticky;  // pinned scope headers at the top of the text (stickyscroll.h)
   std::unique_ptr<CsvView> table;       // CSV / TSV table documents (csvview.h)
+  std::unique_ptr<imgcmp::View> imgCmp;  // DocKind::ImageCmp docs (imagecmp.h); null until the first one is shown
   void UpdateCrumbs();  // shown or hidden (the setting): the layout again
 
   void ShowDoc(const DocPtr& d, bool focus, bool preview = false);
@@ -222,6 +227,9 @@ class EditorGroup : public Pane {
   // problems in the text (diag::): looks of this view (theme, DPI, zoom, shown or hidden) and the gutter's width
   void SetupDiagStyles();
   void UpdateDiagMargin();
+  void DiffRepaint();   // what its header offers changed
+  void NotesChanged();  // the review notes (notes.h): the markers and the comparison show them
+  bool NoteDwell(int x, int y);
 
  protected:
   void Paint(Canvas& c) override;

@@ -68,9 +68,9 @@ Check 'cgo: every name' { All-Definitions $f }
 
 $f = 'src\main.rs'
 Check 'Rust: parsing and index' { Open-Sample rust; Parses rust; (G 'lang index state') -split "`n" | Select-Object -First 1 | ForEach-Object { Pick $_ @('files', 'decls') } }
-Check 'Rust: go to definition' { Question 'goToDefinition' $f @('1:shape', '3:Circle', '9:area', '17:Circle', '17:new', '19:biggest', '20:describe', '22:label') }
+Check 'Rust: go to definition' -needs $rust { Question 'goToDefinition' $f @('1:shape', '3:Circle', '9:area', '17:Circle', '17:new', '19:biggest', '20:describe', '22:label') }
 Check 'Rust: go to definition in the library' -needs $rust { Question 'goToDefinition' $f @('4:HashMap', '18:vec', '20:println', '21:new', '22:insert', '22:trim', '23:len') }
-Check 'Rust: implementations, references' {
+Check 'Rust: implementations, references' -needs $rust {
   Question 'goToImplementation' 'src\shape.rs' @('4:Shape')
   Question 'findReferences' 'src\shape.rs' @('5:area', '14:label')
 }
@@ -90,19 +90,19 @@ function Callers([string]$file, [string[]]$at) {
 }
 $f = 'src\main.rs'
 Check 'Rust macros: parsing and index' { Open-Sample rustmacro; Parses rustmacro; (G 'lang index state') -split "`n" | Select-Object -First 1 | ForEach-Object { Pick $_ @('files', 'decls') } }
-Check 'Rust macros: from a use' {
+Check 'Rust macros: from a use' -needs $rust {
   Question 'goToDefinition' $f @('31:Circle', '31:r', '33:area#1', '34:make', '36:next', '39:x')
   Question 'goToDefinition' 'src\other.rs' @('4:clone', '5:area', '5:r#2')
   Question 'findReferences' $f @('33:area', '36:next', '39:x')
 }
-Check 'Rust macros: from the macro' {
+Check 'Rust macros: from the macro' -needs $rust {
   Question 'goToDefinition' 'src\shapes.rs' @('10:$name', '10:$field', '12:area', '12:twice', '12:$field', '12:scale#2', '18:shape')
   Question 'goToImplementation' 'src\shapes.rs' @('2:Area', '3:area', '11:Area')
   Question 'findReferences' 'src\shapes.rs' @('12:area', '10:$field', '12:scale', '21:twice', '18:shape')
   Question 'goToDefinition' $f @('11:$field', '11:$field#2', '23:first#2', '23:helper', '28:Hits', '28:helper')
   Question 'findReferences' $f @('17:x', '23:make', '23:first', '24:next', '28:Hits')
 }
-Check 'Rust macros: callers' {
+Check 'Rust macros: callers' -needs $rust {
   Callers 'src\shapes.rs' @('3:area', '12:area', '21:twice')
   Callers $f @('6:helper', '17:x', '23:make', '24:next')
 }
@@ -110,7 +110,7 @@ Check 'Rust macros: hover' -needs $rust { Hover 'src\shapes.rs' @('10:$name', '1
 Check 'Rust macros: every name' -needs $rust { foreach ($n in 'main', 'shapes', 'other') { All-Definitions "src\$n.rs" } }
 # Macros called in functions: their arguments, what they declare and what they give
 Check 'Rust macros in functions: parsing' { Open-Sample rustbody; Parses rustbody }
-Check 'Rust macros in functions: from a use' {
+Check 'Rust macros in functions: from a use' -needs $rust {
   Question 'goToDefinition' $f @('12:price', '17:total', '20:y', '39:it#2', '39:price', '56:helper', '63:sum')
   Question 'findReferences' $f @('17:total', '18:y', '20:y', '37:sum', '52:kept', '55:helper')
   Question 'findReferences' 'src\shop.rs' @('5:price', '29:add')

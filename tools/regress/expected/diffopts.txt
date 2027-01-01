@@ -1,0 +1,128 @@
+## the line diff (built-in test)
+  rows=13 hunks=3 added=8 removed=7 identical=0 space=0 spaceRows=0
+  ok 806
+## 1500 separate edits in 6000 lines
+  rows=6000 hunks=1500 added=1500 removed=1500 identical=0 space=0 spaceRows=0
+  ok busy=1
+  --- a/many.txt
+  +++ b/many.txt
+  @@ -2801 +2801 @@
+  -  call_2800(old);
+  +  call_2800(new);
+  rows=6000 hunks=1499 added=1499 removed=1499 identical=0 space=0 spaceRows=0
+  git: 1499	1499	many.txt
+## ignoring white space
+  rows=13 hunks=3 added=8 removed=7 identical=0 space=0 spaceRows=0
+  status=已忽略空白差异：6 行仅空白不同，按未更改显示
+  rows=13 hunks=2 added=2 removed=1 identical=0 space=1 spaceRows=6
+  [0 a=2-2 b=2-3 rows=2-3] [1 a=8-9 b=9-10 rows=9-10]
+  0 = 1/1
+  1 = 2/2 space
+  2 + 0/3
+  3 = 3/4 space
+  4 = 4/5 space
+  5 = 5/6 space
+  6 = 6/7 space
+  7 = 7/8
+  8 = 8/9
+  9 ~ 9/10
+  10 = 10/11
+  11 = 11/12
+  12 = 12/13 space
+  rows=14 hunks=2 added=2 removed=1 identical=0 space=1 spaceRows=6
+  0 = 1/1
+  1 = 2/2 space
+  2 + 0/3
+  3 = 3/4 space
+  4 = 4/5 space
+  5 = 5/6 space
+  6 = 6/7 space
+  7 = 7/8
+  8 = 8/9
+  9 - 9/0
+  10 + 0/10
+  11 = 10/11
+  12 = 11/12
+  13 = 12/13 space
+  the caret in an old line that is shown as the new version has it: R 6:24 word=[i] name=1 sel=[]
+  an old line keeps its own text: L 5:18 word=[i] name=1 sel=[]
+## find, white space ignored
+  total=4 old=2 new=2
+  cur=4 side=1 line=6 col=26 text=[price]
+  inline: cur=2 total=2 side=1 line=6 col=26 text=[price]
+## staging takes the lines shown as changed only
+  ok busy=1
+  --- a/code.py
+  +++ b/code.py
+  @@ -9 +9 @@ def name(x):
+  -    return x.name
+  +    return x.label
+  rows=13 hunks=1 added=1 removed=0 identical=0 space=1 spaceRows=6
+  rows=2-4 side=1
+  sel=1 can=stage,discard, blocks=1 [a=2-2 b=2-3 -1/2*] btnLines=0
+  ok busy=1
+  --- a/code.py
+  +++ b/code.py
+  @@ -2,0 +3 @@ def total(items):
+  +    if items:
+  @@ -9 +10 @@ def name(x):
+  -    return x.name
+  +    return x.label
+  rows=13 hunks=0 added=0 removed=0 identical=1 space=1 spaceRows=6
+  can=
+## unstaging, white space ignored
+  rows=13 hunks=2 added=2 removed=1 identical=0 space=1 spaceRows=0
+  ok busy=1
+  --- a/code.py
+  +++ b/code.py
+  @@ -9 +9 @@ def name(x):
+  -    return x.name
+  +    return x.label
+## discarding leaves differences in white space alone
+  rows=13 hunks=1 added=1 removed=0 identical=0 space=1 spaceRows=6
+  asks: Button: 确定 / Button: 取消 / Static: 确定要丢弃此更改块吗？ /  / code.py：新增的第 3 行将被删除。 /  / 丢弃前的文件内容会先保存到本地历史，可以找回：在资源管理器中右键该文件 → 查看本地历史。
+  rows=12 hunks=0 added=0 removed=0 identical=1 space=1 spaceRows=6
+  opts\code.py: bytes as expected
+## only white space differs
+  rows=5 hunks=0 added=0 removed=0 identical=1 space=1 spaceRows=3
+  0 = 1/1
+  1 = 2/2 space
+  2 = 3/3 space
+  3 = 4/4 space
+  4 = 5/5
+  rows=5 hunks=1 added=3 removed=3 identical=0 space=0 spaceRows=0
+  [0 a=1-4 b=1-4 rows=1-4]
+  status=已显示空白差异
+## word wrap: one row per line, no scrolling sideways
+  rows=3000 hunks=2 added=3 removed=3 identical=0 space=0 spaceRows=0
+  rows=3000 hunks=2 wrap=1 maxX=0
+  the same row at the top: True
+  taller than one line: 0 7 14
+  the longer the taller: True
+  each row below the one before: True
+## word wrap: a click finds the character
+  R 8 at 1 2 3 40 120 200 300 400: done
+  L 1408 at 1 3 90 250 500: done
+  R 8 at 1 2 3 40 120 200 300 400: done
+## word wrap: selecting across lines
+  528 characters: o take sever ... ison. \nline
+## word wrap: find and go to far places
+  total=1 cur=1 line=3000 col=1 visible=1
+  total=1 cur=1 line=1401 col=3 visible=1
+  R 2500:1 word=[] name=0 sel=[] visible=1 inline=0
+  R 7:1 word=[line] name=1 sel=[] visible=1 inline=0
+  R 1500:1 word=[line] name=1 sel=[] visible=1 inline=0
+## word wrap: scrolling there and back
+  top=0 scrollY=0
+  at the end: True
+  back at the same row: True
+  the same row at the top when narrower True, larger True, at another DPI True
+## both are remembered
+  ended: 0
+  rows=3000 hunks=2 added=3 removed=3 identical=0 space=0 spaceRows=0
+  wrap=1 space=0
+  wrap=0 space=1
+  ignoreWhitespace=true
+  wordWrap=false
+## ends
+  ended: 0

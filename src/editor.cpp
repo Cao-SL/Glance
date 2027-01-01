@@ -3,6 +3,7 @@
 #include "autosave.h"
 #include "blame.h"
 #include "bookmarks.h"
+#include "notes.h"
 #include "breadcrumbs.h"
 #include "csvview.h"
 #include "stickyscroll.h"
@@ -28,6 +29,7 @@
 #include "findbar.h"
 #include "format.h"
 #include "hugeview.h"
+#include "imagecmp.h"
 #include "imageview.h"
 #include "pdfview.h"
 #include "lang/core/index.h"
@@ -302,13 +304,17 @@ bool EditorGroup::CreateGroup(HWND parent) {
   };
   pdf->onFocus = [this] { g_wb->SetActiveGroup(this); };
   table.reset(csvview::Create(this));
+  uiaName = L"标签页", huge->uiaName = L"大文件", md->uiaName = L"预览", img->uiaName = L"图片", hex->uiaName = L"十六进制";
+  pdf->uiaName = L"PDF", table->uiaName = L"表格";
   diff = std::make_unique<DiffView>();
+  diff->uiaName = L"差异";
   diff->Create(hwnd, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
   diff->onState = [this] {
     if (g_wb->ActiveGroup() == this) g_wb->UpdateStatus();
   };
   diff->onFocus = [this] { g_wb->SetActiveGroup(this); };
   crumbs = std::make_unique<Breadcrumbs>(this);
+  crumbs->uiaName = L"面包屑";
   crumbs->Create(hwnd, WS_CHILD | WS_CLIPSIBLINGS);
   find =std::make_unique<FindBar>();
   find->CreateBar(hwnd);
@@ -373,7 +379,7 @@ void EditorGroup::ConfigureSci() {
   sci(SCI_SETMARGINCURSORN, blame::kMargin, SC_CURSORARROW);
   sci(SCI_MARGINSETSTYLEOFFSET, sci(SCI_ALLOCATEEXTENDEDSTYLES, blame::kStyleCount));
   sci(SCI_SETMARGINTYPEN, kMarginDiag, SC_MARGIN_SYMBOL);
-  sci(SCI_SETMARGINMASKN, kMarginDiag, kDiagMarkMask | (1 << bookmarks::kMarker));  // problems, bookmarks
+  sci(SCI_SETMARGINMASKN, kMarginDiag, kDiagMarkMask | (1 << bookmarks::kMarker) | (1 << notes::kMarker));  // problems, bookmarks, review notes
   sci(SCI_SETMARGINWIDTHN, kMarginDiag, 0);
   sci(SCI_SETMARGINCURSORN, kMarginDiag, SC_CURSORARROW);
   sci(SCI_SETMARGINSENSITIVEN, kMarginDiag, 1);  // a click puts the caret on the line's problem
@@ -564,12 +570,13 @@ void EditorGroup::Attach(Doc* d) {
     if (attached_ != d) ShowWindow(sci.hwnd, SW_HIDE);
   });
   if (attached_ != d) LangGone();
-  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false, showPdf = false;
+  bool showSci = false, showHuge = false, showMd = false, showImg = false, showDiff = false, showHex = false, showCsv = false, showPdf = false, showCmp = false;
   if (d) {
     if (d->kind == DocKind::Diff && d->sideBySide) showDiff = true;  // its (empty) sdoc is never attached
     else if (d->kind == DocKind::Huge) showHuge = true;
     else if (d->kind == DocKind::Hex) showHex = true;
     else if (d->kind == DocKind::Pdf) showPdf = !d->loading;
+    else if (d->kind == DocKind::ImageCmp) showCmp = true;
     else if (d->kind == DocKind::Image || (d->kind == DocKind::Preview && d->svgPreview)) showImg = true;
     else if (d->kind == DocKind::Preview && d->csvTable) showCsv = true;
     else if (d->kind == DocKind::Preview) showMd = true;
@@ -582,6 +589,7 @@ void EditorGroup::Attach(Doc* d) {
       SetupDocOnce(d);
       ApplyDocLang(d);
       bookmarks::Apply(d);  // (its gutter shows them: before the margins are sized)
+      notes::ApplyMarkers(d);
       marginDigits_ = 0;
       UpdateMargin();
       if (auto st = states_.find(d); st == states_.end() || !st->second.valid) {
@@ -634,10 +642,16 @@ void EditorGroup::Attach(Doc* d) {
   pdf->Show(showPdf);
   diff->Show(showDiff);
   table->Show(showCsv);
+  if (showCmp && !imgCmp) imgCmp.reset(imgcmp::Create(this)), imgCmp->uiaName = L"图片比较";
+  if (imgCmp) {  // (hidden, it lets go of the pictures)
+    imgCmp->Show(showCmp);
+    if (!showCmp) imgCmp->SetDoc(nullptr);
+  }
   if (!showCsv) table->SetDoc(nullptr);
   if (find->IsOpen() && ((md->FindActive() && !sameMd) || (pdf->FindActive() && !samePdf) || !(showSci || showHuge || sameDiff || sameMd || samePdf))) find->Close();
   if (!showDiff && !sameMd && !samePdf) find->SetCanReplace(true);
   LayoutContent();
+  if (showCmp) imgCmp->SetDoc(g_wb->Share(d));  // (with its size known)
   if (sticky) sticky->Update(true);  // (another document, or none: the views let go of the old one)
   Invalidate();
   preview::Poke();
@@ -653,6 +667,7 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   if (op.rfind(L"crumb", 0) == 0) return crumbs->Remote(op, arg);
   if (op.rfind(L"sticky", 0) == 0) return sticky->Remote(op, arg);
   if (op.rfind(L"hex.", 0) == 0) return hex->Visible() ? hex->Remote(op.substr(4), arg) : L"error: no hex view shown";
+  if (op.rfind(L"imgcmp.", 0) == 0) return imgCmp && imgCmp->Visible() ? imgCmp->Remote(op.substr(7), arg) : L"error: no image comparison shown";
   if (op.rfind(L"pdf.", 0) == 0) return pdf->Visible() ? pdf->Remote(op.substr(4), arg) : L"error: no PDF shown";
   if (op == L"testhtml") {  // testhtml <file>|off: a CF_HTML (or plain HTML) file as the clipboard's HTML for pastemd
     if (Trim(arg).empty() || Trim(arg) == L"off") return htmlmd::SetTestHtml(false), L"ok off";
@@ -663,7 +678,7 @@ wstring EditorGroup::Remote(const wstring& op, const wstring& arg) {
   }
   if (op == L"pastemd") return htmlmd::TestMode() ? PasteMarkdown() : L"error: testhtml first (the real clipboard is not read)";
   if (op == L"md") return mdedit::Remote(*this, arg);
-  return L"error: unknown editor op " + op + L" (diff.*|conflict.*|blame.*|git.*|diag*|tones|sig|crumb*|sticky*|hex.*|testhtml file|off|pastemd|md <op>)";
+  return L"error: unknown editor op " + op + L" (diff.*|conflict.*|blame.*|git.*|diag*|tones|sig|crumb*|sticky*|hex.*|imgcmp.*|testhtml file|off|pastemd|md <op>)";
 }
 
 wstring EditorGroup::PasteMarkdown() {
@@ -933,6 +948,7 @@ void EditorGroup::LetGo(Doc* d) {
   if (hex->Current() == d) hex->SetDoc(nullptr);
   if (pdf->Current() == d) pdf->SetDoc(nullptr);
   if (table->Current() == d) table->SetDoc(nullptr);
+  if (imgCmp && imgCmp->Current() == d) imgCmp->SetDoc(nullptr);
   diff->Forget(d);
   if (huge->GetDoc() == d->huge && d->huge) huge->SetDoc(nullptr);
 }
@@ -1014,6 +1030,7 @@ void EditorGroup::FocusEditor() {
   else if (img->Current() == d && img->Visible()) img->Focus();
   else if (diff->Current() == d && diff->Visible()) diff->Focus();
   else if (table->Current() == d && table->Visible()) table->Focus();
+  else if (d->kind == DocKind::ImageCmp && imgCmp) imgCmp->Focus();
   else if (d->kind == DocKind::Preview) md->Focus();
   else if (attached_ == d) SetFocus(sci.hwnd);
   else SetFocus(hwnd);
@@ -1021,7 +1038,7 @@ void EditorGroup::FocusEditor() {
 
 bool EditorGroup::EditorFocused() const {
   HWND f = GetFocus();
-  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == pdf->hwnd || IsChild(pdf->hwnd, f) || f == diff->hwnd || f == table->hwnd || IsChild(table->hwnd, f) || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
+  return f && (f == sci.hwnd || f == huge->hwnd || f == md->hwnd || f == img->hwnd || f == hex->hwnd || f == pdf->hwnd || IsChild(pdf->hwnd, f) || f == diff->hwnd || f == table->hwnd || IsChild(table->hwnd, f) || (imgCmp && f == imgCmp->hwnd) || f == hwnd || IsChild(find->hwnd, f) || f == find->hwnd);
 }
 
 // ---------------------------------------------------------------- layout & tabs
@@ -1054,6 +1071,7 @@ void EditorGroup::LayoutContent() {
   hex->Move(0, y, w, h);
   pdf->Move(0, y, w, h);
   table->Move(0, y, w, h);
+  if (imgCmp) imgCmp->Move(0, y, w, h);
   diff->Move(0, y, w, h);
   if (find->IsOpen()) {
     float fw = std::min(find->Width(), std::max(90.f, W() - 24));  // (the bar drops parts of itself when narrow)
@@ -1068,7 +1086,7 @@ static wchar_t DocIcon(Doc* d, D2D1_COLOR_F& col) {
   col = g_theme.fgMuted;
   if (d->kind == DocKind::Preview && d->csvTable) return col = Hex(0x89D185), (wchar_t)0xEBB7;  // (codicon table)
   if (d->kind == DocKind::Preview) return col = Hex(0x519ABA), ic::OpenPreview;
-  if (d->kind == DocKind::Diff) return col = Hex(0xE2C08D), ic::Diff;
+  if (d->kind == DocKind::Diff || d->kind == DocKind::ImageCmp) return col = Hex(0xE2C08D), ic::Diff;
   if (d->kind == DocKind::Huge) return col = Hex(0xCBCB41), ic::Database;
   if (d->kind == DocKind::Hex) return col = Hex(0x8DA1B9), ic::FileBinary;
   if (d->kind == DocKind::Pdf) return col = Hex(0xE34C26), ic::FilePdf;
@@ -1435,6 +1453,7 @@ void EditorGroup::ShowEditorMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 14, L"复制引用 (@路径#行号)\tCtrl+Alt+C");
     AppendMenuW(m, MF_STRING, 15, L"把引用发送到终端\tCtrl+Alt+K");
+    AppendMenuW(m, MF_STRING, 51, L"添加审阅批注...\tCtrl+Alt+N");
     if (bookmarks::Eligible(d)) AppendMenuW(m, MF_STRING, 50, L"切换书签\tCtrl+K Ctrl+K");
     // the change at the caret and the changed lines of the selection (against the index, like the markers)
     bool onChange = OnChange(), selChange = hasSel && d->gitBaseState == 2 && !ChangePicks(false).empty();
@@ -1442,6 +1461,7 @@ void EditorGroup::ShowEditorMenu() {
       sptr_t l = sci(SCI_MARKERNEXT, sci(SCI_LINEFROMPOSITION, sci(SCI_GETSELECTIONSTART)), (1 << 20) | (1 << 21) | (1 << 22));
       selChange = l >= 0 && l <= sci(SCI_LINEFROMPOSITION, sci(SCI_GETSELECTIONEND));
     }
+    if (hasSel && d->kind == DocKind::Text && git::RepoFor(d->path)->repo) AppendMenuW(m, MF_STRING, 86, L"查找引入此代码的提交");
     if (onChange || selChange) {
       AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
       if (onChange) AppendMenuW(m, MF_STRING, 28, L"暂存此处更改");
@@ -1486,6 +1506,7 @@ void EditorGroup::ShowEditorMenu() {
     case 7: cmds::Run(L"workbench.showCommands"); break;
     case 17: cmds::Run(L"editor.copyAsMarkdown"); break;
     case 18: cmds::Run(L"compare.withClipboard"); break;
+    case 86: cmds::Run(L"git.searchSelection"); break;
     case 19: cmds::Run(L"compare.withSaved"); break;
     case 85: cmds::Run(L"file.print"); break;
     case 8: SetClipboardText(hwnd, d->path); break;
@@ -1493,6 +1514,7 @@ void EditorGroup::ShowEditorMenu() {
     case 14: cmds::Run(L"editor.copyReference"); break;
     case 15: cmds::Run(L"terminal.sendReference"); break;
     case 50: cmds::Run(L"bookmarks.toggle"); break;
+    case 51: cmds::Run(L"notes.add"); break;
     case 16: RevertChange(); break;
     // (the menu ran a message loop: these recompute the changes from the current text and index version)
     case 28: StageChangeLines(true); break;
@@ -1622,6 +1644,7 @@ void EditorGroup::OnNotify(void* p) {
     case SCN_ZOOM: UpdateMargin(true); break;
     case SCN_DWELLSTART:
       if (GetForegroundWindow() != g_mainHwnd || SigOpen()) break;
+      if (NoteDwell(n->x, n->y)) break;
       if (DiagDwell(n->x, n->y)) break;  // a problem's squiggle or gutter icon: its messages
       dwellPos_ = n->position;
       if (n->position >= 0) ShowDefinitionTip(n->position);
@@ -1631,6 +1654,7 @@ void EditorGroup::OnNotify(void* p) {
       sci(SCI_CALLTIPCANCEL);
       break;
     case SCN_MARGINCLICK:
+      if (n->margin == kMarginDiag && notes::EditAt(attached_, (int)sci(SCI_LINEFROMPOSITION, n->position))) break;
       if (n->margin == kMarginDiag) DiagGutterClick(sci(SCI_LINEFROMPOSITION, n->position));
       break;
   }
@@ -2581,7 +2605,7 @@ void EditorGroup::GotoLine(int line, int col, int len, bool focus) {
     if (focus) huge->Focus();
     return;
   }
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Image) return;
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Image || d->kind == DocKind::ImageCmp) return;
   if (d->kind == DocKind::Diff && d->sideBySide) {  // a line of the new version
     if (DiffActive()) diff->GotoLine(line);
     if (focus) FocusEditor();
@@ -2742,7 +2766,8 @@ bool EditorGroup::SaveNow(Doc* d, bool saveAs, int autoSave) {
     if (!saveAs && !autoSave && netio::HoldSave(g_wb->Share(d), 0)) return true;  // (renamed meanwhile: see below)
     return !saveAs && !autoSave && hexview::Save(d);
   }
-  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->kind == DocKind::Pdf || d->binary)
+  if (d->kind == DocKind::Preview || d->kind == DocKind::Diff || d->kind == DocKind::Image || d->kind == DocKind::Pdf ||
+      d->kind == DocKind::ImageCmp || d->binary)
     return false;
   if (autoSave && (saveAs || d->path.empty() || d->kind != DocKind::Text)) return false;  // (never asks for a name)
   if (d->loading) {  // its text is not there yet (still being read): nothing to write (never an empty file)
@@ -3105,6 +3130,7 @@ void EditorGroup::ReloadWith(Doc* d, uint64_t t, const string& data) {
   d->version++;  // (the helper view sends no change notification: caches of the text (outline, symbols) are keyed by it)
   diag::TextReplaced(d);
   bookmarks::TextReplaced(d);
+  notes::TextReplaced(d);
   d->dirty = false;
   d->diskConflict = false;  // (the disk and the buffer agree again: auto-save resumes)
   d->autoSaveFailed = UINT64_MAX;
@@ -4912,7 +4938,7 @@ void DiagApply(Doc* d, int mode) {
 // opaque square of the gutter's color: several problems on a line show the most severe (drawn last) alone.
 const std::vector<uint8_t>& DiagIconPixels(int sev, int n, bool dark, uint32_t bg) {
   static std::map<uint64_t, std::vector<uint8_t>> cache;
-  uint64_t key = ((uint64_t)bg << 32) | (uint64_t)((n * 4 + sev) * 2 + (dark ? 1 : 0));
+  uint64_t key = ((uint64_t)bg << 32) | (uint64_t)((n * 8 + sev) * 2 + (dark ? 1 : 0));
   if (auto it = cache.find(key); it != cache.end()) return it->second;
   std::vector<uint8_t>& px = cache[key];
   px.assign((size_t)n * n * 4, 0);
@@ -4928,11 +4954,11 @@ const std::vector<uint8_t>& DiagIconPixels(int sev, int n, bool dark, uint32_t b
   auto fmt = gfx::MakeFormat(L"codicon", (float)n, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, false,
                              gfx::IconCollection());
   ComPtr<ID2D1SolidColorBrush> br;
-  rt->CreateSolidColorBrush(Hex(sev == 3 ? (dark ? 0x4FA3FFu : 0x1A73E8u) : DiagColor(sev, dark)), &br);  // 3: a bookmark
+  rt->CreateSolidColorBrush(Hex(sev == 4 ? (dark ? 0xE2B34Bu : 0xA86A00u) : sev == 3 ? (dark ? 0x4FA3FFu : 0x1A73E8u) : DiagColor(sev, dark)), &br);  // 3: a bookmark, 4: a note
   if (!fmt || !br) return px;
   fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
   fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  wchar_t glyph = sev == 0 ? ic::Error : sev == 1 ? ic::Warning : sev == 2 ? ic::Info : (wchar_t)0xEAA5 /* bookmark */;
+  wchar_t glyph = sev == 0 ? ic::Error : sev == 1 ? ic::Warning : sev == 2 ? ic::Info : sev == 3 ? (wchar_t)0xEAA5 /* bookmark */ : (wchar_t)0xEA6B /* comment */;
   rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   rt->BeginDraw();
   rt->Clear(Hex(bg));
@@ -5136,16 +5162,16 @@ void EditorGroup::UpdateDiagMargin() {
   uint64_t look = (uint64_t)bg << 32 | (uint64_t)(n * 2 + (g_theme.dark ? 1 : 0));
   if (look != diagIcon_) {
     diagIcon_ = look;
-    for (int sev = 0; sev < 4; sev++) {  // (3: the bookmark, drawn over a problem's icon)
+    for (int sev = 0; sev < 5; sev++) {  // (3: the bookmark, 4: a review note, drawn over a problem's icon)
       const auto& px = DiagIconPixels(sev, n, g_theme.dark, bg);
       sci(SCI_RGBAIMAGESETWIDTH, n);
       sci(SCI_RGBAIMAGESETHEIGHT, n);
       sci(SCI_RGBAIMAGESETSCALE, 100);
-      sci(SCI_MARKERDEFINERGBAIMAGE, sev == 3 ? bookmarks::kMarker : kMkDiag + DiagSlot(sev), (sptr_t)px.data());
+      sci(SCI_MARKERDEFINERGBAIMAGE, sev == 4 ? notes::kMarker : sev == 3 ? bookmarks::kMarker : kMkDiag + DiagSlot(sev), (sptr_t)px.data());
     }
   }
-  bool problems = diag::Enabled() && DiagAny(), marks = bookmarks::Has(attached_);
-  int mask = (problems ? kDiagMarkMask : 0) | (1 << bookmarks::kMarker);
+  bool problems = diag::Enabled() && DiagAny(), marks = bookmarks::Has(attached_) || notes::Has(attached_);
+  int mask = (problems ? kDiagMarkMask : 0) | (1 << bookmarks::kMarker) | (1 << notes::kMarker);
   if (mask != (int)sci(SCI_GETMARGINMASKN, kMarginDiag)) sci(SCI_SETMARGINMASKN, kMarginDiag, mask);
   int w = problems || marks ? n + Px(6) : 0;
   if (w != (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag)) {
@@ -5181,6 +5207,30 @@ void EditorGroup::ShowDiagTip(sptr_t line, sptr_t pos) {
   for (auto& l : Split(text, L'\n')) tip += (tip.empty() ? L"" : L"\n") + DiagWrap(l, 100);
   diagTip_ = tip;
   sci.S(SCI_CALLTIPSHOW, pos, Narrow(tip).c_str());
+}
+
+void EditorGroup::DiffRepaint() {
+  if (DiffActive()) diff->Invalidate();
+}
+
+void EditorGroup::NotesChanged() {
+  if (attached_) notes::ApplyMarkers(attached_);
+  UpdateDiagMargin();
+  DiffRepaint();
+}
+
+// The tip of a review note's gutter icon
+bool EditorGroup::NoteDwell(int x, int y) {
+  int gx = (int)sci(SCI_GETMARGINWIDTHN, blame::kMargin), gw = (int)sci(SCI_GETMARGINWIDTHN, kMarginDiag);
+  if (!notes::Has(attached_) || x < gx || x >= gx + gw) return false;
+  sptr_t line = sci(SCI_LINEFROMPOSITION, sci(SCI_POSITIONFROMPOINT, x, y));
+  int top = (int)sci(SCI_POINTYFROMPOSITION, 0, sci(SCI_POSITIONFROMLINE, line));
+  if (y < top || y >= top + (int)sci(SCI_TEXTHEIGHT, line) || !(sci(SCI_MARKERGET, line) & (1 << notes::kMarker))) return false;
+  wstring text = notes::TipAt(attached_, (int)line), tip;
+  if (text.empty()) return false;
+  for (auto& l : Split(text, L'\n')) tip += (tip.empty() ? L"" : L"\n") + DiagWrap(l, 100);
+  sci.S(SCI_CALLTIPSHOW, sci(SCI_GETLINEINDENTPOSITION, line), Narrow(tip).c_str());
+  return true;
 }
 
 bool EditorGroup::DiagDwell(int x, int y) {

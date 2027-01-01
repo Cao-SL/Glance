@@ -1106,7 +1106,8 @@ Source Active() {
   s.g = g;
   DocPtr dp = g->CurrentPtr();
   switch (d->kind) {
-    case DocKind::Image: return s.why = L"图片不能打印", s;
+    case DocKind::Image:
+    case DocKind::ImageCmp: return s.why = L"图片不能打印", s;
     case DocKind::Hex: return s.why = L"十六进制视图不能打印", s;
     case DocKind::Pdf: return s.why = L"PDF 请用默认程序打开后打印（在页面上单击右键）", s;
     case DocKind::Diff:

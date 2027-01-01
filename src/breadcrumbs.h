@@ -12,6 +12,7 @@ class EditorGroup;
 
 class Breadcrumbs : public Pane {
  public:
+  bool UiaByLine() const override { return false; }
   explicit Breadcrumbs(EditorGroup* g) : g_(g) {}
   ~Breadcrumbs();
   static bool Enabled();  // setting [editor] breadcrumbs (default on)

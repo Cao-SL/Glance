@@ -16,7 +16,7 @@ Check 'two conflicts with their actions' {
 Check 'blame beside the conflicts' {
   Do-It 'run git.toggleBlame'
   Pick (Wait 'view editor blame.info' 'state=ready') @('on', 'state', 'lines', 'doclines', 'runs', 'commits', 'error')
-  foreach ($l in 1, 6, 9, 12, 13, 14, 25, 36) { "line ${l}: " + ((G "view editor blame.line $l") -replace ' margin=.*') }
+  foreach ($l in 1, 6, 9, 12, 13, 14, 25, 36) { "line ${l}: " + ((G "view editor blame.line $l") -replace ' margin=.*' -replace '(?<=date=)\S+ \S+(?= summary)', '<local time>') }
   Info
 }
 Check 'blame opens the commit of a line' {

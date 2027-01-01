@@ -735,7 +735,9 @@ void Report(Run* r) {
   if (!r->probs.empty()) line += "\x1b[90m (F8 转到下一个问题)\x1b[0m";
   g_wb->terminal->PrintTo(r->term, "\r\n" + line + "\r\n\x1b[90m按任意键关闭此终端。\x1b[0m");
   g_wb->terminal->SetTaskState(r->term, state);
-  g_wb->Notify(msg, r->killed || r->code == 0 ? 0 : 2);
+  const int level = r->killed || r->code == 0 ? 0 : 2;
+  g_wb->Notify(msg, level);
+  if (!r->killed) g_wb->terminal->TaskEnded(r->term, msg, level);  // (who ended it knows)
 }
 
 // Problems in display order: grouped by file in order of first appearance, then by position

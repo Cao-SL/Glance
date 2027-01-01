@@ -1,0 +1,156 @@
+## what is there
+  98715e4 2024-06-01 Tess Tester --all is an option's name: 100% "quoted" a.b
+  c268b74 2024-06-01 Tess Tester On main: try port 9090
+  90a2759 2024-06-01 Tess Tester index on main: d4e33c2 Not pushed yet
+  6d01880 2024-03-12 王五 Work in progress
+  d4e33c2 2024-03-11 Ann Lee Not pushed yet
+  1f798dc 2024-03-10 Bob Stone Merge branch 'hotfix'
+  02a21b9 2024-03-09 Bob Stone Rename the guide
+  75d1efb 2024-03-08 Bob Stone Hotfix: no crash without settings
+  b9f9584 2024-03-07 Ann Lee Merge branch 'feature/login'
+  e8e43aa 2024-03-06 Ann Lee Port 8080
+  1a54e38 2024-03-05 王五 登录: remember me
+  b23619a 2024-03-04 王五 登录页
+  87c89ba 2024-03-03 Bob Stone Read the settings
+  9feccfd 2024-03-02 Ann Lee Project skeleton
+## in the message
+  done | 1 个提交 | port
+  e8e43aa Ann Lee Port 8080
+  all of the words, in any order:
+  done | 1 个提交 | guide the
+  02a21b9 Bob Stone Rename the guide
+  in quotes:
+  done | 1 个提交 | "the guide"
+  02a21b9 Bob Stone Rename the guide
+  nothing:
+  done | 没有匹配的提交 | no such words
+  not options, not patterns:
+  done | 1 个提交 | --all
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  done | 1 个提交 | 100%
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  done | 1 个提交 | a.b
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  done | 没有匹配的提交 | a?b
+  done | 没有匹配的提交 | o"b
+## upper and lower case, regular expressions
+  done | 1 个提交 | PORT
+  e8e43aa Ann Lee Port 8080
+  done | 没有匹配的提交 | PORT
+  done | 2 个提交 | ^(port|rename)
+  02a21b9 Bob Stone Rename the guide
+  e8e43aa Ann Lee Port 8080
+  not a regular expression:
+  failed | 正则表达式无效: Unmatched ( or \( | (port
+  done | 没有匹配的提交 | (port
+## author, file, code
+  done | 4 个提交 | 作者:bob
+  1f798dc Bob Stone Merge branch 'hotfix'
+  02a21b9 Bob Stone Rename the guide
+  75d1efb Bob Stone Hotfix: no crash without settings
+  87c89ba Bob Stone Read the settings
+  done | 2 个提交 | author:王五
+  1a54e38 王五 登录: remember me
+  b23619a 王五 登录页
+  done | 3 个提交 | 文件:docs/
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  02a21b9 Bob Stone Rename the guide
+  9feccfd Ann Lee Project skeleton
+  done | 2 个提交 | 文件:DOCS\guide
+  02a21b9 Bob Stone Rename the guide
+  9feccfd Ann Lee Project skeleton
+  done | 1 个提交 | file:src/*.c 作者：ann
+  9feccfd Ann Lee Project skeleton
+  done | 1 个提交 | file:[id]
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  done | 1 个提交 | 代码:8080
+  e8e43aa Ann Lee Port 8080
+  done | 2 个提交 | 代码:port ?= ?[0-9]+
+  e8e43aa Ann Lee Port 8080
+  87c89ba Bob Stone Read the settings
+## dates
+  done | 1 个提交 | 从:2024-06-01 到:2024/6/1
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  done | 4 个提交 | 到:2024-04-15 作者:ann
+  d4e33c2 Ann Lee Not pushed yet
+  b9f9584 Ann Lee Merge branch 'feature/login'
+  e8e43aa Ann Lee Port 8080
+  9feccfd Ann Lee Project skeleton
+  failed | 日期要写成 2026-01-31 的样子: 2024/3/40 | 从:2024/3/40
+  failed | 日期要写成 2026-01-31 的样子: yesterday | 从:yesterday
+## hash
+  done | 1 个提交 | 哈希:d4e33c
+  d4e33c2 Ann Lee Not pushed yet
+  pasted:
+  done | 1 个提交 | d4e33c2a2b3fc6c3a224b3237ed55b1954885bd2
+  d4e33c2 Ann Lee Not pushed yet
+  failed | 哈希要有 4 位以上的十六进制数字 | 哈希:xyz
+  failed | 哈希要有 4 位以上的十六进制数字 | 哈希:d4e33c port
+  done | 没有匹配的提交 | 哈希:0000
+## empty
+  idle |  |
+  failed | 请输入要搜索的内容 |
+  failed | 请输入要搜索的内容 | 作者:
+## all branches
+  done | 11 个提交 | 作者:a
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  d4e33c2 Ann Lee Not pushed yet
+  1f798dc Bob Stone Merge branch 'hotfix'
+  02a21b9 Bob Stone Rename the guide
+  75d1efb Bob Stone Hotfix: no crash without settings
+  b9f9584 Ann Lee Merge branch 'feature/login'
+  e8e43aa Ann Lee Port 8080
+  1a54e38 王五 登录: remember me
+  b23619a 王五 登录页
+  87c89ba Bob Stone Read the settings
+  9feccfd Ann Lee Project skeleton
+  done | 12 个提交 | 作者:a
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  6d01880 王五 Work in progress
+  d4e33c2 Ann Lee Not pushed yet
+  1f798dc Bob Stone Merge branch 'hotfix'
+  02a21b9 Bob Stone Rename the guide
+  75d1efb Bob Stone Hotfix: no crash without settings
+  b9f9584 Ann Lee Merge branch 'feature/login'
+  e8e43aa Ann Lee Port 8080
+  1a54e38 王五 登录: remember me
+  b23619a 王五 登录页
+  87c89ba Bob Stone Read the settings
+  9feccfd Ann Lee Project skeleton
+  done | 11 个提交 | 作者:a
+  98715e4 Tess Tester --all is an option's name: 100% "quoted" a.b
+  d4e33c2 Ann Lee Not pushed yet
+  1f798dc Bob Stone Merge branch 'hotfix'
+  02a21b9 Bob Stone Rename the guide
+  75d1efb Bob Stone Hotfix: no crash without settings
+  b9f9584 Ann Lee Merge branch 'feature/login'
+  e8e43aa Ann Lee Port 8080
+  1a54e38 王五 登录: remember me
+  b23619a 王五 登录页
+  87c89ba Bob Stone Read the settings
+  9feccfd Ann Lee Project skeleton
+## a commit found is opened like one of the history
+  done | 1 个提交 | port 8080
+  e8e43aa Ann Lee Port 8080
+  history g3
+  commit g3 e8e43aa Port 8080
+  commitFile g3 M conf\app.ini
+  0.0 *(preview)app.ini @ e8e43aa kind=diff lang=ini
+## back to the history
+  no search
+  mode=current commits=11 more=0
+## the commit that brought in the selected code
+  done | 1 个提交 | 代码:port 文件:conf/app.ini
+  87c89ba Bob Stone Read the settings
+  nothing selected:
+  status=请先选中一段代码。
+## stopped, replaced by another, ended with Esc while it runs
+  ok
+  running |  | port
+  stopped | 已停止，找到 0 个 | port
+  done | 1 个提交 | port
+  e8e43aa Ann Lee Port 8080
+  the results before are gone with it:
+  stopped | 已停止，找到 0 个 | guide
+## another folder ends the search
+  no search

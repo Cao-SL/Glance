@@ -3,6 +3,9 @@
 #include "pane.h"
 
 struct ProcResult;
+namespace commitsearch {
+struct Run;
+}
 
 namespace git {
 struct Change {
@@ -99,6 +102,10 @@ wchar_t DecoFor(const wstring& path);  // 'M','A','D','U','R','!','C' (conflict)
 D2D1_COLOR_F DecoColor(wchar_t letter);
 }  // namespace git
 
+namespace diffseq {
+struct Step;
+}
+
 class ScmView : public Pane {
  public:
   ScmView();
@@ -150,6 +157,10 @@ class ScmView : public Pane {
   void CreateBranchAt(const wstring& rev, const wstring& what, wstring name = L"");
   void CreateTagAt(const wstring& rev, const wstring& what, wstring name = L"");
   void ShowLog();
+  // Search of all commits in place of the history (commitsearch.h). OpenSearch: its box, with the focus;
+  // SearchSelection: the commits that brought in the code selected in the editor.
+  void OpenSearch(bool focus = true);
+  void SearchSelection();
   // Branch comparison ("what would this branch bring"): everything that changed from the merge base of `ref` and
   // HEAD to the working tree (uncommitted and untracked files included), or to HEAD ("committed only"), shown as
   // a group at the end of the changes pane. Read-only: only reading git commands run, all on worker threads.
@@ -159,6 +170,12 @@ class ScmView : public Pane {
   void StartCompare(const wstring& ref);
   void CloseCompare();
   void SetCompareMode(bool committed);
+  // Files of the branch comparison that were read ("viewed", viewed.cpp), by the key of their comparison tab: -1 not
+  // one of the comparison, 0 no, 1 yes, 2 changed since. `done` runs once it is marked.
+  int ViewedState(const wstring& key) const;
+  void SetViewed(const wstring& key, bool on, std::function<void()> done);
+  // The change next to the one shown in the tab with this key, in the list it is in (diffseq.h)
+  bool NearDiff(const wstring& key, int dir, diffseq::Step& out);
   void StageAll(bool stage);
   void Discard(const std::vector<const git::Change*>& items);
   void SetTreeMode(bool tree);
@@ -265,6 +282,26 @@ class ScmView : public Pane {
   static float RefBadges(Canvas* c, const LogCommit& lc, float left, float right, float y, float h);
   void SetAllBranches(bool all);
   void HistoryHeaderMenu();
+  static bool ParseLogLine(const wstring& line, LogCommit& c);  // one line of RunLog's format
+  // commitsearch.cpp; while srch_ is there, log_ holds the commits found
+  struct Search;
+  std::unique_ptr<Search> srch_;
+  void SearchCode(const wstring& path, string text);
+  void RunSearch();
+  void StopSearch();
+  void CloseSearch(bool reload);
+  void SearchEscape();  // ends the search that runs, else the view of it
+  void SearchTake();
+  void SearchTick();
+  void SearchEnded(const std::shared_ptr<commitsearch::Run>& run);
+  wstring SearchStatus() const;
+  float SearchH() const;  // height of its box and line, between the history's header and the list
+  void PlaceSearch();
+  int HitSearch(float x, float y) const;
+  wstring SearchTip(int hit) const;
+  void SearchClick(int hit);
+  void PaintSearch(Canvas& c, float top);
+  wstring SearchRemote(const wstring& op, const wstring& arg);
   void PaintGraph(Canvas& c, const Row& r, float y, float gx, int cap, D2D1_COLOR_F rowBg);
   float GraphX(int lane, float gx, int cap) const;
   int GraphCap() const;
@@ -422,6 +459,10 @@ class ScmView : public Pane {
     int add = -1, del = -1; // lines added / removed; -1 unknown
     bool binary = false, untracked = false, submodule = false;
     wstring oldSha, newSha;  // submodule: the commits it pointed to
+    // for the "viewed" marks (viewed.cpp): ids of both versions; fixedId: newId is git's (else 0 until asked for)
+    uint64_t oldId = 0, newId = 0;
+    bool fixedId = false;
+    uint8_t viewed = 0;  // 1: marked; 2: marked, and changed since
   };
   enum CmpStatus { kCmpOk, kCmpGone, kCmpNoHead, kCmpUnrelated, kCmpFailed };
   struct Cmp {
@@ -447,7 +488,19 @@ class ScmView : public Pane {
   int cmpApplyMs_ = 0;  // UI thread time of the last result (test hook)
   bool CompareActive() const;
   void LoadCompare();
-  static std::shared_ptr<Cmp> ComputeCompare(const wstring& top, const wstring& ref, bool committed);  // worker
+  using ViewedMap = std::unordered_map<wstring, std::pair<uint64_t, uint64_t>>;  // lower-case path -> ids of both versions
+  ViewedMap viewed_;  // the marks of viewedTop_ (viewed.cpp)
+  wstring viewedTop_;
+  uint64_t viewedTime_ = 0;
+  void LoadViewed();
+  void SaveViewed();
+  static uint64_t ShortId(std::wstring_view sha);
+  static std::unordered_map<wstring, uint64_t> WorkingIds(const wstring& top, const std::vector<wstring>& paths);
+  static void ApplyViewed(Cmp& c, const ViewedMap& marks);
+  wstring CompareKey(const CmpFile& f) const;
+  int CompareFileOf(const wstring& key) const;  // index into cmp_.files, -1
+  int ViewedCount() const;
+  static std::shared_ptr<Cmp> ComputeCompare(const wstring& top, const wstring& ref, bool committed, const ViewedMap& marks);  // worker
   void ApplyCompare(std::shared_ptr<Cmp> res, int gen);
   void EmitCompareRows(int repo);
   void EmitCompareTree(int repo, const CmpNode& n, const wstring& prefix, int depth);
@@ -455,6 +508,7 @@ class ScmView : public Pane {
   wstring CompareTitle() const;
   wstring CompareInfo() const;
   wstring CompareTip() const;  // the long form of the info line
+  bool OpenCompareImage(const CmpFile& f, bool pin);
   void OpenCompareFile(const CmpFile& f, bool pin);
   std::vector<MenuItem> CompareMenu(int row) const;
   void RunCompareItem(int row, UINT id);

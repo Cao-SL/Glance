@@ -1,4 +1,5 @@
 #include "chrome.h"
+#include "uia.h"
 
 // ---------------------------------------------------------------- Sash
 void Sash::Paint(Canvas& c) {
@@ -124,6 +125,7 @@ void StatusBar::SetMessage(const wstring& m, int level, int ms) {
   message = m;
   messageLevel = level;
   messageUntil = NowMs() + ms;
+  uia::Say(hwnd, m);
   SetTimer(hwnd, 1, ms + 50, nullptr);
   Invalidate();
 }
@@ -169,6 +171,7 @@ void StatusBar::Paint(Canvas& c) {
       tx += 16 + 3;
     }
     if (!it.text.empty()) c.Text(it.text, tx, 0, it.w, H(), col, f);
+    else c.Said(it.tip, it.x, 0, it.w, H());
   };
   for (auto& it : left) draw(it);
   for (auto& it : right) draw(it);

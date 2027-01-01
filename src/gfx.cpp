@@ -1,4 +1,5 @@
 #include "gfx.h"
+#include "uia.h"
 
 Theme g_theme;
 
@@ -172,7 +173,13 @@ void Canvas::SnapSpan(float a, float len, float& o0, float& o1) const {
 
 float Canvas::SnapWidth(float width) const { return (width * s_ < 2.f ? 1.f : std::round(width * s_)) / s_; }
 
+CanvasRec* Canvas::rec = nullptr;
+void Canvas::Said(std::wstring_view s, float x, float y, float w, float h) {
+  if (rec) rec->Text(s, x, y, w, h);
+}
+
 void Canvas::Fill(float x, float y, float w, float h, D2D1_COLOR_F c) {
+  if (rec) rec->Fill(x, y, w, h, c);
   if (w <= 0 || h <= 0) {  // (as before: not snapped)
     if (w && h) rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), B(c));
     return;
@@ -183,6 +190,7 @@ void Canvas::Fill(float x, float y, float w, float h, D2D1_COLOR_F c) {
   rt->FillRectangle(r, B(c));
 }
 void Canvas::FillRound(float x, float y, float w, float h, float r, D2D1_COLOR_F c) {
+  if (rec) rec->Fill(x, y, w, h, c);
   rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), B(c));
 }
 // (x, y, w, h) is the rectangle the stroke is centered on, as with Direct2D: callers pass x + 0.5 etc. for a
@@ -213,6 +221,7 @@ void Canvas::Line(float x1, float y1, float x2, float y2, D2D1_COLOR_F c, float 
 void Canvas::Text(std::wstring_view s, float x, float y, float w, float h, D2D1_COLOR_F c, IDWriteTextFormat* f,
                   DWRITE_TEXT_ALIGNMENT align) {
   if (s.empty() || w <= 0) return;
+  Said(s, x, y, w, h);
   if (!f) f = gfx::Fmt(gfx::Role::UI);
   if (align != DWRITE_TEXT_ALIGNMENT_LEADING) f->SetTextAlignment(align);
   rt->DrawText(s.data(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + w, y + h), B(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -221,6 +230,7 @@ void Canvas::Text(std::wstring_view s, float x, float y, float w, float h, D2D1_
 void Canvas::TextHighlighted(std::wstring_view s, const std::vector<int>& hl, float x, float y, float w, float h,
                              D2D1_COLOR_F c, D2D1_COLOR_F hc, IDWriteTextFormat* f) {
   if (s.empty() || w <= 0) return;
+  Said(s, x, y, w, h);
   if (!f) f = gfx::Fmt(gfx::Role::UI);
   ComPtr<IDWriteTextLayout> l;
   gfx::DW()->CreateTextLayout(s.data(), (UINT32)s.size(), f, w, h, &l);
@@ -235,10 +245,15 @@ void Canvas::TextHighlighted(std::wstring_view s, const std::vector<int>& hl, fl
   rt->DrawTextLayout({x, y}, l.Get(), B(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 void Canvas::Icon(wchar_t glyph, float cx, float cy, D2D1_COLOR_F c, gfx::Role role) {
+  if (rec) rec->Icon(glyph, cx, cy);
   float s = role == gfx::Role::IconLarge ? 28.f : 20.f;
   rt->DrawText(&glyph, 1, gfx::Fmt(role), D2D1::RectF(cx - s, cy - s / 2, cx + s, cy + s / 2), B(c));
 }
 void Canvas::PushClip(float x, float y, float w, float h) {
+  if (rec) rec->clips.push_back({x, y, x + w, y + h});
   rt->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
 }
-void Canvas::PopClip() { rt->PopAxisAlignedClip(); }
+void Canvas::PopClip() {
+  if (rec && !rec->clips.empty()) rec->clips.pop_back();
+  rt->PopAxisAlignedClip();
+}

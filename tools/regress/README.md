@@ -45,11 +45,17 @@ of its own, so commit hashes never change. On its own it writes them to `build\r
 |---|---|
 | conflict | a merge in progress: two conflicts, accept / undo / redo, blame beside them, continuing the merge |
 | changes | the list of changes as tree and list, diffs, find in a diff, staging / unstaging / discarding files, change blocks and lines, CRLF and GBK, commit |
+| diffopts | what the diff view makes of a big file with 1500 separate edits; white space ignored: what is shown, staging / unstaging / discarding compared in bytes; word wrap: clicks, selection, find, scrolling, zoom and DPI; both remembered |
+| review | the change review: binary and large files changed / added / deleted and reverted to the byte (CRLF, a folder without git, text that becomes binary), after a restart, an index of an older version, checkpoints (new, choose, diff and revert against one, delete, the oldest goes), files over the limit |
 | history | commit graph, all branches, a commit's files as tree and list, commit menu, branch comparison, stashes |
 | gitdetails | renamed files in the index, the working tree and commits; staging and reverting while the file's version in the index is read; lines ended by a lone CR in markers, blame and staging |
+| notes | F7 on to the next file and back, review notes in a diff and in the editor, their lines after a change, Markdown, the list, sending once, a restart; viewed marks in a branch comparison; what a screen reader is told |
+| commitsearch | search of the commits by message, author, path, code, hash and date, words and regular expressions, refused input, stopping; results opened as in the history; the commit that brought in the selected code |
+| images | two versions of an image: working tree, index, commits, a branch, a conflict, two files; added, deleted, renamed, damaged ones, a Git LFS pointer, SVG; which pixels differ, modes and zoom, following the file. The images are made by the script |
 | modules | submodules (check out), worktrees (add, open) |
 | search | search and replace across files, bytes compared in UTF-8, BOM, UTF-16 LE / BE, GBK and mixed line ends; find, fold, split |
 | session | file tree, quick open, terminal, unsaved text after a shutdown and after a crash, the question on closing |
+| terminal | bells, notifications and ended tasks (marks, flashing, what is no message), find in the scrollback and the screen while output goes on, the mouse for programs (needs node), marked links (OSC 8) and what they open |
 | docs | outline, Markdown preview, mathematics, links, every kind of Mermaid diagram, SVG, Markdown to HTML and back |
 | data | CSV and JSONL tables, hexadecimal view, a file of about 100 MB (made and deleted by the run) |
 | pdf | PDF files: text, Chinese, turned and cropped pages, selection and copying, find, outline, links, zoom, a password, scans, damaged files, a file that changes while it is open, the session. The files are made by `files\pdf\make.js` |

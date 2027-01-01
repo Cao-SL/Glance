@@ -8,6 +8,8 @@
 #include "proc.h"
 #include "quickpick.h"
 #include "chrome.h"
+#include "imagecmp.h"
+#include "imageview.h"
 #include "workbench.h"
 #include "settings.h"
 #include "textio.h"
@@ -67,7 +69,7 @@ bool ScmView::CompareActive() const {
 }
 
 // ---------------------------------------------------------------- computing (worker thread)
-std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const wstring& ref, bool committed) {
+std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const wstring& ref, bool committed, const ViewedMap& marks) {
   auto c = std::make_shared<Cmp>();
   ULONGLONG t0 = GetTickCount64();
   struct Timer {
@@ -136,6 +138,8 @@ std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const 
       f.path = Back(Widen(tok[i + (two ? 2 : 1)]));
       f.submodule = parts[0] == L"160000" || parts[1] == L"160000";
       if (f.submodule) f.oldSha = parts[2], f.newSha = parts[3];
+      f.oldId = ShortId(parts[2]), f.newId = ShortId(parts[3]);
+      f.fixedId = f.newId || st == L'D' || f.submodule;
       c->files.push_back(std::move(f));
     }
     i += two ? 3 : 2;
@@ -191,6 +195,7 @@ std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const 
       if (auto it = at.find(Lower(f.path)); it != at.end()) {
         CmpFile& old = c->files[it->second];
         old.letter = L'M', old.untracked = true, old.add = old.del = -1, old.binary = f.binary;
+        old.newId = 0, old.fixedId = false;
         continue;
       }
       c->total++;
@@ -204,6 +209,7 @@ std::shared_ptr<ScmView::Cmp> ScmView::ComputeCompare(const wstring& top, const 
     c->add += std::max(0, f.add);
     c->del += std::max(0, f.del);
   }
+  ApplyViewed(*c, marks);
   return c;
 }
 
@@ -218,8 +224,9 @@ void ScmView::LoadCompare() {
   int gen = cmpGen_;
   wstring top = cmp_.top, ref = cmp_.ref;
   bool committed = cmp_.committed;
-  StartJob([this, gen, top, ref, committed] {
-    auto res = ComputeCompare(top, ref, committed);
+  LoadViewed();
+  StartJob([this, gen, top, ref, committed, marks = viewed_] {
+    auto res = ComputeCompare(top, ref, committed, marks);
     RunOnUI([this, res, gen] {
       cmpBusy_ = false;
       ApplyCompare(res, gen);
@@ -546,6 +553,7 @@ void ScmView::PaintCompareRow(Canvas& c, const Row& r, float y, float x0, bool s
       float x = piece(CompareTitle(), x0 + 34, t.fg, gfx::Fmt(gfx::Role::UIBold));
       if (cmp_.loaded && cmp_.status == kCmpOk) {
         x = piece(Format(L" · %d 个文件", cmp_.total), x, t.fgMuted, smallF);
+        if (int n = ViewedCount()) x = piece(Format(L" · 已看 %d", n), x, t.fgMuted, smallF);
         if (cmp_.add || cmp_.del) {
           x = piece(Format(L"  +%d", cmp_.add), x, t.gitAdded, smallF);
           piece(Format(L" −%d", cmp_.del), x, t.gitDeleted, smallF);
@@ -575,7 +583,8 @@ void ScmView::PaintCompareRow(Canvas& c, const Row& r, float y, float x0, bool s
     case kCompareFile: {
       const CmpFile& f = cmp_.files[r.change];
       D2D1_COLOR_F col = git::DecoColor(r.letter);
-      c.Icon(f.submodule ? ic::Repo : ic::File, x0 + 16, y + rh / 2, t.fgMuted, gfx::Role::IconSmall);
+      const bool read = f.viewed == 1;
+      c.Icon(read ? ic::Check : f.submodule ? ic::Repo : ic::File, x0 + 16, y + rh / 2, read ? t.gitAdded : t.fgMuted, gfx::Role::IconSmall);
       float nx = x0 + 28;
       float textLim = lim;
       if (!showActions) {  // decoration letter, and the line counts left of it
@@ -593,13 +602,15 @@ void ScmView::PaintCompareRow(Canvas& c, const Row& r, float y, float x0, bool s
           rightText(Format(L"−%d", f.del), f.del ? t.gitDeleted : t.fgMuted);
           rightText(Format(L"+%d ", f.add), f.add ? t.gitAdded : t.fgMuted);
         }
+        if (f.viewed == 2) rightText(L"看过后有改动 ", t.gitModified);
         textLim = cx - 6;
       }
+      if (read) col = t.fgMuted;
       wstring name = PathName(f.path);
       float nw = gfx::TextWidth(name, ui);
       bool del = r.letter == L'D';
-      c.Text(name, nx, y, std::max(0.f, textLim - nx), rh, del ? t.gitDeleted : col, ui);
-      if (del) c.Line(nx, y + rh / 2, nx + std::max(0.f, std::min(nw, textLim - nx)), y + rh / 2, t.gitDeleted);
+      c.Text(name, nx, y, std::max(0.f, textLim - nx), rh, del && !read ? t.gitDeleted : col, ui);
+      if (del) c.Line(nx, y + rh / 2, nx + std::max(0.f, std::min(nw, textLim - nx)), y + rh / 2, read ? t.fgMuted : t.gitDeleted);
       wstring sub = tree_ ? wstring() : PathParent(f.path);
       if (!f.orig.empty()) sub += (sub.empty() ? L"← " : L"  ← ") + Slash(f.orig);
       if (!sub.empty() && nx + nw + 8 < textLim)
@@ -611,6 +622,23 @@ void ScmView::PaintCompareRow(Canvas& c, const Row& r, float y, float x0, bool s
 }
 
 // ---------------------------------------------------------------- opening a file of the comparison
+// The same as two pictures, when they are (binary files). False: they are not.
+bool ScmView::OpenCompareImage(const CmpFile& f, bool pin) {
+  const wstring before = Slash(f.orig.empty() ? f.path : f.orig), after = Slash(f.path), abs = PathJoin(cmp_.top, f.path);
+  if (!IsImagePath(before) && !IsImagePath(after)) return false;
+  imgcmp::Spec s;
+  s.title = git::RenameTitle(f.orig, f.path) + L" (" + cmp_.ref + L" ↔ " + (cmp_.committed ? L"HEAD" : L"工作区") + L")";
+  s.leftLabel = before + L" (" + cmp_.ref + L" · 合并基础 " + cmp_.base.substr(0, 7) + L")";
+  s.rightLabel = after + (cmp_.committed ? L" (HEAD " + cmp_.head.substr(0, 7) + L")" : wstring(L" (工作区)"));
+  s.key = L"img:cmp:" + Lower(cmp_.top) + L"|" + cmp_.ref + (cmp_.committed ? L"|c|" : L"|w|") + Lower(after);
+  s.left = imgcmp::GitReader(cmp_.top, cmp_.base + L":" + before);
+  s.right = cmp_.committed ? imgcmp::GitReader(cmp_.top, cmp_.head + L":" + after) : imgcmp::FileReader(abs);
+  if (!cmp_.committed) s.watch.assign(1, abs);
+  s.preview = !pin;
+  imgcmp::Open(std::move(s));
+  return true;
+}
+
 void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
   if (!CompareActive() || !cmp_.loaded || cmp_.status != kCmpOk) return;
   const CmpFile f = f0;  // a copy: a refresh may replace the list
@@ -624,12 +652,15 @@ void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
     return ShowSubmoduleRange(abs, Slash(f.path), name + L" (子模块 · " + ref + L" ↔ " + (committed ? L"HEAD" : L"工作区") + L")",
                               from, to, ref + L" (合并基础) 记录的提交", committed ? L"HEAD 记录的提交" : L"工作区中的提交");
   }
-  if (f.binary) return g_wb->Notify(L"“" + name + L"”是二进制文件，无法显示文本差异。", 1);
+  if (f.binary) {
+    if (OpenCompareImage(f, pin)) return;
+    return g_wb->Notify(L"“" + name + L"”是二进制文件，无法显示文本差异。", 1);
+  }
   const wstring before = Slash(f.orig.empty() ? f.path : f.orig), after = Slash(f.path);
   const wstring title = git::RenameTitle(f.orig, f.path) + L" (" + ref + L" ↔ " + (committed ? L"HEAD" : L"工作区") + L")";
   const wstring leftLabel = before + L" (" + ref + L" · 合并基础 " + base.substr(0, 7) + L")";
   const wstring rightLabel = after + (committed ? L" (HEAD " + head.substr(0, 7) + L")" : wstring(L" (工作区)"));
-  const wstring key = L"cmp:" + Lower(top) + L"|" + ref + (committed ? L"|c|" : L"|w|") + Lower(after);
+  const wstring key = CompareKey(f);
   if (!settings::GetBool(L"diff", L"sideBySide", true)) {  // git's unified diff
     wstring args;
     if (f.untracked && f.letter == L'A') args = wstring(kGit) + L"diff --no-index -- /dev/null " + QuoteArg(after);
@@ -674,7 +705,7 @@ void ScmView::OpenCompareFile(const CmpFile& f0, bool pin) {
       }
     }
     RunOnUI([=] {
-      (void)gen;
+      if (problem == 1 && gen == cmpGen_ && OpenCompareImage(f, pin)) return;
       if (problem == 1) return g_wb->Notify(L"“" + name + L"”是二进制文件，无法显示文本差异。", 1);
       if (problem == 2) return g_wb->Notify(L"“" + name + L"”过大 (" + FormatSize(big) + L")，无法比较。", 1);
       DocPtr d = g_wb->OpenCompare(title, sides->first, sides->second, leftLabel, rightLabel, key, abs, false, !pin);
@@ -713,6 +744,7 @@ std::vector<ScmView::MenuItem> ScmView::CompareMenu(int r) const {
     bool exists = IsFile(PathJoin(cmp_.top, f.path)) || IsDir(PathJoin(cmp_.top, f.path));
     add(1, L"打开更改", L"open-changes");
     add(2, exists ? L"打开文件" : L"打开文件 - 工作区中没有这个文件", L"open-file", exists && !f.submodule);
+    add(5, L"已看过\t空格", L"viewed", true, f.viewed == 1);
     sep();
     add(3, L"复制路径", L"copy-path");
     add(4, L"在文件资源管理器中显示", L"reveal", exists);
@@ -754,6 +786,9 @@ void ScmView::RunCompareItem(int r, UINT id) {
     case 3: SetClipboardText(hwnd, abs); break;
     case 4:
       if (IsFile(abs) || IsDir(abs)) RevealInExplorer(abs);
+      break;
+    case 5:
+      if (row.kind == kCompareFile) SetViewed(CompareKey(cmp_.files[row.change]), cmp_.files[row.change].viewed != 1, nullptr);
       break;
     case 10: SetCompareMode(false); break;
     case 11: SetCompareMode(true); break;
@@ -825,6 +860,7 @@ wstring ScmView::CompareRemote(const wstring& arg) {
       if (f.binary) s += L" binary";
       if (f.untracked) s += L" untracked";
       if (f.submodule) s += L" submodule";
+      if (f.viewed) s += f.viewed == 1 ? L" viewed" : L" changed-since-viewed";
       s += L" " + f.path;
       if (!f.orig.empty()) s += L" <- " + f.orig;
       s += L"\n";

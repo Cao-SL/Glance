@@ -25,6 +25,7 @@ extern std::function<std::vector<DiffExtraAction>(const Doc*)> g_diffExtraAction
 
 class DiffView : public Pane {
  public:
+  const wchar_t* UiaIcon(wchar_t g) const override { return g == 0xEB84 ? L"内联显示" : g == 0xEB56 ? L"并排显示" : g == 0xEB7D ? L"忽略空白差异" : nullptr; }
   DiffView();
   ~DiffView();
   std::function<void()> onFocus;
@@ -52,6 +53,14 @@ class DiffView : public Pane {
   void SetInline(bool on);   // preference, remembered in settings; narrow panes are always inline
   bool InlinePref() const { return inlinePref_; }
   bool IsInline() const { return inline_; }
+  // Lines that differ only in white space (at their ends, in its amount) are no changes: they show as unchanged lines,
+  // each side with its own text, and the header says how many there are. Remembered in settings.
+  void SetIgnoreSpace(bool on);
+  bool IgnoresSpace() const { return ignoreSpace_; }
+  // Long lines go on below instead of beyond the right edge (no horizontal scrolling); beside each other, a row is as
+  // tall as the taller of its two lines. Remembered in settings.
+  void SetWrap(bool on);
+  bool Wraps() const { return wrap_; }
   int ChangeCount() const { return (int)hunks_.size(); }
   int CurrentChange() const { return curHunk_; }
   void Copy();
@@ -89,6 +98,10 @@ class DiffView : public Pane {
   // Language navigation (diffnav.cpp), as in the editor: Ctrl+hover, Ctrl+click, hover tips, and these for the name at
   // the caret. A question is about the text of the side it is asked in (lang::service, DocState::aside), whatever the
   // file on disk says by now; what is found in the same file is shown here, in that text.
+  // Review notes (diffnotes.cpp): the lines the selection or the caret is on, 0-based, in the file `path`; side: notes.h
+  bool NoteSpot(wstring& path, int& side, int& first, int& last, std::vector<string>& lines) const;
+  wstring NotesText();
+
   bool GoTo(int what);  // what: lang::service::Jump
   void FindReferences();
   // Shows an answer: l.path "" is a place in the version definitions were last asked about in, the path of the version
@@ -133,9 +146,15 @@ class DiffView : public Pane {
     uint32_t synStamp = 0;   // syntax colours applied as of this synStamp_
     bool styled = false;     // has colour / weight runs
     bool truncated = false;  // text holds only the start of the line (kMaxLayoutChars)
+    // wrapped: the indentation (the first `skip` units) is not part of the layout, which stands `indent` to the right,
+    // so that the lines the text goes on in are indented as its first (as in the editor)
+    int skip = 0;
+    float indent = 0;
+    int lines = 1;  // how many lines it takes
   };
   struct Saved {
-    double scrollY = 0, scrollX = 0;
+    int topRow = 0;  // the row at the top of the view and how much of it is above
+    double topOff = 0, scrollX = 0;
     int hunk = -1;
     int side = 1, anchorRow = 0, anchorCol = 0, caretRow = 0, caretCol = 0;  // selection
   };
@@ -153,6 +172,8 @@ class DiffView : public Pane {
   std::vector<std::vector<std::pair<int, int>>> align_;  // per hunk: (old, new) line pairs in display order
   int added_ = 0, removed_ = 0;
   bool identical_ = false, eolOnly_ = false;
+  bool ignoreSpace_ = false;
+  int spaceRows_ = 0;  // ignoring white space: the lines shown as unchanged whose texts differ
   bool crlfL_ = false, crlfR_ = false;
   int maxCols_ = 0;
   // rows of the current mode
@@ -181,10 +202,10 @@ class DiffView : public Pane {
   Pos anchor_, caret_;
   bool selecting_ = false;
   float lastX_ = 0, lastY_ = 0;
-  // header buttons: 0 previous, 1 next, 2 toggle inline
+  // header buttons: 0 previous, 1 next, 2 toggle inline, 3 ignore white space (w 0: no room for it)
   struct Btn {
     float x = 0, y = 0, w = 0, h = 0;
-  } btn_[3];
+  } btn_[4];
   int hoverBtn_ = -1;
   Btn xbtn_;           // the first extra action's button (w 0: none shown)
   bool xhot_ = false;  // the mouse is on it
@@ -194,6 +215,23 @@ class DiffView : public Pane {
   int gitKind_ = 0;          // 0 none, 1 worktree (index ↔ working file), 2 staged (HEAD ↔ index)
   bool untracked_ = false;   // worktree comparison of a file git does not track
   bool hunkBusy_ = false;
+  struct NoteMark {
+    std::vector<int> ids;  // the notes that start on the line
+    bool more = false;     // a line further down in one
+    bool sent = false;
+  };
+  std::unordered_map<uint64_t, NoteMark> noteAt_;  // version << 32 | line
+  uint64_t noteStamp_ = 0, noteVersion_ = 0;       // what noteAt_ was made from
+  const Doc* noteDoc_ = nullptr;
+  int noteHover_ = -1;
+  int NoteSide(int ver) const;
+  void PlaceNotes();
+  const NoteMark* NoteOf(int ver, int line) const;
+  const NoteMark* NoteUnder(float x, float y, int* rowOut = nullptr);
+  bool PaintNote(Canvas& c, int ver, int line, float x, float y, float w, float h);
+  bool NoteClick(float x, float y);
+  void NoteHover(float x, float y);
+  bool RowUnder(float y, int& row) const;
   int hoverHunk_ = -1, hoverAct_ = -1;  // hunk under the mouse; its action button under the mouse (slot)
   Doc* pendingDoc_ = nullptr;  // after an action: the next refresh of this doc makes the following change current
   int pendingB0_ = -1;
@@ -276,7 +314,10 @@ class DiffView : public Pane {
   int64_t MatchKey(int row, int col, int a) const { return ((int64_t)row * 2 + col) << 32 | (uint32_t)a; }
 
   void Rebuild();  // re-diff the doc's texts (copies them)
+  void Compare();  // hunks_ and what follows from them, from L_ and R_
   void BuildRows();
+  // Changes what the rows are (`change` rebuilds them) and keeps the line at the top of the view and the find match.
+  void Relayout(const std::function<void()>& change);
   void ClearCaches();
   bool UpdateMode();  // effective inline from the preference and the width; true if it changed
   void ChangeMode(bool inl);
@@ -292,10 +333,35 @@ class DiffView : public Pane {
   float GutterW(int side) const { return StripW(side) + NumGutterW(); }
   float TextX(int side) const { return (inline_ ? 0 : side * ColW()) + GutterW(side); }
   float TextW() const { return std::max(0.f, ColW() - NumGutterW() - ActW()); }  // the narrower column's
-  double MaxScrollY() const { return std::max(0.0, rows_.size() * (double)lineH_ - BodyH()); }
-  double MaxScrollX() const { return std::max(0.0, (double)maxLineW_ + charW_ * 4 - TextW()); }
-  int VisibleRows() const { return std::max(1, (int)(BodyH() / lineH_)); }
-  int TopRow() const { return (int)(scrollY_ / lineH_); }
+  // Rows. Where a row is and how tall it is goes through these only (DIPs from the top of the first row); nothing else
+  // may count on rows being one line tall.
+  double RowY(int row) const;      // its top edge; rows_.size(): the end of the last one
+  float RowH(int row) const;
+  int RowAtY(double y) const;      // -1 above the first row, rows_.size() below the last
+  double ContentH() const { return RowY((int)rows_.size()); }
+  // While wrapping: the lines each row takes, estimated until the row comes into view, and their sums as a Fenwick tree
+  // (rows are measured while scrolling: changing one height and finding a row both take log n). Else empty.
+  std::vector<int> rowLines_, rowSums_;
+  std::vector<int> cols_[2];  // display columns of each line, for the estimate
+  float wrapW_ = 0;           // the text width layouts_ and rowLines_ are for
+  bool wrap_ = false;
+  float WrapW() const;                 // the text width to wrap at: the same on both sides
+  void SizeRows();                     // rowLines_ anew: the rows, the width or the font changed
+  bool MeasureRow(int row);            // true if it is taller or lower than thought
+  void Place(int row, double pos, bool end = false);  // scrolls: the row's top edge `pos` below the body's (end: to the end)
+  struct Top {
+    int row = 0;
+    double off = 0;  // how much of the row is above the view
+  };
+  Top TopNow() const { return {TopRow(), scrollY_ - RowY(TopRow())}; }
+  void Keep(const Top& t);  // scrolls to where that is after the rows' heights changed
+
+  double MaxScrollY() const { return std::max(0.0, ContentH() - BodyH()); }
+  double MaxScrollX() const { return wrap_ ? 0.0 : std::max(0.0, (double)maxLineW_ + charW_ * 4 - TextW()); }
+  int VisibleRows() const { return std::max(1, (int)(BodyH() / lineH_)); }  // lines that fit
+  int TopRow() const;
+  int EndRow() const;  // the row after the last one in view (at its first line)
+  void SetScrollY(double y);
   void ScrollToY(double y);
   void ScrollToX(double x);
   void Reveal(int row0, int row1);
@@ -304,8 +370,14 @@ class DiffView : public Pane {
   LineLayout* Layout(int side, int line);
   const Intra& IntraFor(int l, int r);
   bool HitTest(float x, float y, int& side, Pos& p, bool clampSide = false);
-  int ColAt(int row, int side, float x);
-  float XOfCol(LineLayout* ll, int col) const;
+  int ColAt(int row, int side, float x, float y);  // y: from the row's top edge
+  // Where a column stands in its line, and the other way round (x from the text's left edge, y from the row's top).
+  void PointOfCol(LineLayout* ll, int col, float& x, float& y) const;
+  int ColOfPoint(LineLayout* ll, float x, float y, bool* inside = nullptr, bool* trailing = nullptr) const;
+  // The place in b, a line that differs from a in white space only, that corresponds to col in a (UTF-16).
+  static int MapSpaceCol(const wstring& a, const wstring& b, int col);
+  // The rectangles columns [a, b) take: one, or one per line they go across.
+  void Rects(LineLayout* ll, int a, int b, const std::function<void(float x0, float x1, float y)>& f) const;
   void SelRange(Pos& a, Pos& b) const;
   bool HasSelection() const { return anchor_.row != caret_.row || anchor_.col != caret_.col; }
   int RowLen(int row, int side) const;
@@ -313,6 +385,7 @@ class DiffView : public Pane {
   int RowForLine(int side, int line) const;
   void SelectWord(int row, int side, int col);
   void SetCurHunkFromRow(int row);
+  void Land();
   // language navigation (diffnav.cpp)
   struct At {                    // a point of the text
     int row = -1, col16 = 0;     // -1: none

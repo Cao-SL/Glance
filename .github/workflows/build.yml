@@ -1,0 +1,39 @@
+# Builds Release in an empty folder and runs the regression groups that need nothing but git (the language groups also
+# read installed SDKs and toolchains, whose versions differ between machines: run those locally before a release).
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        run: call build.cmd Release
+      - name: Regression checks
+        shell: pwsh
+        run: |
+          ./tools/regress/run.ps1 -exe build/Release/glance.exe -jobs 2 -slow 4 -only notes,diffopts,review,images,commitsearch,terminal,changes,conflict,history,gitdetails,modules,search,session,docs,data,preview,rename-files
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: glance
+          path: |
+            build/Release/glance.exe
+            build/Release/Glance-Setup.exe
+          if-no-files-found: error

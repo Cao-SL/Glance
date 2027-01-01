@@ -1,0 +1,134 @@
+## F7 goes on to the next file of the Git changes
+  (preview)alpha.txt (工作区) hunks=2 cur=0
+  (preview)alpha.txt (工作区) hunks=2 cur=1
+  (preview)alpha.txt (工作区) hunks=2 cur=1
+  status=已是最后一处更改，再按 F7 转到下一个文件: beta.txt (2/3)
+  (preview)beta.txt (工作区) hunks=1 cur=0
+  (preview)delta.js (工作区) hunks=1 cur=0
+  (preview)delta.js (工作区) hunks=1 cur=0
+  status=已是最后一个文件，回到此文件的第一处更改。
+## Shift+F7 goes back to the last change of the file before
+  (preview)beta.txt (工作区) hunks=1 cur=0
+  (preview)alpha.txt (工作区) hunks=2 cur=1
+## notes in a comparison
+  rows=49-49 side=1
+  count=1 new=1
+  alpha.txt:50 | First in two lines
+  rows=2-2 side=0
+  count=2 new=2
+  alpha.txt:3 old | About the removed line
+  alpha.txt:50 | First in two lines
+  row 2 old 3 note
+  row 49 new 50 note
+## notes in the editor
+  count=3 new=3
+  alpha.txt:3 old | About the removed line
+  alpha.txt:50 | First in two lines
+  sub\delta.js:20 | Use one declaration
+  批注: Use one declaration
+  none on 22:
+## a note follows its lines
+  count=3 new=3
+  alpha.txt:3 old | About the removed line
+  alpha.txt:52 | First in two lines
+  sub\delta.js:20 gone | Use one declaration
+## the notes as Markdown
+  请根据下面的 3 条审阅批注修改代码：
+
+  1. `alpha.txt:3 (修改前的版本)`
+  ```
+  alpha line 3
+  ```
+
+  About the removed line
+
+  2. `alpha.txt:52`
+  ```
+  alpha line fifty
+  ```
+
+  First
+  in two lines
+
+  3. `sub/delta.js:20 (写批注时的行号，这段代码之后已改动)`
+  ```javascript
+  let twenty = 20;
+  ```
+
+  Use one declaration
+## the list of notes
+  open rows=5 sel=2 filter=
+  0	把 3 条新批注粘贴到终端
+  1	复制 3 条新批注 (Markdown)
+  *2	alpha.txt:3 | About the removed line | 旧版本
+  3	alpha.txt:52 | First in two lines
+  4	delta.js:20 | Use one declaration | 代码已改动
+  count=3 new=3
+  alpha.txt:3 old | About the removed line
+  alpha.txt:52 | First in two lines
+  sub\delta.js:20 gone | Use one declaration
+## edit and remove a note
+  count=3 new=3
+  alpha.txt:3 old | Changed text
+  alpha.txt:52 | First in two lines
+  sub\delta.js:20 gone | Use one declaration
+  count=2 new=2
+  alpha.txt:3 old | Changed text
+  sub\delta.js:20 gone | Use one declaration
+## the notes go into the terminal once
+  panel=on terminals=1
+  count=2 new=0
+  alpha.txt:3 old sent | Changed text
+  sub\delta.js:20 sent gone | Use one declaration
+
+  count=0 new=0
+## notes survive a restart
+  count=1 new=1
+  beta.txt:10 | Kept
+  ended: 0
+  count=1 new=1
+  beta.txt:10 | Kept
+## viewed marks in a branch comparison
+  ok
+  M +4 -2 alpha.txt
+  M +1 -1 beta.txt
+  M +1 -1 sub\delta.js
+  M +1 -1 zeta.txt
+  marked:
+  M +4 -2 alpha.txt
+  M +1 -1 viewed beta.txt
+  M +1 -1 sub\delta.js
+  M +1 -1 viewed zeta.txt
+## staging and committing keep a mark, a change takes it away
+  M +4 -2 alpha.txt
+  M +1 -1 viewed beta.txt
+  M +1 -1 sub\delta.js
+  M +1 -1 viewed zeta.txt
+  M +4 -2 alpha.txt
+  M +1 -1 changed-since-viewed beta.txt
+  M +1 -1 sub\delta.js
+  M +1 -1 viewed zeta.txt
+## what a screen reader is told
+    beta.txt M
+  * 与 main 比较  · 4 个文件  · 已看 1   +7  −5
+    beta.txt 看过后有改动  +1  −1 M
+    删除: zeta line 5 添加: zeta line five
+    [上一处]
+    [下一处]
+    [忽略空白差异]
+    [内联显示]
+  活动栏
+    [资源管理器]
+    [搜索]
+    [源代码管理]
+    [变更审阅]
+    [大纲]
+    [管理]
+## marking goes on to the next file not viewed
+  (preview)beta.txt (main ↔ 工作区) hunks=1 cur=0
+  (preview)delta.js (main ↔ 工作区) hunks=1 cur=0
+  M +4 -2 viewed alpha.txt
+  M +1 -1 viewed beta.txt
+  M +1 -1 viewed sub\delta.js
+  M +1 -1 viewed zeta.txt
+  status=这是列表中的最后一个文件。

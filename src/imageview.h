@@ -12,6 +12,8 @@ bool IsSvgDoc(const Doc* d);  // a text document with an .svg extension
 // would fill the width it has with that aspect ratio. False when the text has no <svg element.
 bool SvgNaturalSize(const string& text, float& w, float& h, bool* ratioOnly = nullptr);
 struct ID2D1SvgDocument;
+struct IWICBitmapDecoder;
+struct IWICImagingFactory;
 // After CreateSvgDocument: the root <svg> fills the viewport the document is given (its own width / height are in the
 // natural size already, and Direct2D may not know their units), and one without a viewBox gets one of its natural
 // size, so that it scales with the size it is drawn at, as an image in a browser does.
@@ -60,14 +62,24 @@ class ImageView : public Pane {
     int w = 0, h = 0;        // decoded bitmap size
     int srcW = 0, srcH = 0;  // natural size (after orientation)
     int frames = 1;
+    double scale = 1;        // bitmap pixels per image pixel
     wstring format;
     std::vector<uint8_t> data;  // 32bpp premultiplied BGRA
   };
   // Decodes the first frame of an image file with WIC (any thread), EXIF orientation applied; scaled down to fit
   // maxDim pixels on its longer side when maxDim > 0 (and always within texture and memory limits).
   static std::shared_ptr<Pixels> DecodeFile(const wstring& path, wstring& err, int maxDim = 0);
+  struct DecodeOpts {
+    int maxDim = 0;
+    double maxPixels = 64e6;
+    double scale = 1;       // at most this many bitmap pixels per image pixel (two versions compared: the same for both)
+    bool sizeOnly = false;  // the size, the format and the scale it would be decoded at, without the pixels
+  };
+  // The same for the bytes of a file (a version out of git)
+  static std::shared_ptr<Pixels> DecodeBytes(const string& bytes, wstring& err, const DecodeOpts& o);
 
  private:
+  static std::shared_ptr<Pixels> Decode(IWICImagingFactory* wic, IWICBitmapDecoder* dec, wstring& err, const DecodeOpts& o);
   DocPtr doc_;
   std::shared_ptr<Pixels> px_;     // decoded raster image
   std::shared_ptr<bool> alive_;    // guards worker callbacks

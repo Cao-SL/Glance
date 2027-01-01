@@ -3,6 +3,9 @@
 #include "pane.h"
 
 struct TermSession;
+struct TermFind;     // (terminal_impl.h, termfind.cpp)
+struct TermFindJob;
+struct StatusItem;
 
 // Resolves a path printed by a program: absolute, relative to one of `bases` (also with git's a/ b/ prefixes), or
 // else the single file of `index` (paths relative to `root`) ending with it. Any thread.
@@ -53,6 +56,18 @@ class TerminalPanel : public Pane {
   bool FindVisible(int id, const wstring& needle, float& x, float& y);
   std::function<void(int id)> onSessionClosed;
 
+  // Find in the active terminal: scrollback and screen (termfind.cpp)
+  void OpenFind();
+  bool FindHasFocus() const;
+
+  // What asks for the user (attention.h): a bell, a notification, a task that ended. The tab is marked until it is
+  // looked at; with the window behind others the taskbar button flashes.
+  void TaskEnded(int id, const wstring& text, int level);
+  void WindowActivated();
+  void AddStatusItems(std::vector<StatusItem>& items);  // marked terminals while the panel is hidden
+
+  wstring Remote(const wstring& op, const wstring& arg);  // test hook: view terminal <op> [arg]
+
   void OnSessionOutput(TermSession* s);  // internal
   void OnSessionExit(TermSession* s);    // internal
 
@@ -82,30 +97,73 @@ class TerminalPanel : public Pane {
   bool selecting_ = false;
   wchar_t highSurrogate_ = 0;
   ScrollBar vbar_;
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 
+  static constexpr int kButtons = 6;
   float HeaderH() const { return 35; }
   float PadX() const { return 12; }
+  float TabsLeft() const { return W() < 360 ? 10.f : 70.f; }
+  float TabsRight() const { return W() - 8 - kButtons * 26 - 6; }
   TermSession* Active() const { return active_ >= 0 && active_ < (int)sessions_.size() ? sessions_[active_].get() : nullptr; }
   int IndexOf(int id) const;
   wstring TabText(int i) const;
+  wstring TabTip(int i) const;  // why it is marked
+  std::vector<std::pair<float, float>> TabRects() const;
   void Metrics();
   void ResizeSessions();
   void CellAt(float x, float y, int64_t& row, int& col) const;
   void Activate(int i);
+  void ActiveChanged();
   void CloseSession(int i);
   void ShellMenu();
   int HitTab(float x, float y, bool* close) const;
   int HitButton(float x, float y) const;
   wstring SelectionText(TermSession* s) const;
-  // Ctrl+click links: file paths (with optional :line:col) and URLs in the output
+  // Links: the ones a program marked (OSC 8; underlined under the mouse, opened with Ctrl+click), else file paths
+  // (with optional :line:col) and URLs found in the text (with Ctrl held)
   struct Link {
-    int64_t row = -1;
-    int c0 = 0, c1 = 0;  // cells [c0, c1)
+    int64_t row = -1, row1 = -1;  // TermSession::dropped + index
+    int c0 = 0, c1 = 0;           // cells [c0, c1) of the row
     wstring target;
     int line = -1, col = -1;
     bool url = false;
+    uint16_t osc = 0;  // the marked link's slot ...
+    string uri;        // ... and address
+    wstring shown;     // the text of the cells (the link is gone when it changes)
+    bool Has(int64_t r, int col) const;
   };
   Link hoverLink_;
-  bool LinkAt(float x, float y, Link& out) const;
+  bool LinkAt(float x, float y, Link& out, bool markedOnly = false) const;
   void OpenLink(const Link& l);
+  void CheckHover();  // after output: is the text still there?
+  // The mouse, for programs that ask for it (Shift keeps it here)
+  float mouseX_ = -1, mouseY_ = -1;
+  int mouseBtns_ = 0;       // pressed buttons the program was told about
+  uint64_t mouseUid_ = 0;   // that program's session
+  float wheel_ = 0;         // parts of a notch
+  bool wheelSide_ = false;  // of a horizontal wheel
+  bool MouseGoes(const TermSession* s, float x, float y, unsigned mods) const;
+  void TellMouse(TermSession* s, float x, float y, unsigned mods);
+  void ReleaseMouse(int buttons, unsigned mods = 0);
+  void Output(TermSession* s, std::string_view data);  // to the session's screen, and what follows from it
+  // Attention
+  std::optional<std::pair<wstring, int>> missed_;  // the last message shown while the window was behind others
+  bool Seen(const TermSession* s) const;
+  void Attention(TermSession* s, bool bell, const std::optional<wstring>& note);
+  void Mark(TermSession* s, const wstring& why);
+  void Looked();
+  // Find
+  static constexpr UINT_PTR kFindTimer = 7;
+  std::unique_ptr<TermFind> find_;
+  bool FindOpen() const;
+  void LayoutFind();
+  void FindFrom();
+  void OnFind(int dir);
+  void FindChanged();
+  void FindTimer();
+  void FindRun();
+  void FindGot(TermFindJob* j, uint64_t uid, uint32_t epoch, int64_t settled);
+  void FindGo(int i, bool keep = true);
+  void PaintHits(Canvas& c, TermSession* s, int64_t a, float y);
+  wstring FindState() const;
 };

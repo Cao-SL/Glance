@@ -35,9 +35,10 @@ void GitAsync(const wstring& cwd, const wstring& args, std::function<void(ProcRe
 // A long git run that the user can stop (submodule clones): the process and everything it starts run in a job
 // object, ended as a whole when `cancel` becomes true (checked every 100 ms) or after `timeoutMs`. `onOutput`
 // (worker threads, one call at a time) gets the output as it comes (err: from stderr). A cancelled run returns
-// code kProcCancelled.
+// code kProcCancelled. keepOut false: stdout only goes to onOutput, the result does not collect it (output of any size).
 constexpr int kProcCancelled = -1100;
 constexpr int kProcNoMemory = -1190;
 bool TellNoMemory(const ProcResult& r, const wchar_t* what);  // when it is that (UI thread, job.h): true, and what it says is told
 ProcResult RunCancellable(const wstring& cmdline, const wstring& cwd, const std::atomic<bool>& cancel,
-                          std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs);
+                          std::function<void(const char* data, size_t n, bool err)> onOutput, DWORD timeoutMs,
+                          bool keepOut = true);

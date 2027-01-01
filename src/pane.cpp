@@ -1,4 +1,5 @@
 #include "pane.h"
+#include "uia.h"
 
 #include <uxtheme.h>
 
@@ -25,6 +26,7 @@ static void RegisterPaneClass() {
 }
 
 Pane::~Pane() {
+  uia::Gone(this);
   if (hwnd) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     DestroyWindow(hwnd);
@@ -118,6 +120,10 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_ERASEBKGND: return 1;
+    case WM_GETOBJECT:
+      if (LRESULT o; uia::GetObject(this, wp, lp, o)) return o;
+      break;
+    case uia::kMessage: uia::Handle(this); return 0;
     case WM_SIZE:
       wpx_ = LOWORD(lp), hpx_ = HIWORD(lp);
       if (rt_) rt_->Resize(D2D1::SizeU(std::max(1, wpx_), std::max(1, hpx_)));
@@ -167,6 +173,7 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
       if (KeyDown((UINT)wp, CurrentMods())) {
         skipChar_ = true;
+        uia::Changed(this);
         return 0;
       }
       break;
@@ -179,7 +186,7 @@ LRESULT Pane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       Char((wchar_t)wp);
       return 0;
     case WM_KEYUP: skipChar_ = false; break;
-    case WM_SETFOCUS: FocusChanged(true); Invalidate(); return 0;
+    case WM_SETFOCUS: FocusChanged(true); Invalidate(); uia::Changed(this); return 0;
     case WM_KILLFOCUS: FocusChanged(false); Invalidate(); return 0;
     case WM_SETCURSOR:
       if (LOWORD(lp) == HTCLIENT && (HWND)wp == hwnd) {

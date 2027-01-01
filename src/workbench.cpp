@@ -9,6 +9,9 @@
 #include "autosave.h"
 #include "blame.h"
 #include "bookmarks.h"
+#include "diffseq.h"
+#include "uia.h"
+#include "notes.h"
 #include "breadcrumbs.h"
 #include "stickyscroll.h"
 #include "chrome.h"
@@ -30,6 +33,7 @@
 #include "csvview.h"
 #include "hugedoc.h"
 #include "hugeview.h"
+#include "imagecmp.h"
 #include "imageview.h"
 #include "lang/core/index.h"
 #include "lang/frontend.h"
@@ -140,6 +144,7 @@ void ReplaceDocText(Doc* d, const string& utf8, bool resetUndo) {
   d->version++;  // (through the helper view: no editor saw the change; caches of the text are keyed by it)
   diag::TextReplaced(d);
   bookmarks::TextReplaced(d);
+  notes::TextReplaced(d);
 }
 }  // namespace
 
@@ -247,6 +252,8 @@ void Workbench::CreateChildren() {
   folderCmp->CreateView(hwnd);
   refs = new RefsView();
   refs->CreateView(hwnd);
+  explorer->uiaName = L"资源管理器", search->uiaName = L"搜索", scm->uiaName = L"源代码管理", reviewView->uiaName = L"变更审阅";
+  outline->uiaName = L"大纲", folderCmp->uiaName = L"比较文件夹", refs->uiaName = L"引用", activity->uiaName = L"活动栏";
   review::onChanged = [this] { OnReviewChanged(); };
 
   sideSash_ = std::make_unique<Sash>();
@@ -308,6 +315,7 @@ void Workbench::CreateChildren() {
 
   terminal = new TerminalPanel();
   terminal->CreatePanel(hwnd);
+  terminal->uiaName = L"终端";
   terminal->ApplyZoom(0);
   terminal->onClosePanel = [this] { ShowPanel(false); };
   terminal->onToggleMaximize = [this] { ToggleMaximizePanel(); };
@@ -318,6 +326,7 @@ void Workbench::CreateChildren() {
 
   quick = new QuickPick();
   quick->CreatePick(hwnd);
+  status->uiaName = L"状态栏", quick->uiaName = L"快速打开";
 
   git::onChanged = [this] {
     scm->Update();
@@ -489,7 +498,7 @@ void Workbench::ToggleMaximizePanel() {
   Layout();
 }
 
-bool Workbench::TerminalFocused() const { return terminal && GetFocus() == terminal->hwnd; }
+bool Workbench::TerminalFocused() const { return terminal && (GetFocus() == terminal->hwnd || terminal->FindHasFocus()); }
 
 void Workbench::RunInTerminal(const wstring& cmd) {
   ShowPanel(true, true);
@@ -932,7 +941,9 @@ void Workbench::OpenDiff(const wstring& path, bool staged) {
   // a repository on a network path: git and the working tree are read on a worker (the share may be slow)
   bool net = IsNetworkPath(path) || IsNetworkPath(top);
   bool sbs = settings::GetBool(L"diff", L"sideBySide", true);
-  wstring from = git::RenamedFrom(*st, path, staged), old = from.empty() ? name : SlashPath(PathRel(from, top));
+  wstring from = git::RenamedFrom(*st, path, staged);
+  if ((IsImagePath(path) || IsImagePath(from)) && imgcmp::OpenGitChange(path, staged)) return;
+  wstring old = from.empty() ? name : SlashPath(PathRel(from, top));
   wstring title = git::RenameTitle(from, path) + (staged ? L" (已暂存)" : L" (工作区)");
   string left, right;
   // (again: the names first, they can change with the state)
@@ -1148,6 +1159,7 @@ void Workbench::RefreshCompares(const wstring* path) {
     if (path ? !(IEq(d->diffPath, *path) || IEq(d->diffLeftPath, *path)) : !d->diffGit) continue;
     ReloadCompare(d);
   }
+  imgcmp::Refresh(path);
 }
 
 // Both sides of a git change as text. False when it cannot be shown side by side (binary content, merge
@@ -1195,6 +1207,10 @@ DocPtr Workbench::CompareFiles(const wstring& leftPath, const wstring& rightPath
               : ln.empty() || rn.empty() ? ln + rn + L" (比较)"
               : IEq(ln, rn)              ? ln + L" (比较)"
                                          : ln + L" ↔ " + rn;
+  if ((IsImagePath(leftPath) || IsImagePath(rightPath)) && (leftPath.empty() || imgcmp::Comparable(leftPath)) &&
+      (rightPath.empty() || imgcmp::Comparable(rightPath)))
+    return imgcmp::OpenFiles(leftPath, rightPath, leftLabel.empty() ? shown(leftPath) : leftLabel,
+                             rightLabel.empty() ? shown(rightPath) : rightLabel, t);
   // both files (on a worker when one is on a network path); why it failed is said on the UI thread
   struct Why {
     wstring text;
@@ -1404,6 +1420,7 @@ static void OpenFileCommitDiff(const wstring& top, const FileRev& v, const wstri
       else g_wb->OpenVirtual(title, s.out, L"diff", tip);
     });
   };
+  if (imgcmp::OpenCommitFile(top, v.hash, v.abbrev, v.name, v.orig, true)) return;
   if (!settings::GetBool(L"diff", L"sideBySide", true)) return unified();
   wstring before = v.orig.empty() ? v.name : v.orig, after = v.name, hash = v.hash, abbrev = v.abbrev;
   GitAsync(top, L"show " + QuoteArg(hash + L"^:" + before), [=](ProcResult a) {
@@ -1440,6 +1457,16 @@ void Workbench::CompareWithRevisionOf(const wstring& path, const wstring& top, c
     if (TellNoMemory(r, L"无法读取该版本")) return;
     // not there under this name: the file may have been renamed since — try the names it had before
     if (!r.ok()) return CompareWithRevisionOf(path, top, rev, names, label);
+    if (IsImagePath(path)) {
+      imgcmp::Spec s;
+      s.title = git::RenameTitle(PathJoin(top, name), path) + L" (" + label + L" ↔ 当前)";
+      s.leftLabel = name + L" (" + label + L")", s.rightLabel = (root.empty() ? path : SlashPath(PathRel(path, root))) + L" (当前)";
+      s.key = L"img:rev:" + rev + L":" + Lower(path);
+      s.watch.assign(1, path);
+      s.left = imgcmp::GitReader(top, rev + L":" + name), s.right = imgcmp::FileReader(path);
+      s.focus = true, s.preview = false;
+      return void(imgcmp::Open(std::move(s)));
+    }
     string left;
     if (!DecodeText(r.out, left)) return Notify(L"该版本中的文件不是文本文件，无法比较。", 1);
     DocPtr d = FindDoc(path);
@@ -1612,11 +1639,13 @@ void Workbench::CopyAsMarkdown() {
 }
 
 void Workbench::OpenReviewDiff(const wstring& path) {
+  if (reviewView->OpenWithoutDiff(path)) return;  // (binary, too large)
   string base, cur;
   bool sbs = settings::GetBool(L"diff", L"sideBySide", true);
   wstring name = SlashPath(!root.empty() && PathUnder(path, root) ? PathRel(path, root) : path);
-  wstring title = PathName(path) + L" (审阅)", ll = name + L" (检查点 " + review::TimeText(review::CheckpointTime()) + L")",
-          rl = name + L" (当前)", key = L"review:" + Lower(path);
+  const uint64_t cp = review::Compared();  // (the tab stays with the checkpoint it was opened for)
+  wstring title = PathName(path) + L" (审阅)", ll = name + L" (" + review::Label() + L")", rl = name + L" (当前)",
+          key = L"review:" + (cp ? std::to_wstring(cp) + L":" : L"") + Lower(path);
   if (IsNetworkPath(path)) {  // the current side read on a worker (the share may be slow)
     // git-like text when it cannot be shown side by side; the file itself when there is no base
     auto unified = [this, path] {
@@ -1644,11 +1673,11 @@ void Workbench::OpenReviewDiff(const wstring& path) {
       netio::TestDelay(path);
       return sides(l, r);
     };
-    OpenCompareSoon(title, ll, rl, key, path, false, true, read, [path](const DocPtr& d) {
+    OpenCompareSoon(title, ll, rl, key, path, false, true, read, [path, cp](const DocPtr& d) {
       d->diffReview = true;
-      d->diffReload = [path](string& l, string& r) { return review::Sides(path, l, r); };
-      d->diffReloadOff = [path]() -> DiffRead {
-        auto s = review::SidesReader(path);
+      d->diffReload = [path, cp](string& l, string& r) { return review::Sides(path, l, r, cp); };
+      d->diffReloadOff = [path, cp]() -> DiffRead {
+        auto s = review::SidesReader(path, cp);
         if (!s) return [](string&, string&) { return false; };
         return [s, path](string& l, string& r) {
           netio::TestDelay(path);
@@ -1661,7 +1690,7 @@ void Workbench::OpenReviewDiff(const wstring& path) {
   if (sbs && review::Sides(path, base, cur)) {
     DocPtr d = OpenCompare(title, base, cur, ll, rl, key, path, false, true);
     d->diffReview = true;
-    d->diffReload = [path](string& l, string& r) { return review::Sides(path, l, r); };
+    d->diffReload = [path, cp](string& l, string& r) { return review::Sides(path, l, r, cp); };
     return;
   }
   string text;
@@ -1693,7 +1722,7 @@ void Workbench::OpenReviewText(const wstring& path, const string& text) {
 
 void Workbench::OnReviewChanged() {
   reviewView->Update();
-  activity->reviewBadge = (int)review::Entries().size();
+  activity->reviewBadge = (int)review::Pending().size();
   activity->Invalidate();
   // keep open review diffs current while the files keep changing
   for (auto& d : docs_) {
@@ -1737,7 +1766,7 @@ void Workbench::ReconcileReview() {
     now = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000;
   }
   std::vector<wstring> clean;
-  for (auto& e : review::Entries()) {
+  for (auto& e : review::Pending()) {
     if (e.time + 3000 > now) continue;  // the git state may be older than the change
     auto st = git::RepoFor(e.path);
     if (!st->repo) continue;
@@ -1754,7 +1783,7 @@ void Workbench::ReconcileReview() {
     // listed its deletion, and dropping it here would take away the only way to get it back.
     if (IsFile(e.path) || e.committed || reviewSeenDirty_.count(key)) clean.push_back(e.path);
   }
-  if (review::Entries().empty()) reviewSeenDirty_.clear();
+  if (review::Pending().empty()) reviewSeenDirty_.clear();
   for (auto& p : clean) {
     reviewSeenDirty_.erase(Lower(p));
     review::Accept(p);
@@ -3042,6 +3071,7 @@ void Workbench::UpdateStatus() {
   }
   netio::AddStatusItems(L);  // files being opened from / saved to a network path
   tasks::AddStatusItems(L);  // running tasks
+  terminal->AddStatusItems(L);  // a terminal asks to be looked at while the panel is hidden
   submodule::AddStatusItems(L);  // a submodule command running (cancellable)
   formatter::AddStatusItems(L);  // a format running, the last one failing
   texttools::AddStatusItems(L);  // a JSON format / minify running on a large text
@@ -3049,6 +3079,14 @@ void Workbench::UpdateStatus() {
   cli::AddStatusItems(L, ActiveDoc());  // a launcher (git, a terminal) waits for this tab to close
   Doc* d = ActiveDoc();
   EditorGroup* g = ActiveGroup();
+  if (int n = notes::NewCount(); n > 0) {  // review notes waiting to be handed over
+    StatusItem it;
+    it.icon = 0xEA6B;  // codicon "comment"
+    it.text = Format(L"%d 条批注", n);
+    it.tip = Format(L"%d 条审阅批注还没有发送。点击查看、发送到终端或复制", n);
+    it.onClick = [] { cmds::Run(L"notes.list"); };
+    L.push_back(it);
+  }
   if (int n = g ? g->ConflictCount() : 0; n > 0) {
     // unresolved merge conflicts in the file being edited: always in sight, one click to the next
     StatusItem cf;
@@ -3073,6 +3111,7 @@ void Workbench::UpdateStatus() {
     }
     mdedit::AddStatusItems(R, g, d);  // Markdown: word count
     if (g->hex->Visible() && g->hex->Current() == d) g->hex->StatusItems(R);  // offset, selection, byte, size
+    imgcmp::AddStatusItems(R, g, d);
     if (g->PdfActive()) g->pdf->StatusItems(R);  // page, selection, size, zoom
     if (g->img->Visible() && g->img->Current() == d) {
       auto in = g->img->GetInfo();
@@ -3285,6 +3324,7 @@ void Workbench::SettingsMenu(int selected) {
              if (g->md) g->md->Reparse();
          }, true);
   toggle(L"终端: 选中即复制", L"terminal", L"copyOnSelect", false, L"", nullptr, true);
+  toggle(L"终端: 响铃或任务结束时提醒", L"terminal", L"attention", true, L"窗口不在前台时闪烁任务栏按钮，并标记对应的终端标签", nullptr, true);
   {
     int size = settings::GetInt(L"terminal", L"fontSize", 13);
     PickItem it;
@@ -3862,6 +3902,7 @@ void Workbench::RegisterCommands() {
   csvview::RegisterCommands();   // CSV: 以表格查看 / 设置分隔符 / 按 CSV 查看 (csvview.h)
   cli::RegisterCommands();        // 设置 Glance 为 Git 的编辑器和比较工具 (cli.h)
   cmds::Add(L"editor.toggleWordWrap", L"切换自动换行", L"Alt+Z", [this] {
+    if (auto* g = ActiveGroup(); g && g->DiffActive()) return g->diff->SetWrap(!g->diff->Wraps());  // (a setting of its own)
     bool on = !settings::GetBool(L"editor", L"wordWrap", false);
     settings::SetBool(L"editor", L"wordWrap", on);
     for (auto& g : groups_) g->SetWrap(on);
@@ -3875,6 +3916,12 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"bookmarks.list", L"书签: 列出所有书签", L"", [] { bookmarks::ShowList(); });
   cmds::Add(L"bookmarks.clearFile", L"书签: 清除此文件的书签", L"", [] { bookmarks::ClearFile(); }, textDoc);
   cmds::Add(L"bookmarks.clearAll", L"书签: 清除所有书签", L"", [] { bookmarks::ClearAll(); });
+  cmds::Add(L"notes.add", L"审阅批注: 在选中的行或光标处添加", L"Ctrl+Alt+N", [] { notes::Add(); });
+  cmds::Add(L"notes.list", L"审阅批注: 列出全部批注", L"", [] { notes::ShowList(); });
+  cmds::Add(L"notes.send", L"审阅批注: 把新批注发送到终端", L"", [] { notes::Send(); });
+  cmds::Add(L"notes.copy", L"审阅批注: 复制为 Markdown", L"", [] { notes::Copy(); });
+  cmds::Add(L"notes.clearSent", L"审阅批注: 清除已发送的批注", L"", [] { notes::ClearSent(); });
+  cmds::Add(L"notes.clearAll", L"审阅批注: 清除所有批注", L"", [] { notes::ClearAll(); });
   cmds::Add(L"workbench.changeLanguage", L"更改语言模式", L"Ctrl+K M", [this, G] {
     std::vector<PickItem> items;
     Doc* d = ActiveDoc();
@@ -3968,6 +4015,8 @@ void Workbench::RegisterCommands() {
   cmds::Add(L"image.zoomFit", L"图片: 适应窗口", L"", [this] { ActiveGroup()->img->ApplyZoomKey(0); }, imgShown);
   cmds::Add(L"image.zoomActual", L"图片: 实际大小 (100%)", L"", [this] { ActiveGroup()->img->ApplyZoomKey(2); }, imgShown);
 
+  imgcmp::AddCommands();
+
   // views
   cmds::Add(L"view.explorer", L"显示资源管理器", L"Ctrl+Shift+E", [this] { ShowSideView(SideView::Explorer); }, nullptr, true);
   cmds::Add(L"view.search", L"显示搜索", L"", [this] { ShowSideView(SideView::Search); }, nullptr, true);
@@ -4012,9 +4061,15 @@ void Workbench::RegisterCommands() {
   auto fileOrDiff = [fileDoc, inDiff] { return inDiff() || fileDoc(); };
   cmds::Add(L"editor.nextChange", L"转到下一处更改", L"Alt+F3", [changeNav] { changeNav(1); }, fileOrDiff);
   cmds::Add(L"editor.previousChange", L"转到上一处更改", L"Shift+Alt+F3", [changeNav] { changeNav(-1); }, fileOrDiff);
-  cmds::Add(L"diff.nextChange", L"差异: 下一处更改", L"F7", [this] { ActiveGroup()->DiffNav(1); }, inDiff);
-  cmds::Add(L"diff.previousChange", L"差异: 上一处更改", L"Shift+F7", [this] { ActiveGroup()->DiffNav(-1); }, inDiff);
+  // (an image or a binary file between two comparisons: F7 goes on from there, diffseq.h)
+  auto inDiffs = [this, inDiff] { return inDiff() || diffseq::Reached(ActiveDoc()); };
+  auto diffNav = [this, inDiff](int dir) { inDiff() ? ActiveGroup()->DiffNav(dir) : diffseq::GoOn(ActiveDoc(), dir); };
+  cmds::Add(L"diff.nextChange", L"差异: 下一处更改", L"F7", [diffNav] { diffNav(1); }, inDiffs);
+  cmds::Add(L"diff.previousChange", L"差异: 上一处更改", L"Shift+F7", [diffNav] { diffNav(-1); }, inDiffs);
   cmds::Add(L"diff.toggleInline", L"差异: 切换内联/并排视图", L"", [this] { ActiveGroup()->DiffToggleInline(); }, inDiff);
+  cmds::Add(L"diff.toggleIgnoreWhitespace", L"差异: 忽略空白差异", L"",
+            [this] { ActiveGroup()->diff->SetIgnoreSpace(!ActiveGroup()->diff->IgnoresSpace()); }, inDiff);
+  cmds::Add(L"diff.toggleWordWrap", L"差异: 自动换行", L"", [this] { ActiveGroup()->diff->SetWrap(!ActiveGroup()->diff->Wraps()); }, inDiff);
   // merge conflicts in the active editor (also the actions shown above each conflict and the context menu)
   auto conflicts = [this] { return ActiveGroup() && ActiveGroup()->ConflictCount() > 0; };
   cmds::Add(L"merge.nextConflict", L"合并冲突: 下一处冲突", L"Alt+F7", [this] { ActiveGroup()->ConflictNav(1); }, conflicts);
@@ -4054,6 +4109,10 @@ void Workbench::RegisterCommands() {
   auto hasFolder = [this] { return !root.empty(); };
   cmds::Add(L"review.acceptAll", L"变更审阅: 全部接受（新建检查点）", L"", [this] { reviewView->AcceptAll(); }, hasFolder);
   cmds::Add(L"review.revertAll", L"变更审阅: 全部还原到检查点", L"", [this] { reviewView->RevertAll(); }, hasFolder);
+  cmds::Add(L"review.newCheckpoint", L"变更审阅: 新建检查点...", L"", [this] { reviewView->NewCheckpoint(); }, hasFolder);
+  cmds::Add(L"review.selectCheckpoint", L"变更审阅: 选择对比的检查点...", L"", [this] { reviewView->PickCheckpoint(); }, hasFolder);
+  cmds::Add(L"review.deleteCheckpoint", L"变更审阅: 删除正在对比的检查点...", L"", [this] { reviewView->DeleteCheckpoint(); },
+            [] { return review::Compared() != 0; });
   cmds::Add(L"review.openChanges", L"变更审阅: 查看当前文件自检查点以来的更改", L"", [this] {
     Doc* d = ActiveDoc();
     if (d && !d->path.empty()) OpenReviewDiff(d->path);
@@ -4067,6 +4126,11 @@ void Workbench::RegisterCommands() {
   }, nullptr, true);
   cmds::Add(L"panel.maximize", L"最大化/还原面板", L"", [this] { ToggleMaximizePanel(); });
   cmds::Add(L"terminal.kill", L"终止活动终端", L"", [this] { terminal->KillActive(); }, [this] { return terminal->HasSessions(); });
+  // (Ctrl+F, F3 and Ctrl+Shift+F mean something to the programs in it or to all of Glance; this one never reached them)
+  cmds::Add(L"terminal.find", L"在终端中查找", L"Ctrl+Alt+F", [this] {
+    ShowPanel(true, true);
+    terminal->OpenFind();
+  }, [this] { return terminal->HasSessions(); }, true);
   cmds::Add(L"terminal.clear", L"清除终端", L"", [this] { terminal->Clear(); }, [this] { return terminal->HasSessions(); });
   cmds::Add(L"tasks.run", L"任务: 运行任务...", L"", [] { tasks::PickAndRun(); }, nullptr, true);
   cmds::Add(L"tasks.rerun", L"任务: 重新运行上一个任务", L"Ctrl+Shift+B", [] { tasks::Rerun(); }, nullptr, true);
@@ -4159,10 +4223,16 @@ void Workbench::RegisterCommands() {
     Doc* d = ActiveDoc();
     if (d && !d->path.empty()) OpenDiff(d->path, false);
   }, repo);
+  cmds::Add(L"git.searchCommits", L"Git: 搜索提交...", L"", [this] {
+    ShowSideView(SideView::Scm, false, true);
+    scm->OpenSearch();
+  }, repo);
+  cmds::Add(L"git.searchSelection", L"Git: 查找引入此代码的提交", L"", [this] { scm->SearchSelection(); }, repo);
   cmds::Add(L"git.fileHistory", L"Git: 查看当前文件历史", L"", [this] { FileHistory(false); }, repo);
   cmds::Add(L"compare.withRevision", L"比较: 将活动文件与某个分支、标签或提交中的版本比较...", L"", [this] { FileHistory(true); }, repo);
   // local history (localhistory.h): the versions of a file kept without git
   lhist::Install();
+  diffseq::Install();
   foldercmp::Install();
   cmds::Add(L"localHistory.show", L"本地历史: 显示文件时间线", L"", [] { lhist::ShowTimeline(lhist::ActivePath()); },
             [] { return !lhist::ActivePath().empty(); });
@@ -4352,7 +4422,7 @@ wstring Workbench::StateDump() {
     auto* g = groups_[gi].get();
     for (int i = 0; i < (int)g->tabs.size(); i++) {
       Doc* d = g->tabs[i].get();
-      static const wchar_t* kinds[] = {L"text", L"huge", L"preview", L"diff", L"image", L"hex", L"pdf"};
+      static const wchar_t* kinds[] = {L"text", L"huge", L"preview", L"diff", L"image", L"hex", L"pdf", L"imagecmp"};
       wstring info = Format(L"%d.%d %s%s%s kind=%s lang=%s enc=%s eol=%s", gi, i, i == g->active ? L"*" : L"",
                             i == g->previewTab ? L"(preview)" : L"", d->title.c_str(), kinds[(int)d->kind],
                             d->lang ? d->lang->id : L"-", EncName(d->fmt).c_str(), EolName(d->fmt.eol));
@@ -4377,8 +4447,7 @@ wstring Workbench::StateDump() {
                                st->behind)
                       : L"none");
   for (auto& e : review::Entries())
-    kv(L"review", Format(L"%c %s +%d -%d%s", e.letter, PathRel(e.path, root).c_str(), e.added, e.removed,
-                         e.hasBase ? L"" : L" nobase"));
+    kv(L"review", ReviewView::Line(e));
   auto idx = fileindex::Get();
   kv(L"indexedFiles", std::to_wstring(idx ? idx->size() : 0));
   kv(L"status", status->message);
@@ -4599,6 +4668,7 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
     else if (name == L"outline") out = outline->Remote(op, oparg);
     else if (name == L"refs") out = refs->Remote(op, oparg);  // references and hierarchies (refsview.h)
     else if (name == L"editor" && ActiveGroup()) out = ActiveGroup()->Remote(op, oparg);
+    else if (name == L"terminal") out = terminal->Remote(op, oparg);
     else if (name == L"csv") out = csvview::Remote(op, oparg);  // the CSV table (csvview.h)
     else if (name == L"markdown") {  // the Markdown preview (markdown.h): the active group's, else one shown beside it
       EditorGroup* mg = ActiveGroup();
@@ -4606,25 +4676,13 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
         if ((!mg || !mg->md->Current()) && g->md->Current()) mg = g.get();
       out = mg ? mg->md->Remote(op, oparg) : L"error: no group";
     }
-    else out = L"error: view explorer|search|scm|outline|refs|editor|csv|markdown <op> [arg]";
+    else out = L"error: view explorer|search|scm|outline|refs|editor|terminal|csv|markdown <op> [arg]";
   }
   else if (cmd == L"termlink") {  // termlink <x> <y>: Ctrl+click at a point of the terminal (DIPs)
     auto p = Split(arg, L' ');
     if (p.size() < 2 || !terminal->OpenLinkAt((float)_wtof(p[0].c_str()), (float)_wtof(p[1].c_str()))) out = L"error: no link";
   }
-  else if (cmd == L"review") {
-    auto p = Split(arg, L' ');
-    wstring path = p.size() > 1 ? PathJoin(root, p[1]) : L"", err;
-    if (p.empty()) out = L"error: review diff|revert|accept <file> | checkpoint";
-    else if (p[0] == L"diff") OpenReviewDiff(path);
-    else if (p[0] == L"accept") review::Accept(path);
-    else if (p[0] == L"checkpoint") review::NewCheckpoint();
-    else if (p[0] == L"revert" && IsNetworkPath(path))  // (as the view does: on a worker; the outcome is notified)
-      out = review::RevertSoon({path}, [this](const std::vector<wstring>& e) {
-              Notify(e.empty() ? L"reverted" : L"还原失败: " + e[0], e.empty() ? 0 : 2);
-            }) ? L"ok pending" : L"ok";
-    else if (p[0] == L"revert" && !review::Revert(path, &err)) out = L"error: " + err;
-  }
+  else if (cmd == L"review") out = reviewView->Remote(arg);  // review diff|revert|accept <file> | checkpoint | ... (reviewview.cpp)
   else if (cmd == L"tree") {
     out.clear();
     EnumChildWindows(
@@ -4641,6 +4699,16 @@ void Workbench::RemoteCommand(const wstring& line, string& reply) {
           return TRUE;
         },
         (LPARAM)&out);
+  }
+  else if (cmd == L"uia") {  // uia side|tabs|diff|status|activity|quick: what a screen reader is told a view shows (uia.h)
+    Pane* sides[7] = {explorer, search, scm, reviewView, outline, folderCmp, refs};
+    Pane* p = arg == L"side" ? sides[std::clamp((int)CurrentSideView(), 0, 6)] : arg == L"tabs" ? (Pane*)ActiveGroup() : arg == L"diff" ? ActiveGroup()->diff.get()
+              : arg == L"status" ? (Pane*)status : arg == L"activity" ? (Pane*)activity : arg == L"quick" ? (Pane*)quick : nullptr;
+    out = p ? uia::Dump(p) : L"error: uia side|tabs|diff|status|activity|quick";
+  }
+  else if (cmd == L"note") {  // the review notes (notes.h)
+    size_t s1 = arg.find(L' ');
+    out = notes::Remote(arg.substr(0, s1), s1 == wstring::npos ? L"" : Trim(arg.substr(s1 + 1)));
   }
   else if (cmd == L"bookmark") {  // bookmark toggle|next|prev|list|pick <row>|remove <row>|clear|clearall|state (bookmarks.h)
     size_t s1 = arg.find(L' ');
@@ -4698,6 +4766,7 @@ LRESULT Workbench::Proc(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_ACTIVATE:
       if (LOWORD(wp) == WA_INACTIVE) lastFocus_ = GetFocus();
+      else if (terminal) RunOnUI([this] { terminal->WindowActivated(); });  // (it is in front only after this)
       return 0;
     case WM_SETFOCUS:
       if (lastFocus_ && IsWindow(lastFocus_) && IsChild(hwnd, lastFocus_)) SetFocus(lastFocus_);

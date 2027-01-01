@@ -69,8 +69,11 @@ float TextWidth(std::wstring_view s, IDWriteTextFormat* f);
 }  // namespace gfx
 
 // Thin wrapper over a render target with one reusable brush.
+struct CanvasRec;  // (uia.h)
+
 class Canvas {
  public:
+  static CanvasRec* rec;  // set while a view is asked what it shows (uia.h)
   ID2D1RenderTarget* rt;
   explicit Canvas(ID2D1RenderTarget* t);
   ID2D1SolidColorBrush* B(D2D1_COLOR_F c) {
@@ -87,6 +90,7 @@ class Canvas {
   // Draws text with some characters (positions) in a highlight color/bold.
   void TextHighlighted(std::wstring_view s, const std::vector<int>& hl, float x, float y, float w, float h,
                        D2D1_COLOR_F c, D2D1_COLOR_F hc, IDWriteTextFormat* f = nullptr);
+  void Said(std::wstring_view s, float x, float y, float w, float h);  // text drawn some other way: for `rec` only
   void Icon(wchar_t glyph, float cx, float cy, D2D1_COLOR_F c, gfx::Role role = gfx::Role::Icon);
   void PushClip(float x, float y, float w, float h);
   void PopClip();

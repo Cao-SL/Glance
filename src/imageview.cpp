@@ -25,26 +25,49 @@ ImageView::ImageView() = default;
 ImageView::~ImageView() = default;
 
 // ---------------------------------------------------------------- loading
-std::shared_ptr<ImageView::Pixels> ImageView::DecodeFile(const wstring& path, wstring& err, int maxDim) {
-  struct Co {
-    bool ok;
-    Co() : ok(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {}
-    ~Co() {
-      if (ok) CoUninitialize();
-    }
-  } co;
-  ComPtr<IWICImagingFactory> wic;
-  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
-    err = L"WIC 不可用";
-    return nullptr;
+namespace {
+struct Co {
+  bool ok;
+  Co() : ok(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {}
+  ~Co() {
+    if (ok) CoUninitialize();
   }
+};
+ComPtr<IWICImagingFactory> Wic(wstring& err) {
+  ComPtr<IWICImagingFactory> wic;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) err = L"WIC 不可用";
+  return wic;
+}
+wstring NoDecoder(HRESULT hr) {
+  return hr == WINCODEC_ERR_COMPONENTNOTFOUND ? L"系统没有此图片格式的解码器 (HEIC/AVIF 等需要从 Microsoft Store 安装扩展)"
+                                              : L"无法解码此图片";
+}
+}  // namespace
+
+std::shared_ptr<ImageView::Pixels> ImageView::DecodeFile(const wstring& path, wstring& err, int maxDim) {
+  Co co;
+  ComPtr<IWICImagingFactory> wic = Wic(err);
+  if (!wic) return nullptr;
   ComPtr<IWICBitmapDecoder> dec;
   HRESULT hr = wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
-  if (FAILED(hr)) {
-    err = hr == WINCODEC_ERR_COMPONENTNOTFOUND ? L"系统没有此图片格式的解码器 (HEIC/AVIF 等需要从 Microsoft Store 安装扩展)"
-                                                : L"无法解码此图片";
-    return nullptr;
-  }
+  if (FAILED(hr)) return err = NoDecoder(hr), nullptr;
+  return Decode(wic.Get(), dec.Get(), err, {.maxDim = maxDim});
+}
+
+std::shared_ptr<ImageView::Pixels> ImageView::DecodeBytes(const string& bytes, wstring& err, const DecodeOpts& o) {
+  Co co;
+  ComPtr<IWICImagingFactory> wic = Wic(err);
+  if (!wic) return nullptr;
+  ComPtr<IWICStream> stm;
+  ComPtr<IWICBitmapDecoder> dec;
+  HRESULT hr = wic->CreateStream(&stm);
+  if (SUCCEEDED(hr)) hr = stm->InitializeFromMemory((BYTE*)bytes.data(), (DWORD)bytes.size());  // (not copied, only read)
+  if (SUCCEEDED(hr)) hr = wic->CreateDecoderFromStream(stm.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec);
+  if (FAILED(hr)) return err = NoDecoder(hr), nullptr;
+  return Decode(wic.Get(), dec.Get(), err, o);
+}
+
+std::shared_ptr<ImageView::Pixels> ImageView::Decode(IWICImagingFactory* wic, IWICBitmapDecoder* dec, wstring& err, const DecodeOpts& o) {
   auto px = std::make_shared<ImageView::Pixels>();
   UINT frames = 1;
   dec->GetFrameCount(&frames);
@@ -104,8 +127,10 @@ std::shared_ptr<ImageView::Pixels> ImageView::DecodeFile(const wstring& path, ws
   }
   px->srcW = (int)w, px->srcH = (int)h;
   // keep the decoded bitmap within texture and memory limits
-  double scale = std::min({1.0, 16384.0 / std::max(w, h), std::sqrt(64e6 / ((double)w * h))});
-  if (maxDim > 0) scale = std::min(scale, (double)maxDim / std::max(w, h));
+  double scale = std::min({o.scale, 16384.0 / std::max(w, h), std::sqrt(o.maxPixels / ((double)w * h))});
+  if (o.maxDim > 0) scale = std::min(scale, (double)o.maxDim / std::max(w, h));
+  px->scale = scale;
+  if (o.sizeOnly) return px;
   if (scale < 1) {
     UINT nw = std::max(1u, (UINT)(w * scale)), nh = std::max(1u, (UINT)(h * scale));
     ComPtr<IWICBitmapScaler> sc;

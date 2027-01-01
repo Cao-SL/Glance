@@ -18,6 +18,9 @@ struct Edits;
 namespace pdf {
 class File;
 }
+namespace imgcmp {
+struct State;
+}
 namespace csv {
 struct Opts;
 class Table;
@@ -25,7 +28,8 @@ class Table;
 
 // Pdf: a PDF file in the PDF view (pdfview.h)
 // Hex: the file's bytes in the hex view (hexview.h) — a binary file, or any file opened with 以十六进制打开
-enum class DocKind { Text, Huge, Preview, Diff, Image, Hex, Pdf };
+// ImageCmp: two versions of an image (imagecmp.h); it has no path and no text
+enum class DocKind { Text, Huge, Preview, Diff, Image, Hex, Pdf, ImageCmp };
 enum class SidePreview { None, Follows, Locked };  // a preview beside the editor (previewfollow.h)
 
 struct Doc {
@@ -60,6 +64,7 @@ struct Doc {
   std::shared_ptr<HugeDoc> huge;
   std::shared_ptr<hexview::Edits> hexEdits;  // Hex: the bytes typed over, not saved yet, and their undo (hexview.cpp)
   std::shared_ptr<pdf::File> pdf;            // Pdf: the open file, shared by the views (null: not read yet)
+  std::shared_ptr<imgcmp::State> imgCmp;     // ImageCmp: what is compared, and where the view is
   std::weak_ptr<Doc> source;  // Preview: the markdown document
   wstring diffPath;           // Diff: file path
   wstring diffFrom;           // a git change that renamed the file: its old path, which the left side is read from
@@ -113,6 +118,9 @@ struct Doc {
   // bmKey: the file they were stored under (follows a rename); bmAny: the text may carry some
   bool bmApplied = false, bmAny = false;
   wstring bmKey;
+  // review notes (notes.h): the state of the notes the text's markers were put for; whether there are any
+  uint64_t notesStamp = 0;
+  bool notesAny = false;
   // change markers: the file's text in the git index (UTF-8); gitBaseState 0 unknown, 1 loading, 2 ready, 3 none
   string gitBase;
   int gitBaseState = 0;

@@ -1,0 +1,163 @@
+## a change in the working tree, and what is done with it
+  mode=side fit
+  left: big.png (暂存区) | 40 x 30 PNG 4898 bytes
+  right: big.png (工作区) | 40 x 30 PNG 4898 bytes
+  2 个像素不同 (0.17%) [regions 2]
+  0.0 *(preview)big.png (工作区) imagecmp
+  the modes:
+  mode=slide fit line=50%
+  mode=diff fit
+  mode=side fit
+  the divider:
+  mode=slide fit line=50%
+  mode=slide fit line=25%
+  mode=slide fit line=28%
+  mode=slide fit line=25%
+  mode=slide fit line=100%
+  zoom:
+  mode=side fit
+  mode=side zoom=100%
+  mode=side zoom=125%
+  mode=side zoom=800%
+  mode=side zoom=6400%
+  mode=side fit
+## it follows the file, the index and keeps the view
+  mode=diff zoom=300%
+  left: big.png (暂存区) | 40 x 30 PNG 4898 bytes
+  right: big.png (工作区) | 40 x 30 PNG 4898 bytes
+  3 个像素不同 (0.25%) [regions 1]
+  mode=diff zoom=300%
+  left: big.png (暂存区) | 40 x 30 PNG 4898 bytes
+  right: big.png (工作区) | 42 x 30 PNG 5138 bytes
+  63 个像素不同 (5.00%) [regions 2]
+  mode=diff zoom=300%
+  left: big.png (暂存区) | 42 x 30 PNG 5138 bytes
+  right: big.png (工作区) | 42 x 30 PNG 5138 bytes
+  两个版本内容相同 [regions 0]
+  staged:
+  mode=side fit
+  left: big.png (HEAD) | 40 x 30 PNG 4898 bytes
+  right: big.png (暂存区) | 42 x 30 PNG 5138 bytes
+  63 个像素不同 (5.00%) [regions 2]
+  0.0 *(preview)big.png (已暂存) imagecmp
+## shown again, the pictures are read again
+  mode=side fit
+  left: big.png (暂存区) | 42 x 30 PNG 5138 bytes
+  right: big.png (工作区) | 40 x 30 PNG 4898 bytes
+  63 个像素不同 (5.00%) [regions 2]
+  error: no image comparison shown
+## not an image, too short, a pointer without its picture
+  mode=side fit
+  left: broken.png (暂存区) | 4 x 4 PNG 136 bytes
+  right: broken.png (工作区) | failed: 无法解码: 内容不是图片，或者文件已损坏
+   [regions 0]
+  mode=side fit
+  left: kept.png (暂存区) | failed: 此版本是 Git LFS 指针，图片本身 (12.1 KB) 不在本地。可以在终端运行 git lfs fetch --all 取得。
+  right: kept.png (工作区) | failed: 此版本是 Git LFS 指针，图片本身 (7 B) 不在本地。可以在终端运行 git lfs fetch --all 取得。
+   [regions 0]
+  mode=side fit
+  left: big.png (暂存区) | 42 x 30 PNG 5138 bytes
+  right: big.png (工作区) | failed: 文件是空的
+   [regions 0]
+  with the picture in the local store:
+  mode=side fit
+  left: kept.png (暂存区) | failed: 此版本是 Git LFS 指针，图片本身 (12.1 KB) 不在本地。可以在终端运行 git lfs fetch --all 取得。
+  right: kept.png (工作区) | 2 x 2 PNG 86 bytes
+   [regions 0]
+## deleted, renamed, not tracked
+  mode=side fit
+  left: logo.png (暂存区) | 10 x 6 PNG 314 bytes
+  right: logo.png (工作区) | absent
+  已删除 [regions 0]
+  only one picture:
+  mode=side fit
+  mode=side fit
+  left: old name.png (HEAD) | 7 x 5 PNG 213 bytes
+  right: new name.png (暂存区) | 7 x 5 PNG 213 bytes
+  两个版本内容相同 [regions 0]
+  0.0 *(preview)old name.png → new name.png (已暂存) imagecmp
+## a commit's files
+  mode=side fit
+  left: logo.png (3ab5281 之前) | 10 x 6 PNG 314 bytes
+  right: logo.png (3ab5281) | 10 x 6 PNG 314 bytes
+  3 个像素不同 (5.00%) [regions 1]
+  0.0 *(preview)logo.png @ 3ab5281 imagecmp
+  mode=side fit
+  left: added.png (3ab5281 之前) | absent
+  right: added.png (3ab5281) | 3 x 2 PNG 94 bytes
+  新增 [regions 0]
+  0.0 *(preview)added.png @ 3ab5281 imagecmp
+  mode=side fit
+  left: gone.png (3ab5281 之前) | 4 x 4 PNG 136 bytes
+  right: gone.png (3ab5281) | absent
+  已删除 [regions 0]
+  0.0 *(preview)gone.png @ 3ab5281 imagecmp
+## the versions of a file
+  mode=side fit
+  left: logo.png (1b9d837 之前) | absent
+  right: logo.png (1b9d837) | 10 x 6 PNG 314 bytes
+  新增 [regions 0]
+## against a branch
+  mode=side fit
+  left: logo.png (before · 合并基础 1b9d837) | 10 x 6 PNG 314 bytes
+  right: logo.png (工作区) | 10 x 6 PNG 314 bytes
+  3 个像素不同 (5.00%) [regions 1]
+  0.0 *logo.png (before ↔ 工作区) imagecmp
+  mode=side fit
+  left: logo.png (before · 合并基础 1b9d837) | 10 x 6 PNG 314 bytes
+  right: logo.png (工作区) | 10 x 6 PNG 314 bytes
+  两个版本内容相同 [regions 0]
+  mode=side fit
+  left: logo.png (before · 合并基础 1b9d837) | 10 x 6 PNG 314 bytes
+  right: logo.png (HEAD 3ab5281) | 10 x 6 PNG 314 bytes
+  3 个像素不同 (5.00%) [regions 1]
+## a conflict: ours and theirs
+  CONFLICT (content): Merge conflict in logo.png
+  mode=side fit
+  left: logo.png (当前更改) | 10 x 6 PNG 314 bytes
+  right: logo.png (传入更改) | 10 x 6 PNG 314 bytes
+  60 个像素不同 (100.0%) [regions 1]
+  0.0 *(preview)logo.png (冲突) imagecmp
+## two files, and an SVG
+  mode=side fit
+  left: mark.svg | 20 x 10 SVG 112 bytes
+  right: added.png | 3 x 2 PNG 94 bytes
+  200 个像素不同 (100.0%) [regions 1]
+  0.1 *mark.svg ↔ added.png imagecmp
+  its text is compared as text, and from there as a picture:
+  0.2 *(preview)mark.svg (工作区) diff
+  mode=side fit
+  left: mark.svg (暂存区) | 20 x 10 SVG 112 bytes
+  right: mark.svg (工作区) | 20 x 10 SVG 112 bytes
+  50.0% 的画面不同 [regions 1]
+  0.2 *(preview)mark.svg (工作区) imagecmp
+## in the change review, and on to the next file
+  mode=side fit
+  left: big.png (基线 <time>) | 40 x 30 PNG 4898 bytes
+  right: big.png (当前) | 40 x 30 PNG 4898 bytes
+  2 个像素不同 (0.17%) [regions 2]
+  0.0 *(preview)big.png (审阅) imagecmp
+  F7:
+  mode=side fit
+  left: logo.png (基线 <time>) | 10 x 6 PNG 314 bytes
+  right: logo.png (当前) | 10 x 6 PNG 314 bytes
+  3 个像素不同 (5.00%) [regions 1]
+  0.0 *(preview)logo.png (审阅) imagecmp
+  it follows the file:
+  mode=side fit
+  left: logo.png (基线 <time>) | 10 x 6 PNG 314 bytes
+  right: logo.png (当前) | 10 x 6 PNG 314 bytes
+  4 个像素不同 (6.67%) [regions 1]
+  back:
+  mode=side fit
+  left: big.png (基线 <time>) | 40 x 30 PNG 4898 bytes
+  right: big.png (当前) | 40 x 30 PNG 4898 bytes
+  2 个像素不同 (0.17%) [regions 2]
+  0.0 *(preview)big.png (审阅) imagecmp
+  accepted, and on:
+  mode=side fit
+  left: logo.png (基线 <time>) | 10 x 6 PNG 314 bytes
+  right: logo.png (当前) | 10 x 6 PNG 314 bytes
+  4 个像素不同 (6.67%) [regions 1]
+  0.0 *(preview)logo.png (审阅) imagecmp
+  big.png is not listed
